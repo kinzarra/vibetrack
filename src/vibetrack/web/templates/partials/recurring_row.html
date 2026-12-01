@@ -1,0 +1,22 @@
+{% from "macros.html" import badge, strip, switch, run_button, tag, time with context %}
+{% set t = row.task %}
+<tr id="rt-{{ t.id }}"{% if not t.enabled %} class="off"{% endif %}>
+  <td class="c-id"><a class="ref" href="/tasks/{{ t.id }}">{{ row.ref }}</a></td>
+  <td class="c-title"><a class="title" href="/tasks/{{ t.id }}">{{ t.title }}</a><span class="sub">{{ t.project_name }} {{ tag(t.repo_label) }}</span></td>
+  <td class="c-sched"><code>{{ t.schedule }}</code></td>
+  <td class="c-next">
+    {% if not t.enabled %}<span class="muted">off</span>
+    {% elif t.retry_at %}{{ time(t.retry_at, "retry ", True) }}
+    {% else %}{{ time(t.next_run_at, "", True) }}{% endif %}
+  </td>
+  <td class="c-last">
+    <span class="last">
+      {{ strip(row.strip) }}
+      {% if row.active %}{{ badge(row.active.status) }}
+      {% elif row.last %}<a class="plain" href="/runs/{{ row.last.id }}">{{ badge(row.last|run_state) }}</a> {{ time(row.last|run_time) }}
+      {% else %}<span class="muted">never</span>{% endif %}
+    </span>
+  </td>
+  <td class="c-sw">{{ switch(t, "row", "/recurring") }}</td>
+  <td class="c-act">{{ run_button(row, "row", "/recurring", "closest tr") }}</td>
+</tr>

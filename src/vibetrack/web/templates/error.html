@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% block title %}{{ title }}{% endblock %}
+{% block kind %}prose{% endblock %}
+{% block content %}
+{% call page_head(title, none, "alert", (back if back is defined else "/recurring", "Go back")) %}{% endcall %}
+<div class="prose"><p>{{ message }}</p></div>
+{% endblock %}

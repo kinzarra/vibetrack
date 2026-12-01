@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head, time with context %}
+{% block title %}{{ closed.label }} tasks{% endblock %}
+{% block content %}
+{% call page_head(closed.label ~ " tasks", (closed.count ~ " in " ~ project.name) if project else (closed.count ~ " in all projects"), "tasks") %}
+  <a class="btn" href="/tasks{{ filter_qs }}">Back to the board</a>
+{% endcall %}
+{% if closed.tasks %}
+<table class="grid closed-grid">
+  <caption class="sr">{{ closed.label }} tasks, newest first. Showing {{ closed.first }} to {{ closed.last }} of {{ closed.count }}.</caption>
+  <thead>
+    <tr>
+      <th class="c-id" scope="col">ID</th>
+      <th scope="col">Task</th>
+      {% if not project %}<th scope="col">Project</th>{% endif %}
+      <th class="c-last" scope="col">Closed</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for item in closed.tasks %}
+    <tr>
+      <td class="c-id"><span class="task-card-ref">{{ item.ref }}</span></td>
+      <td><a href="/tasks/{{ item.task.id }}">{{ item.task.title }}</a></td>
+      {% if not project %}<td>{{ item.task.project_name }}</td>{% endif %}
+      <td class="c-last">{{ time(item.task.updated_at) }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if closed.pages > 1 %}
+{% set base = "/closed/" ~ closed.status ~ "?" ~ (("project=" ~ project.key ~ "&") if project else "") %}
+<nav class="pager" aria-label="Pages">
+  {% if closed.page > 1 %}<a class="btn sm" href="{{ base }}page={{ closed.page - 1 }}" rel="prev">Newer</a>{% endif %}
+  <span>Page {{ closed.page }} of {{ closed.pages }}</span>
+  {% if closed.page < closed.pages %}<a class="btn sm" href="{{ base }}page={{ closed.page + 1 }}" rel="next">Older</a>{% endif %}
+</nav>
+{% endif %}
+{% else %}
+<div class="empty"><p>No {{ closed.label|lower }} tasks yet.</p></div>
+{% endif %}
+{% endblock %}

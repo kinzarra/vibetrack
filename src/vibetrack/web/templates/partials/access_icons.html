@@ -1,0 +1,15 @@
+{% macro access_icon(name) -%}
+<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+  {%- if name == "auto" -%}
+  <path d="M9 1.5 3.5 9h4l-.5 5.5L12.5 7h-4z"/>
+  {%- elif name in ("acceptEdits", "files") -%}
+  <path d="m3 13 .7-3L11 2.7a1 1 0 0 1 1.4 0l.9.9a1 1 0 0 1 0 1.4L6 12.3 3 13Zm6.6-8.8 2.2 2.2"/>
+  {%- elif name == "default" -%}
+  <rect x="3.5" y="7" width="9" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
+  {%- elif name == "shell" -%}
+  <rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="m4.5 6 2 2-2 2m4.5 0h2.5"/>
+  {%- elif name == "web" -%}
+  <circle cx="7" cy="7" r="3.5"/><path d="m9.5 9.5 3.5 3.5"/>
+  {%- endif -%}
+</svg>
+{%- endmacro %}

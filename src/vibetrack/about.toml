@@ -1,0 +1,56 @@
+# What the dashboard's About page (/about) says about the project and its author.
+#
+# Edit freely. Rules the page enforces:
+# - Links must start with https:// (anything else is ignored and logged).
+# - `email` is a plain address such as name@example.com; the page turns it
+#   into a mailto: link.
+# - An empty string ("") hides that line or button.
+# - Text is shown as plain text: HTML is not interpreted.
+
+[project]
+name = "VibeTrack"
+tagline = "A local task board and run engine for Claude Code."
+description = """
+VibeTrack keeps your Claude Code work on one board. Write tasks as prompts, \
+and Claude Code picks them up in your repositories: when you press Run, on a \
+schedule, or from the To do queue. Results, logs and sessions come back to the board, \
+and everything stays on your Mac.\
+"""
+repository = "https://github.com/kinzarra/vibetrack"
+issues = "https://github.com/kinzarra/vibetrack/issues"
+license = "MIT"
+# The product's Product Hunt page, e.g. https://www.producthunt.com/products/vibetrack
+producthunt = ""
+# A YouTube video URL for the player in About → How it works.
+demo_video = "https://youtube.com/shorts/adng8U3lMTw"
+
+[author]
+name = "Philipp Shayzhanov"
+# Two or three sentences about you: who you are and why you built VibeTrack.
+bio = ""
+
+# Contact links, each shown as a button. A key can hold one link, or a list of
+# { url = "...", label = "..." } entries for several links of the same kind.
+youtube = [
+  { url = "https://www.youtube.com/@kinzarra", label = "YouTube @kinzarra" },
+  { url = "https://www.youtube.com/@philipwhy", label = "YouTube @philipwhy" },
+]
+# A Telegram channel or profile, e.g. https://t.me/yourchannel
+telegram = ""
+github = "https://github.com/kinzarra"
+x = "https://x.com/kinzarra"
+linkedin = "https://www.linkedin.com/in/pshayzhanov/"
+# A personal site, e.g. https://example.com
+website = ""
+# A newsletter or blog, e.g. https://yourname.substack.com
+blog = ""
+# A public address for questions, e.g. name@example.com (no "mailto:")
+email = ""
+
+# A sponsor page (GitHub Sponsors, Boosty or similar), shown as a
+# "Support the project" button.
+sponsor = ""
+# An optional "Support / follow" line, e.g. "New videos about Claude Code every
+# week", and an optional https:// link for it.
+support = ""
+support_url = ""

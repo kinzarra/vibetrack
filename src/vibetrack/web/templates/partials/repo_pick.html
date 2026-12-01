@@ -1,0 +1,7 @@
+{% include "partials/repo_input.html" %}
+{% if prefill.get("name") %}
+{% with name_value=prefill.name, focus=False, oob=True, errors={} %}{% include "partials/name_input.html" %}{% endwith %}
+{% endif %}
+{% if prefill.get("key") %}
+{% with key_value=prefill.key, oob=True, errors={} %}{% include "partials/key_input.html" %}{% endwith %}
+{% endif %}

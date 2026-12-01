@@ -1,0 +1,4 @@
+# SSH keys allowed to sign VibeTrack release tags (git allowed-signers format):
+#   <email> ssh-ed25519 AAAA...
+# While this file lists no key, updates are not checked for a signature.
+# See docs/RELEASING.md, "Signing releases".

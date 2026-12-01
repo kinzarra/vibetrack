@@ -1,0 +1,20 @@
+{% from "partials/task_choice.html" import task_choice %}
+<div id="repo-field">
+{% if repos|length > 1 %}
+  {% set current = repos|selectattr("id", "equalto", selected|int)|first|default(repos[0]) %}
+  {% set names = repos|map("repo_option")|list %}
+  <div class="field">
+    <label for="f-repo">Repository</label>
+    {% call task_choice("repository") %}
+      <select id="f-repo" name="repo_id" aria-describedby="f-repo-path f-repo-hint">
+        {% for r in repos %}
+        {% set name = r|repo_option %}
+        <option value="{{ r.id }}" data-path="{{ r.path|tilde }}"{% if r.id == current.id %} selected{% endif %}>{{ name }}{% if names|select("equalto", name)|list|length > 1 %} · {{ r.path|tilde }}{% endif %}</option>
+        {% endfor %}
+      </select>
+    {% endcall %}
+    <code class="task-editor-repo-path" id="f-repo-path">{{ current.path|tilde }}</code>
+    <p class="hint" id="f-repo-hint">Claude starts here and can use the project’s other folders.</p>
+  </div>
+{% endif %}
+</div>

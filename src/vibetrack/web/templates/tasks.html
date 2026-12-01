@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head, plus %}
+{% block title %}Tasks{% endblock %}
+{% block content %}
+<div class="task-workspace">
+  {% set subtitle = "Agents take To do in order. Keep drafts in Backlog; Run starts a task right away." if projects else "One-off jobs you hand to a Claude session." %}
+  {% call page_head("Agent tasks", subtitle, "tasks") %}
+    {% if projects %}
+    {% include "partials/board_filter.html" %}
+    {% include "partials/task_new_button.html" %}
+    {% endif %}
+  {% endcall %}
+  {% if projects %}
+  <div id="ptabs" class="ptabs-slot">{% with v=tabs_v %}{% include "partials/project_tabs.html" %}{% endwith %}</div>
+  <div class="task-board-viewport" role="region" aria-label="Task board" tabindex="0">
+    {% include "partials/task_board.html" %}
+  </div>
+  {% include "partials/task_create_dialog.html" %}
+  {% else %}
+  <div class="empty">
+    <p>Tasks belong to a project. <a href="/projects/new">Create a project</a> to add your first agent task.</p>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

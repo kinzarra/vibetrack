@@ -1,0 +1,11 @@
+{% set t = d.task %}
+{% set in_review = t.kind == "once" and t.status in ("review", "blocked") %}
+<form id="comment-form" class="composer{{ ' is-review' if in_review }}" method="post" action="/tasks/{{ t.id }}/comments"
+      data-status="{{ t.status }}"
+      hx-post="/tasks/{{ t.id }}/comments" hx-target="#feed" hx-swap="outerHTML"{% if oob %} hx-swap-oob="true"{% endif %}>
+  <input type="hidden" name="_token" value="{{ token }}">
+  <label class="sr" for="comment-body">{{ "Reply to the agent or leave a note" if in_review else "Comment" }}</label>
+  <textarea id="comment-body" name="body" rows="1" maxlength="2000" required
+            placeholder="{{ 'Reply to the agent, or leave a note for yourself…' if in_review else ('Write a note for yourself or for the agent…' if t.kind == 'once' else 'Write a note for yourself or for Claude…') }}"></textarea>
+  {% include "partials/composer_bar.html" %}
+</form>

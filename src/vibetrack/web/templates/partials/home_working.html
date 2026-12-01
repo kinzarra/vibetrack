@@ -1,0 +1,53 @@
+{% from "macros.html" import badge, tag, time, face with context %}
+{% set USAGE_LABELS = {"5h limit": "5-hour limit", "week": "Weekly limit"} %}
+<section id="working" class="home-card" aria-labelledby="working-h"
+         hx-get="/partials/home/working?v={{ v }}" hx-trigger="every 5s" hx-swap="outerHTML" hx-sync="this:abort">
+  <header class="home-card-head">
+    <h2 id="working-h">Working now</h2>
+    {% if live.cards %}
+    <span class="live-pill"><span class="agent-dot" aria-hidden="true"></span>{{ live.running }} running{% if live.queued %} · {{ live.queued }} queued{% endif %}</span>
+    {% endif %}
+  </header>
+  {% if live.cards %}
+  <ul class="work-list">
+    {% for c in live.cards %}
+    {% set r = c.run %}
+    {% set who = r|run_agent %}
+    <li>
+      <a class="work-card{{ ' is-queued' if not c.running }}" href="/runs/{{ r.id }}">
+        {% if who %}{{ face(who, "lg") }}{% else %}<span class="agent-face lg is-anon" aria-hidden="true">{{ (r.agent_name or "C")[:1]|upper }}</span>{% endif %}
+        <span class="work-text">
+          <span class="work-who">{{ who.name if who else (r.agent_name or "Claude") }}</span>
+          <span class="work-task"><span class="ref">{{ c.ref }}</span> {{ r.title }}</span>
+          {% if c.waits %}<span class="work-waits">{{ c.waits }}</span>{% endif %}
+        </span>
+        {{ tag(r.project_name) }}
+        <span class="work-state">
+          {{ badge(r.status) }}
+          <span class="work-elapsed" title="{{ 'Running for' if c.running else 'Waiting for' }} {{ c.elapsed }}">{{ c.elapsed }}</span>
+        </span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="pempty">No agents working. Move a task to <a href="/tasks">To do</a> or run it.</p>
+  {% endif %}
+  {% if live.parallel %}
+  <p class="parallel-note" role="note">{{ live.parallel }} agents are working in parallel — the limit is used up faster.{% if live.usage_high %} Usage is over {{ live.usage_high }}%, so the queue starts one new run at a time.{% endif %}</p>
+  {% endif %}
+  {% if live.workers_pending %}
+  <p class="parallel-note" role="note">The daemon works on {{ live.workers }} run{{ "" if live.workers == 1 else "s" }} at once. The new setting ({{ live.workers_pending }}) applies after it restarts: run <span class="mono">vibetrack install</span>.</p>
+  {% endif %}
+  {% if live.usage %}
+  <div class="usage-meters">
+    {% for part in live.usage.parts %}
+    <div class="usage-meter">
+      <label for="usage-{{ loop.index }}">{{ USAGE_LABELS.get(part.label, part.label) }}</label>
+      <meter id="usage-{{ loop.index }}" min="0" max="100" low="60" high="85" optimum="0" value="{{ [part.percent, 100]|min }}">{{ part.percent }}%</meter>
+      <span class="usage-value">{{ part.percent }}%{% if part.resets_at %} <span class="muted">· {{ time(part.resets_at, "resets ") }}</span>{% endif %}</span>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+</section>

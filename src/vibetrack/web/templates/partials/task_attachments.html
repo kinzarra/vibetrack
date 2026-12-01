@@ -1,0 +1,39 @@
+<section id="attachments" class="attachments" aria-labelledby="h-files">
+  <h2 id="h-files">Attachments{% if d.files %} <span class="count">{{ d.files|length }}</span>{% endif %}</h2>
+  {% if d.files %}
+  <ul class="file-grid">
+    {% for f in d.files %}
+    <li class="file{{ ' is-image' if f.image }}{{ ' is-archived' if f.archived }}">
+      {% if f.archived %}
+      <div class="file-open" title="{{ f.name }}: preview only, the original was deleted">
+        {% if f.image %}<img src="{{ f.url }}" alt="Preview of {{ f.name }}" loading="lazy">{% else %}<span class="file-ext">{{ f.ext }}</span>{% endif %}
+      </div>
+      <div class="file-meta"><span class="file-name">{{ f.name }}</span>
+        <span class="file-size file-archived">original deleted {{ f.kept_days }} day{{ '' if f.kept_days == 1 else 's' }} after the task was closed</span></div>
+      {% else %}
+      <a class="file-open" href="{{ f.url }}" target="_blank" rel="noopener noreferrer" title="{{ f.name }}">
+        {% if f.image %}<img src="{{ f.url }}" alt="" loading="lazy">{% else %}<span class="file-ext">{{ f.ext }}</span>{% endif %}
+      </a>
+      <div class="file-meta"><span class="file-name">{{ f.name }}</span><span class="file-size"{% if f.was %} title="Made smaller on upload: {{ f.was }} sent, {{ f.size }} kept"{% endif %}>{{ f.size }}{% if f.was %} <span class="file-was">of {{ f.was }}</span>{% endif %}</span></div>
+      {% endif %}
+      <form class="file-remove-form" method="post" action="/attachments/{{ f.id }}/delete"
+            hx-post="/attachments/{{ f.id }}/delete" hx-target="#attachments" hx-swap="outerHTML">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <button class="file-remove" type="submit" aria-label="Remove {{ f.name }}" title="Remove">×</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <form class="attach-form" method="post" action="/tasks/{{ d.task.id }}/attachments" enctype="multipart/form-data"
+        hx-post="/tasks/{{ d.task.id }}/attachments" hx-encoding="multipart/form-data"
+        hx-target="#attachments" hx-swap="outerHTML">
+    <input type="hidden" name="_token" value="{{ token }}">
+    {% with attach_id="attach-task", attach_auto=True %}{% include "partials/attach_field.html" %}{% endwith %}
+    <noscript><button class="btn sm" type="submit">Attach</button></noscript>
+  </form>
+  <p class="hint">The agent gets these files together with the prompt. Images are made smaller (at most 1600 px) when attached.</p>
+  {% if d.files|selectattr("archived")|list %}
+  <p class="hint">Archived files keep only a small preview: their originals were deleted after the task was closed, and opening the task again does not bring them back. The agent is told they are gone; attach them again if it needs them.</p>
+  {% endif %}
+</section>

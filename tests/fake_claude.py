@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Stands in for the `claude` CLI in tests. The prompt picks the behaviour."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Tests that need to see the command line name a file to write it to.
+if os.environ.get("FAKE_CLAUDE_ARGV"):
+    with open(os.environ["FAKE_CLAUDE_ARGV"], "w") as out:
+        json.dump(sys.argv[1:], out)
+
+started = time.time()
+prompt = sys.stdin.read()
+print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+
+if "WRITE" in prompt:
+    # an agent that changes the files of the folder it was started in
+    with open("agent.txt", "a") as out:
+        out.write(os.getcwd() + "\n")
+if "SPAWN" in prompt:
+    # a child in the same process group that keeps the stdout pipe open, like a
+    # tool or an MCP server the real agent starts; its pid goes to the named file
+    child = subprocess.Popen(["sleep", "60"])
+    if os.environ.get("FAKE_CLAUDE_CHILD"):
+        with open(os.environ["FAKE_CLAUDE_CHILD"], "w") as out:
+            out.write(str(child.pid))
+if "[merge-queue]" in prompt and os.environ.get("FAKE_CLAUDE_MERGE_DIR"):
+    # The merge queue asks the agent to settle a conflict or fix a failed check
+    # in its worktree. The directory holds the script: `<n>.json` is what the
+    # n-th such call does ({"files": {path: text}}); `seen-<n>` keeps the prompt.
+    steps = Path(os.environ["FAKE_CLAUDE_MERGE_DIR"])
+    n = len(list(steps.glob("seen-*"))) + 1
+    (steps / f"seen-{n}").write_text(prompt)
+    script = steps / f"{n}.json"
+    if script.exists():
+        for name, text in json.loads(script.read_text())["files"].items():
+            Path(name).write_text(text)
+        who = ["-c", "user.name=Agent", "-c", "user.email=agent@example.com"]
+        subprocess.run(["git", "add", "-A"], check=True)
+        merging = subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], capture_output=True).returncode == 0
+        subprocess.run(["git", *who, "commit", "--quiet", "--no-edit"] if merging
+                       else ["git", *who, "commit", "--quiet", "-m", "agent: settle"], check=True)
+if "You are the reviewer of VibeTrack task" in prompt and os.environ.get("FAKE_CLAUDE_VERDICT"):
+    # an agent reviewer: gives its verdict the way the real one does, through the MCP tool's function
+    # (FAKE_CLAUDE_VERDICT is "approve" or "request_changes: text")
+    import re
+
+    from vibetrack import db, mcp_server
+
+    db.allow_agent_writes()
+    verdict, _, text = os.environ["FAKE_CLAUDE_VERDICT"].partition(":")
+    session = sys.argv[sys.argv.index("--session-id") + 1]
+    ref = re.search(r"VibeTrack task (\S+):", prompt).group(1)
+    connection = db.connect()
+    mcp_server.review_task(connection, ref, verdict.strip(), text.strip() or None, session)
+    connection.close()
+if "GATE" in prompt:
+    # an agent that works until the test lets it go (creates the named file)
+    deadline = time.monotonic() + 60
+    while not os.path.exists(os.environ["FAKE_CLAUDE_GATE"]) and time.monotonic() < deadline:
+        time.sleep(0.05)
+if "SLEEP" in prompt:
+    time.sleep(60)
+if "PAUSE" in prompt:
+    # a short job, long enough for two runs to overlap if they are allowed to
+    time.sleep(float(os.environ.get("FAKE_CLAUDE_PAUSE", "1.5")))
+if os.environ.get("FAKE_CLAUDE_TIMES"):
+    # tests that check which runs ran at the same time read when each one did
+    with open(os.environ["FAKE_CLAUDE_TIMES"], "a") as out:
+        out.write(json.dumps({"prompt": prompt.strip(), "cwd": os.getcwd(),
+                              "start": started, "end": time.time()}) + "\n")
+if "BIGLINE" in prompt:
+    # an event far over the run log's per-line limit (a screenshot, a whole file)
+    print(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": "x" * 400_000}]}}), flush=True)
+if os.environ.get("FAKE_CLAUDE_LIMIT"):
+    # the subscription's usage limit: the named text is the error `claude` prints
+    # (what the agent had written to the folder above stays there)
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                      "result": os.environ["FAKE_CLAUDE_LIMIT"]}), flush=True)
+    sys.exit(1)
+if "FAIL" in prompt:
+    print("boom: something went wrong", flush=True)
+    sys.exit(1)
+
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "result": (
+        "No access to **Ahrefs**.\n\n- tools were denied\n\nRESULT: BLOCKED"
+        if "BLOCKED" in prompt
+        else f"done: {prompt.strip()}\n\nRESULT: DONE" if "VERDICT" in prompt
+        else f"done: {prompt.strip()}"
+    ),
+    "total_cost_usd": 0.01,
+}), flush=True)

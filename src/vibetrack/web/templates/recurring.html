@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% block title %}Recurring{% endblock %}
+{% block content %}
+{% call page_head("Recurring tasks", "Prompts Claude runs in your repositories on a schedule.", "recurring") %}
+  {% if has_projects %}{% include "partials/recurring_new_button.html" %}{% endif %}
+{% endcall %}
+<div id="ptabs" class="ptabs-slot">{% with v=tabs_v %}{% include "partials/project_tabs.html" %}{% endwith %}</div>
+{% include "partials/recurring_table.html" %}
+{% endblock %}

@@ -1,0 +1,43 @@
+{# The composer's buttons. Polled, so "Send to agent" turns on when a run ends. #}
+{% set t = d.task %}
+{# In Review the buttons are the reviewer's verdicts (Approve, Request changes); in Blocked the reply
+   goes to the agent (Answer the agent). A person's task has no agent to send to otherwise: only notes
+   (and Reopen) are offered. #}
+{% set in_review = t.kind == "once" and t.status == "review" %}
+{% set blocked = t.kind == "once" and t.status == "blocked" %}
+{% set answer = blocked and not d.get("person") %}
+{% set closed = t.status in ("done", "canceled") %}
+<div id="composer-bar" class="composer-bar" data-status="{{ t.status }}"
+     hx-get="/partials/tasks/{{ t.id }}/composer?v={{ v if v is defined else '' }}" hx-trigger="every 5s"
+     hx-target="this" hx-swap="outerHTML" hx-sync="this:abort">
+  {% if t.kind == "recurring" %}
+  <span class="composer-hint" aria-hidden="true"><kbd>⌘</kbd><kbd>↵</kbd> to send</span>
+  <button class="composer-send" type="submit" name="send" value="note" data-default-send aria-label="Add comment" title="Add comment">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8 13V3.5M3.8 7.4 8 3.2l4.2 4.2"/></svg>
+  </button>
+  {% else %}
+  {% if d.active %}
+  <span class="composer-busy"><span class="agent-dot" aria-hidden="true"></span>The agent is working; send when it finishes</span>
+  {% else %}
+  <span class="composer-hint" aria-hidden="true"><kbd>⌘</kbd><kbd>↵</kbd> {{ "to request changes" if in_review else ("to answer the agent" if answer else "to comment") }}</span>
+  {% endif %}
+  <span class="composer-actions">
+    <button class="btn sm" type="submit" name="send" value="note"{% if not in_review and not answer %} data-default-send{% endif %}
+            title="A note on the task. Nothing runs.">Just comment</button>
+    {% if in_review %}
+    <button class="btn sm" type="submit" name="send" value="approve" formnovalidate{% if d.active %} disabled data-busy{% endif %}
+            title="Approve: the task is done. Any text you wrote is kept with the verdict.">Approve</button>
+    <button class="btn sm primary" type="submit" name="send" value="changes" data-needs-text disabled data-default-send
+            {% if d.active %}data-busy title="The agent is working; send when it finishes"{% else %}title="Request changes: the text goes back to the assignee, the task returns to In progress."{% endif %}>Request changes</button>
+    {% elif closed or (blocked and d.get("person")) %}
+    <button class="btn sm primary" type="submit" name="send" value="reopen" formnovalidate
+            title="Move the task back to In progress; any text you wrote goes to the agent.">Reopen</button>
+    {% elif not d.get("person") %}
+    <button class="btn sm primary" type="submit" name="send" value="agent" data-needs-text disabled
+            {% if answer %}data-default-send {% endif %}{% if d.active %}data-busy title="The agent is working; send when it finishes"{% else %}title="The agent gets your comment and continues the task."{% endif %}>
+      {{- "Answer the agent" if answer else "Send to agent" -}}
+    </button>
+    {% endif %}
+  </span>
+  {% endif %}
+</div>

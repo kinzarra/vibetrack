@@ -1,0 +1,34 @@
+{% if refused %}
+<p class="pick-note err">{{ refused }}</p>
+<button type="button" class="btn sm" hx-get="/partials/picker/browse?target={{ t }}" hx-target="#pick-browse-{{ t }}" hx-swap="innerHTML">Back to the home folder</button>
+{% else %}
+<div class="pick-head">
+  <nav class="crumbs-path" aria-label="Current folder">
+    {% for name, path in b.crumbs %}
+    {% if loop.last %}<span aria-current="location">{{ name }}</span>{% else %}<button type="button" class="crumb" hx-get="/partials/picker/browse?{{ {'target': t, 'path': path}|urlencode }}" hx-target="#pick-browse-{{ t }}" hx-swap="innerHTML">{{ name }}</button><span class="sep" aria-hidden="true">/</span>{% endif %}
+    {% endfor %}
+  </nav>
+  {% if b.crumbs|length > 1 %}
+  <button type="button" class="btn sm primary"
+          hx-get="/partials/repo-pick?{{ {'target': t, 'path': b.path}|urlencode }}"
+          {% if t == "new" %}hx-target="#repo-inputs" hx-swap="beforeend" hx-include="#f-name, #f-key, #repo-inputs"{% else %}hx-target="#addrepo-{{ t }}" hx-swap="outerHTML" hx-include="#addrepo-label-{{ t }}"{% endif %}>Select this folder</button>
+  {% endif %}
+</div>
+{% if b.is_repo %}<p class="pick-note">This folder is a git repository.</p>{% endif %}
+{% if b.error %}
+<p class="pick-note err" role="alert">{{ b.error }}</p>
+{% elif not b.dirs %}
+<p class="pick-note">No folders inside.</p>
+{% else %}
+<ul class="pick-list" aria-label="Folders">
+  {% for d in b.dirs %}
+  <li>
+    <button type="button" class="pick-row" hx-get="/partials/picker/browse?{{ {'target': t, 'path': d.path}|urlencode }}"
+            hx-target="#pick-browse-{{ t }}" hx-swap="innerHTML" aria-label="Open {{ d.name }}{{ ', a git repository' if d.repo }}">
+      <span class="leaf">{{ d.name }}</span>{% if d.repo %}<span class="git">git</span>{% endif %}<span class="pick-add" aria-hidden="true">Open</span>
+    </button>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endif %}

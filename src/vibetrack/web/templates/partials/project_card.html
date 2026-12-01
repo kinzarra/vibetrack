@@ -1,0 +1,96 @@
+{% from "partials/repo_icon.html" import repo_icon %}
+{% from "macros.html" import badge, face, project_mark, tag, time with context %}
+{% macro repo_row(r, allow_no_git) -%}
+      {% set repo = r.repo %}
+      {% set name = repo.path.rstrip('/').rsplit('/', 1)[-1] or repo.path %}
+      <li class="prepo{{ ' warn' if not r.exists }}" title="{{ repo.path }}">
+        <span class="prepo-icon">{{ repo_icon(repo, name) }}</span>
+        <span class="prepo-text">
+          <span class="prepo-name">{{ name }} {{ tag(repo.label) }}</span>
+          <code class="prepo-path">{{ repo.path|tilde }}</code>
+        </span>
+        {% if not r.exists %}<span class="prepo-warn">folder not found</span>
+        {% elif not r.git and allow_no_git %}<span class="prepo-warn" title="Agents work directly in this folder, with no git history to undo their changes (allowed in the project's settings)">not a git repository · runs change it directly</span>
+        {% elif not r.git %}<span class="prepo-warn" title="Each run works in its own git worktree, so this folder needs git. Run git init here, or allow runs without git in the project's settings.">not a git repository · runs are blocked</span>
+        {% elif r.link %}<a class="prepo-link" href="{{ r.link }}" target="_blank" rel="noopener noreferrer" aria-label="Open {{ name }} remote" title="{{ repo.url }}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 2.5h4.5V7m0-4.5L8 8m5 1.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h3"/></svg></a>{% endif %}
+      </li>
+{%- endmacro %}
+{% set p = c.project %}
+{% set shown = 2 %}
+<article class="pcard" id="project-{{ p.id }}" aria-labelledby="pname-{{ p.id }}">
+  <header class="pcard-head">
+    {{ project_mark(p) }}
+    <div class="project-identity">
+      <h2 id="pname-{{ p.id }}">{{ p.name }}</h2>
+      <span class="key">{{ p.key }}</span>
+    </div>
+    {% if c.working %}
+    <span class="pcard-live" title="{{ c.working|length }} agent{{ '' if c.working|length == 1 else 's' }} on this project now">
+      {% for w in c.working[:3] %}{% set who = w|run_agent %}{% if who %}{{ face(who) }}{% else %}<span class="agent-face is-anon" aria-hidden="true"><svg width="8" height="8" viewBox="0 0 16 16" fill="currentColor" focusable="false"><path d="M5 3.3v9.4a.6.6 0 0 0 .92.5l7.3-4.7a.6.6 0 0 0 0-1L5.92 2.8A.6.6 0 0 0 5 3.3z"/></svg></span>{% endif %}{% endfor %}
+      <span class="agent-dot" aria-hidden="true"></span>{{ c.working|length }} working
+    </span>
+    {% endif %}
+    <a class="btn sm project-edit-toggle" href="/projects/{{ p.id }}/edit">Edit project</a>
+  </header>
+
+  <nav class="pstats" aria-label="Tasks of {{ p.name }}">
+    <a class="pstat st-todo" href="/tasks?project={{ p.key }}"><strong>{{ c.todo }}</strong><span>To do</span></a>
+    <a class="pstat st-in_progress" href="/tasks?project={{ p.key }}"><strong>{{ c.in_progress }}</strong><span>In progress</span></a>
+    <a class="pstat st-done" href="/tasks?project={{ p.key }}"><strong>{{ c.done }}</strong><span>Done</span></a>
+    <a class="pstat st-recurring" href="/recurring?project={{ p.key }}"><strong>{{ c.recurring }}</strong><span>Recurring{% if c.recurring and c.scheduled < c.recurring %} · {{ c.scheduled }} on{% endif %}</span></a>
+  </nav>
+  {% if c.agent %}
+  <p class="pcard-agent">
+    <span class="pcard-agent-label">Agent</span>
+    <a href="/agents#agent-{{ c.agent.id }}">{{ face(c.agent|agent_face, "sm") }}{{ c.agent.name }}{% if c.agent.role %}<span class="muted"> · {{ c.agent.role }}</span>{% endif %}</a>
+  </p>
+  {% endif %}
+  <p class="sr">{{ c.recurring }} recurring, {{ c.open }} open task{{ "" if c.open == 1 else "s" }}</p>
+
+  <section class="psection" aria-labelledby="prepos-{{ p.id }}">
+    <h3 id="prepos-{{ p.id }}">Repositories</h3>
+    <ul class="prepos">
+      {% for r in c.repos[:shown] %}{{ repo_row(r, p.allow_no_git) }}{% endfor %}
+    </ul>
+    {% if c.repos|length > shown %}
+    <details class="pmore">
+      <summary><span class="more">Show {{ c.repos|length - shown }} more</span><span class="less">Show fewer</span></summary>
+      <ul class="prepos">
+        {% for r in c.repos[shown:] %}{{ repo_row(r, p.allow_no_git) }}{% endfor %}
+      </ul>
+    </details>
+    {% endif %}
+  </section>
+
+  <details class="psection pfold">
+    <summary>
+      <h3 id="pact-{{ p.id }}">Latest runs</h3>
+      {% if c.recent %}<span class="count">{{ c.recent|length }}</span>
+      <span class="pfold-peek">{{ badge(c.recent[0].run|run_state) }}<span class="prun-when">{{ time(c.recent[0].run.started_at or c.recent[0].run.queued_at) }}</span></span>{% endif %}
+    </summary>
+    {% if c.recent %}
+    <ul class="pruns">
+      {% for item in c.recent %}
+      {% set r = item.run %}
+      {% set who = r|run_agent if r.session_id else none %}
+      <li>
+        <a class="prun" href="/runs/{{ r.id }}">
+          {% if who %}<span class="prun-who" title="{{ who.name }}">{{ face(who) }}</span>{% else %}<span class="agent-face is-anon" aria-hidden="true"><svg width="8" height="8" viewBox="0 0 16 16" fill="currentColor" focusable="false"><path d="M5 3.3v9.4a.6.6 0 0 0 .92.5l7.3-4.7a.6.6 0 0 0 0-1L5.92 2.8A.6.6 0 0 0 5 3.3z"/></svg></span>{% endif %}
+          <span class="prun-text"><span class="ref">{{ item.ref }}</span> {{ r.title }}</span>
+          {{ badge(r|run_state) }}
+          <span class="prun-when">{{ time(r.started_at or r.queued_at) }}</span>
+        </a>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="pempty">No runs yet. Move a task to To do and an agent takes it.</p>
+    {% endif %}
+  </details>
+
+  <footer class="pcard-foot">
+    <a class="btn primary" href="/tasks/new?kind=once&project={{ p.key }}">New task</a>
+    <a class="btn" href="/tasks/new?kind=recurring&project={{ p.key }}">New recurring task</a>
+    <a class="pcard-board" href="/tasks?project={{ p.key }}">Open board <span aria-hidden="true">→</span></a>
+  </footer>
+</article>

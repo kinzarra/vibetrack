@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% from "macros.html" import face, page_head, plus %}
+{% block title %}New agent{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ asset('agents.css') }}">
+{% call page_head("New agent", "Pick a ready-made role and adjust it, import one, or start from scratch.", "agents") %}
+  <a class="btn" href="/agents">Back to agents</a>
+{% endcall %}
+<ul class="role-gallery" aria-label="Roles">
+  {% for r in cards %}
+  <li>
+    <a class="role-card" href="/agents/new?role={{ r.key }}" aria-labelledby="role-{{ r.key }}" aria-describedby="role-{{ r.key }}-sum">
+      <span class="role-card-head">
+        {{ face(r.face, "xl") }}
+        <span class="role-card-id">
+          <strong id="role-{{ r.key }}">{{ r.role }}</strong>
+          <span class="role-card-name">as “{{ r.name }}”</span>
+        </span>
+      </span>
+      <span class="role-card-sum" id="role-{{ r.key }}-sum">{{ r.summary }}</span>
+      <span class="role-card-tags">
+        <span class="tag{{ ' is-quiet' if not r.model }}">{{ r.model or "default model" }}</span>
+        {% if r.effort %}<span class="tag tag-5">effort {{ r.effort }}</span>{% endif %}
+        <span class="tag tag-{{ {'auto': 4, 'acceptEdits': 2, 'default': 3}.get(r.permission_mode, 0) }}">{{ r.permission_mode|mode_label }}</span>
+        {% for s in r.sticker_labels %}<span class="tag is-quiet">{{ s }}</span>{% endfor %}
+      </span>
+    </a>
+  </li>
+  {% endfor %}
+  <li>
+    <a class="role-card is-blank" href="/agents/new?blank=1">
+      <span class="role-card-head">
+        <span class="agent-face xl is-anon" aria-hidden="true">{{ plus() }}</span>
+        <span class="role-card-id"><strong>Start from scratch</strong><span class="role-card-name">an empty form</span></span>
+      </span>
+      <span class="role-card-sum">Name it, write its rules and choose how it runs yourself.</span>
+    </a>
+  </li>
+  <li>
+    <a class="role-card is-blank" href="/agents/import">
+      <span class="role-card-head">
+        <span class="agent-face xl is-anon" aria-hidden="true">↓</span>
+        <span class="role-card-id"><strong>Import</strong><span class="role-card-name">from Claude Code or GitHub</span></span>
+      </span>
+      <span class="role-card-sum">Use an agent file you already have, or one shared on GitHub.</span>
+    </a>
+  </li>
+</ul>
+{% endblock %}

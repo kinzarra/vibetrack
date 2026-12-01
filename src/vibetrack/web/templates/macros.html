@@ -1,0 +1,147 @@
+{% macro badge(status) -%}
+<span class="badge s-{{ status }}">{% if status == "running" %}<span class="spin" aria-hidden="true"></span>{% else %}<span class="dot" aria-hidden="true"></span>{% endif %}{{ status|run_label }}</span>
+{%- endmacro %}
+
+{% macro strip(runs) -%}
+<span class="strip" role="img" aria-label="Last {{ runs|length }} runs: {% for r in runs %}{{ r|run_state|run_label }}{{ ", " if not loop.last }}{% endfor %}">
+{%- for r in runs %}<span class="tick s-{{ r|run_state }}" title="{{ r|run_state|run_label }} · {{ r|run_time|abs_time }}"></span>{% endfor -%}
+</span>
+{%- endmacro %}
+
+{% macro hidden(where, next) -%}
+<input type="hidden" name="_token" value="{{ token }}">
+<input type="hidden" name="ctx" value="{{ where }}">
+<input type="hidden" name="next" value="{{ next }}">
+{%- endmacro %}
+
+{% macro switch(t, where, next) -%}
+<form class="inline" method="post" action="/tasks/{{ t.id }}/enabled"
+      hx-post="/tasks/{{ t.id }}/enabled" hx-target="{{ 'closest tr' if where == 'row' else 'this' }}" hx-swap="outerHTML">
+  {{ hidden(where, next) }}
+  <input type="hidden" name="enabled" value="{{ '0' if t.enabled else '1' }}">
+  <button type="submit" id="sw-{{ where }}-{{ t.id }}" class="switch" role="switch"
+          aria-checked="{{ 'true' if t.enabled else 'false' }}" aria-label="Enabled: {{ t.title }}"
+          title="{{ 'On: runs on schedule' if t.enabled else 'Off: does not run on schedule' }}"><span class="knob"></span></button>
+</form>
+{%- endmacro %}
+
+{% macro run_button(d, where, next, target) -%}
+{% set t = d.task %}
+{% set person = d.get("person") %}
+<form class="inline" method="post" action="/tasks/{{ t.id }}/run"
+      hx-post="/tasks/{{ t.id }}/run" hx-target="{{ target }}" hx-swap="outerHTML">
+  {{ hidden(where, next) }}
+  <button type="submit" id="run-{{ where }}-{{ t.id }}" class="btn {{ 'sm' if where == 'row' else 'block' }}"
+          {% if d.active %}disabled title="A run is already {{ d.active.status }}"
+          {%- elif person %}disabled title="Assigned to {{ person.name }}, a person: no agent runs it. Move it by hand, or assign it to an agent." aria-describedby="run-person-{{ t.id }}"{% endif %}>
+    {{- "Run in background" if t.kind == "once" else "Run now" -}}
+  </button>
+  {% if person and not d.active %}<p class="task-person-note" id="run-person-{{ t.id }}">Assigned to {{ person.name }}, a person: no agent runs it. Move it by hand, or assign it to an agent.</p>{% endif %}
+</form>
+{%- endmacro %}
+
+{# Stop a queued or running run; `run` is its row. With `target` the answer replaces
+   that element (the run box), without it the page reloads. #}
+{% macro stop_button(run, where, next, target="", block=False) -%}
+<form class="inline" method="post" action="/runs/{{ run.id }}/cancel"
+      hx-post="/runs/{{ run.id }}/cancel"{% if target %} hx-target="{{ target }}" hx-swap="outerHTML"{% endif %}
+      hx-confirm="{{ 'Remove run ' ~ run.id ~ ' from the queue?' if run.status == 'queued' else 'Stop run ' ~ run.id ~ '? The agent and everything it started are killed, and the run is not retried. Its work in the repository stays as it is.' }}">
+  {{ hidden(where, next) }}
+  <button type="submit" id="stop-{{ where }}-{{ run.id }}" class="btn danger{{ ' block' if block }}">Stop</button>
+</form>
+{%- endmacro %}
+
+{% macro time(epoch, prefix="", upcoming=False) -%}
+{% if epoch %}<time datetime="{{ epoch|abs_time }}" title="{{ epoch|abs_time }}">{{ prefix }}{{ (epoch|upcoming_time) if upcoming else (epoch|rel_time) }}</time>{% else %}<span class="muted">never</span>{% endif %}
+{%- endmacro %}
+
+{% macro copy(text, label="Copy", kind="") -%}
+<button type="button" class="btn sm copy{{ ' ' ~ kind if kind }}" data-copy="{{ text }}">{{ label }}</button>
+{%- endmacro %}
+
+{% macro plus() -%}
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M8 3.5v9m-4.5-4.5h9"/></svg>
+{%- endmacro %}
+
+{# The heading every tab starts with; the caller block holds the actions. #}
+{# `back` is (href, label); `meta` is rendered markup (a `{% set meta %}` block) shown beside it;
+   `mark` replaces the icon tile (a project's logo). #}
+{% macro page_head(title, subtitle, icon, back=none, meta=none, mark=none) -%}
+<header class="page-head">
+  <div class="page-title">
+    <h1>
+      {% if mark %}{{ mark }}{% else %}<span class="page-icon" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+        {%- if icon == "recurring" -%}
+          <path d="M4 11a8 8 0 0 1 13.7-5.2L20 8"/><path d="M20 4v4h-4"/><path d="M20 13a8 8 0 0 1-13.7 5.2L4 16"/><path d="M4 20v-4h4"/>
+        {%- elif icon == "agents" -%}
+          <circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19.5a5.5 5.5 0 0 1 11 0"/><circle cx="17" cy="9.5" r="2.4"/><path d="M15.6 14.6a4.5 4.5 0 0 1 5 4.9"/>
+        {%- elif icon == "home" -%}
+          <path d="M4 10.5 12 4l8 6.5"/><path d="M6 9v9.5a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M10 20v-5.5h4V20"/>
+        {%- elif icon == "run" -%}
+          <circle cx="12" cy="12" r="8.5"/><path d="m10.2 8.8 5 3.2-5 3.2z"/>
+        {%- elif icon == "info" -%}
+          <circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.2"/><circle cx="12" cy="8" r=".6" fill="currentColor"/>
+        {%- elif icon == "notes" -%}
+          <path d="M6 3.5h9l3.5 3.5v13.5H6z"/><path d="M14.5 3.5V7.5h4M9 12h6M9 15.5h6"/>
+        {%- elif icon == "alert" -%}
+          <path d="M12 4 3.5 19h17z"/><path d="M12 10v4.2"/><circle cx="12" cy="16.8" r=".6" fill="currentColor"/>
+        {%- elif icon == "lock" -%}
+          <rect x="5" y="10.5" width="14" height="9.5" rx="2.2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>
+        {%- elif icon == "projects" -%}
+          <path d="M3.5 7.5a2 2 0 0 1 2-2h3.6l2 2.2h7.4a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>
+        {%- else -%}
+          <path d="M12 7V4M3 12v4m18-4v4"/><circle cx="12" cy="3" r="1"/><rect x="5" y="7" width="14" height="13" rx="4"/><circle cx="9.5" cy="12.5" r=".65" fill="currentColor"/><circle cx="14.5" cy="12.5" r=".65" fill="currentColor"/><path d="M10 16c.9 1 3.1 1 4 0"/>
+        {%- endif -%}
+        </svg>
+      </span>{% endif %}
+      <span class="page-h1-text">{{ title }}</span>
+    </h1>
+    {% if back or meta or subtitle %}<div class="page-sub">
+      {%- if back %}<a class="page-back" href="{{ back[0] }}"><span aria-hidden="true">←</span> {{ back[1] }}</a>{% endif -%}
+      {%- if meta %}<span class="page-meta">{{ meta }}</span>{% endif -%}
+      {%- if subtitle %}<p>{{ subtitle }}</p>{% endif -%}
+    </div>{% endif %}
+  </div>
+  <div class="page-actions">{{ caller() }}</div>
+</header>
+{%- endmacro %}
+
+{% macro tag(label) -%}
+{% if label %}<span class="tag {{ label|tag_class }}">{{ label }}</span>{% endif %}
+{%- endmacro %}
+
+{# One-click status: four buttons instead of a dropdown. #}
+{% macro status_pills(t, next) -%}
+<form class="status-pills" method="post" action="/tasks/{{ t.id }}/status"
+      hx-post="/tasks/{{ t.id }}/status" hx-target="this" hx-swap="outerHTML" role="group" aria-label="Status of {{ t.title }}">
+  {{ hidden("status", next) }}
+  {% for value, label in GROUPS %}
+  <button type="submit" name="status" value="{{ value }}" class="status-pill st-{{ value }}" aria-pressed="{{ 'true' if value == t.status else 'false' }}">
+    <span class="dot" aria-hidden="true"></span>{{ label }}
+  </button>
+  {% endfor %}
+</form>
+{%- endmacro %}
+
+{# An avatar: `a` is `agent|agent_face` or `run|run_agent`. It wears the
+   agent's icon when it has one, else its initial. #}
+{% macro face(a, size="") -%}
+{% if a %}{% set icon = a.icon if a.icon is defined else none %}<span class="agent-face{{ ' ' ~ size if size }} {{ a.cls }}{{ ' has-icon' if icon }}{{ ' is-human' if a.get('human') }}" aria-hidden="true">{% if icon %}{{ icon|icon_svg }}{% else %}{{ a.initial }}{% endif %}</span>{% endif %}
+{%- endmacro %}
+
+{# The small project mark of the tab bar and the task facts. #}
+{% macro ptab_mark(name, logo=none) -%}
+<span class="ptab-mark{{ ' has-logo' if logo }}" aria-hidden="true">{% if logo %}<img src="/logos/{{ logo }}" alt="" width="22" height="22" decoding="async">{% else %}{{ name[:1]|upper }}{% endif %}</span>
+{%- endmacro %}
+
+{# A project's mark: its uploaded logo, else the first letter of its name. #}
+{% macro project_mark(p, size="") -%}
+{% set logo = p.logo if p.logo is defined else none %}
+{% if logo %}<span class="project-monogram has-logo{{ ' ' ~ size if size }}" aria-hidden="true"><img src="/logos/{{ logo }}" alt="" width="64" height="64" decoding="async"></span>
+{% else %}<span class="project-monogram{{ ' ' ~ size if size }}" aria-hidden="true">{{ p.name[:1]|upper }}</span>{% endif %}
+{%- endmacro %}
+
+{% macro globe() -%}
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14C6.2 12.3 5.4 10.3 5.4 8S6.2 3.7 8 2z"/></svg>
+{%- endmacro %}

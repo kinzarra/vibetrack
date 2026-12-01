@@ -1,0 +1,25 @@
+{% from "macros.html" import face %}
+{% set t = d.task %}
+{% set rv = d.reviewer %}
+<section id="task-reviewer" class="side-card task-reviewer" aria-labelledby="h-reviewer">
+  <h2 id="h-reviewer">Reviewer</h2>
+  {% if rv %}
+  <p class="agent-card">
+    {{ face(d.reviewer_face, "lg") }}
+    <span class="agent-card-text">
+      <strong>{{ rv.name }}</strong>
+      <span>{{ "Agent" if rv.kind == "agent" else "Person" }} · {{ {"task": "picked for this task", "project": "the project's reviewer", "owner": "default: the owner"}[d.reviewer_source] }}</span>
+    </span>
+  </p>
+  {% endif %}
+  {% if t.kind == "once" %}
+  <form method="post" action="/tasks/{{ t.id }}/reviewer" hx-post="/tasks/{{ t.id }}/reviewer" hx-trigger="change"
+        hx-target="#task-reviewer" hx-swap="outerHTML" hx-disabled-elt="find select">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/tasks/{{ t.id }}">
+    <label class="sr" for="task-reviewer-select">Switch reviewer</label>
+    {% with select_id="task-reviewer-select", agents=d.agents, people=d.people, agent_actor=d.agent_actor, selected=d.reviewer_selected, default_label="Default (project's reviewer, else the owner)" %}{% include "partials/reviewer_select.html" %}{% endwith %}
+    <noscript><button type="submit" class="btn sm">Switch</button></noscript>
+  </form>
+  {% endif %}
+</section>

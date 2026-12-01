@@ -1,0 +1,63 @@
+{% from "macros.html" import badge, copy, face, stop_button, tag, time with context %}
+{% set run = r.run %}
+{% set state = run|run_state %}
+{% set who = run|run_agent %}
+<aside id="run-head" class="detail-side" aria-label="Run details"{% if r.active %} hx-get="/partials/runs/{{ run.id }}/head?v={{ v }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  <section class="runbox run-state-card s-{{ state }}" aria-label="State">
+    {% if who %}
+    <div class="agent-card">
+      {{ face(who, "lg") }}
+      <div class="agent-card-text">
+        <strong>{{ who.name }}</strong>
+        <span>{% if run.status == "running" %}{{ "continues the task" if run.resume_session and run.resume_session == run.session_id else "working now" }}{% elif run.status == "queued" %}up next{% else %}{{ "continued the task" if run.resume_session and run.resume_session == run.session_id else "ran this" }}{% endif %}</span>
+      </div>
+      {% if who.short %}<code class="agent-session" title="Working session {{ who.session }}: the agent's notes on this task. Continue it in a terminal to talk to the agent.">session {{ who.short }}</code>{% endif %}
+    </div>
+    {% endif %}
+    <div class="run-state-line">
+      {{ badge(state) }}
+      <span class="run-state-text">{% if r.waits %}{{ r.waits }}{% else %}{{ {
+        "queued": "Waiting for a free agent",
+        "running": "Running now",
+        "ok": "Finished",
+        "blocked": "Could not finish the task",
+        "failed": "Failed",
+        "timeout": "Stopped: took too long",
+        "interrupted": "Interrupted",
+        "cancelled": "Stopped by you",
+        "limited": "Stopped by the usage limit. The task continues after the reset",
+      }.get(state, state) }}{% endif %}</span>
+      {% if r.active %}{{ stop_button(run, "run", "/runs/" ~ run.id) }}{% endif %}
+    </div>
+  </section>
+
+  <section class="side-card" aria-labelledby="h-run-details">
+    <h2 id="h-run-details">Details</h2>
+    <dl class="facts-list">
+      <div><dt>Reason</dt><dd>{{ run|trigger_label }}</dd></div>
+      <div><dt>Attempt</dt><dd class="num">{{ run.attempt }}{% if run.trigger == "retry" %} of {{ r.max_attempts }}{% endif %}</dd></div>
+      <div><dt>Started</dt><dd>{% if run.started_at %}{{ time(run.started_at) }}{% else %}<span class="muted">queued {{ run.queued_at|rel_time }}</span>{% endif %}</dd></div>
+      <div><dt>Duration</dt><dd class="num">{{ (run|run_duration) or "–" }}</dd></div>
+      <div><dt>Exit code</dt><dd class="num">{{ run.exit_code if run.exit_code is not none else "–" }}</dd></div>
+      {% if run.model %}
+      <div><dt>Model</dt><dd class="run-model"><strong>{{ run.model }}</strong>{% if run.model_reason %} · {{ run.model_reason }}{% endif %}</dd></div>
+      {% endif %}
+      {% if run.purpose == "plan" %}
+      <div><dt>Kind</dt><dd>Planning the epic (reads only)</dd></div>
+      {% endif %}
+      {% if r.repo %}
+      <div><dt>Repository</dt><dd>{{ tag(r.repo.label) }} <code class="path" title="{{ r.repo.path }}">{{ r.repo.path|tilde }}</code></dd></div>
+      {% endif %}
+    </dl>
+  </section>
+
+  {% if r.resume %}
+  <section class="side-card hand" aria-labelledby="h-resume">
+    <h2 id="h-resume">Continue in your terminal</h2>
+    <p class="side-label">Opens this session with everything the agent already knows.</p>
+    <div class="term" title="{{ r.resume }}"><span class="term-prompt" aria-hidden="true"></span><code>{{ r.resume }}</code></div>
+    {{ copy(r.resume, "Copy command", "primary") }}
+  </section>
+  {% endif %}
+</aside>
+{% if oob is defined and oob %}<span id="run-badge" class="run-badge" hx-swap-oob="true">{{ badge(state) }}</span>{% endif %}

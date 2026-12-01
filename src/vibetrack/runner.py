@@ -1,0 +1,1052 @@
+"""Executes one run: a headless `claude -p` in the task's repository."""
+
+import json
+import re
+import os
+import shutil
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from collections import deque
+from pathlib import Path
+
+from vibetrack import (
+    access, actors, agents, attachments, db, mergequeue, paths, plans, repolock, reviews, router, store, taskqueue,
+    usage, worktree,
+)
+
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF_SEC = 120
+# How many times in a row an interrupted run is continued automatically. A
+# limit, so a scheduler that keeps crashing cannot restart the agent forever.
+MAX_CONTINUATIONS = 3
+KILL_GRACE_SEC = 10
+SUMMARY_LIMIT = 4000
+BLOCKED_NO_REASON = "The agent reported it is blocked and gave no reason. Open the run to see what it did."
+WORKTREES = paths.WORKTREES  # the data folder's sub-folder for run worktrees (paths.worktrees_dir)
+# How long `cancel_run` waits for the process that owns a run to record the end.
+CANCEL_WAIT_SEC = 15
+ORPHAN_WAIT_SEC = 3
+STOPPED_NOTE = "Run stopped by the user"
+# What `execute` returns for a run left queued because another run holds one
+# of its repositories (see repolock.py); the scheduler takes it on a later tick.
+DEFERRED = "deferred"
+
+SYSTEM_NOTE = (
+    "You are running unattended as a VibeTrack task: nobody can answer "
+    "questions or approve prompts. Do the task, then finish with a short "
+    "summary of the outcome. Work economically: read only the files the task "
+    "needs, and while you iterate run only the tests that cover your change; "
+    "run the full test suite once, before you finish. "
+    "End your final message with exactly one line: "
+    "`RESULT: DONE` if the task was fully completed, or `RESULT: BLOCKED` if "
+    "it was not (missing access or permissions, missing information, a step "
+    "that failed). Never write DONE for work you could not do. If you were "
+    "blocked by a missing tool or access, say which VibeTrack setting would "
+    "fix it, by name: the \"Browser (Chrome)\" sticker for a website the "
+    "user is signed in to, a connector sticker such as \"ahrefs\", the "
+    "\"Shell\", \"Web\" or \"Edit files\" sticker, or the access mode."
+)
+
+# A person's notes on a plan, to the Product Owner session that wrote it.
+PLAN_REPLY_NOTE = (
+    "The person read your plan and wrote:\n\n{message}\n\n"
+    "Answer with the revised plan: a short summary and exactly one ```json block "
+    "in the same shape as before, then the RESULT line."
+)
+
+# One run's log is the whole `claude` stream, which can hold base64 screenshots
+# and whole files. A single event over LOG_LINE_MAX and anything past
+# LOG_MAX_BYTES (characters, close enough) is left out of the file; the run's
+# result event is always kept. The run itself is not affected.
+LOG_MAX_BYTES = 32 * 1024 * 1024
+LOG_LINE_MAX = 256 * 1024
+
+
+class RunLog:
+    """The log file of one run, with the size limits above."""
+
+    def __init__(self, handle, limit: int | None = None, line_limit: int | None = None) -> None:
+        self.handle = handle
+        self.limit = LOG_MAX_BYTES if limit is None else limit
+        self.line_limit = LOG_LINE_MAX if line_limit is None else line_limit
+        self.size = 0
+        self.skipped = 0
+        self.skipped_chars = 0
+
+    def write(self, line: str, essential: bool = False) -> None:
+        if not essential and (len(line) > self.line_limit or self.size + len(line) > self.limit):
+            self.skipped += 1
+            self.skipped_chars += len(line)
+            return
+        self.handle.write(line)
+        self.handle.flush()  # the run page follows the file while the run is live
+        self.size += len(line)
+
+    def close(self) -> None:
+        try:
+            if self.skipped:
+                note = {
+                    "type": "vibetrack_note",
+                    "text": f"{self.skipped} events ({self.skipped_chars // 1024} KB) are not in this log: "
+                            "too large or past the size limit of a run log.",
+                }
+                self.handle.write(json.dumps(note) + "\n")
+        finally:
+            self.handle.close()
+
+
+# The line may carry a reason after the word ("RESULT: BLOCKED - no VIBETR-7").
+VERDICT = re.compile(r"^[\s`*_>]*RESULT:\s*(DONE|BLOCKED)(?:\b.*)?$", re.IGNORECASE)
+
+
+def split_verdict(text: str | None) -> tuple[str | None, str | None]:
+    """Take the agent's `RESULT:` line off the end of its final message.
+    Returns (outcome, text without that line); outcome is None if it is missing."""
+    if not text:
+        return None, text
+    lines = text.rstrip().split("\n")
+    for index in range(len(lines) - 1, max(len(lines) - 4, -1), -1):
+        match = VERDICT.match(lines[index])
+        if match:
+            rest = "\n".join(lines[:index] + lines[index + 1:]).strip()
+            return match.group(1).lower(), rest
+        if lines[index].strip():
+            break
+    return None, text
+
+# Set when the daemon itself was started from inside a Claude Code session;
+# a child must not inherit its parent's session identity.
+SESSION_ENV = (
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+)
+
+
+def find_claude() -> str | None:
+    override = os.environ.get("VIBETRACK_CLAUDE_BIN")
+    if override:
+        return override
+    found = shutil.which("claude")
+    if found:
+        return found
+    for candidate in ("~/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"):
+        path = Path(candidate).expanduser()
+        if path.exists():
+            return str(path)
+    return None
+
+
+# VibeTrack runs on the user's Claude subscription login. A key that happens
+# to be exported in the shell would silently switch unattended runs to paid
+# API billing, so it is removed unless the user opts in.
+API_KEY_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+USE_API_KEY_ENV = "VIBETRACK_USE_API_KEY"
+
+
+def child_env() -> dict[str, str]:
+    drop = set(SESSION_ENV)
+    if os.environ.get(USE_API_KEY_ENV) != "1":
+        drop.update(API_KEY_ENV)
+    return {k: v for k, v in os.environ.items() if k not in drop}
+
+
+def agent_env() -> dict[str, str]:
+    """The environment of an agent's Claude process. It carries `VIBETRACK_AGENT_RUN=1`
+    and the live data folder, so any VibeTrack code the agent runs (its own worktree's
+    copy, a test) refuses to write to the live database; the MCP server, which
+    is how the agent reports, is the one exception (see `db.allow_agent_writes`)."""
+    return {**child_env(), db.AGENT_RUN_ENV: "1", db.LIVE_HOME_ENV: str(paths.home())}
+
+
+def repos_note(repos: list[tuple[str, str | None]]) -> str | None:
+    """For a project with several repositories: which folder is which. The
+    first one is the working directory. Labels are user text, limited by
+    `store.clean_label` to one short printable line, and given as data."""
+    if len(repos) < 2:
+        return None
+    lines = ["This project has several repositories (labels are names the user gave them):"]
+    for index, (path, label) in enumerate(repos):
+        role = json.dumps(label, ensure_ascii=False) if label else "no label"
+        where = " (working directory)" if index == 0 else ""
+        lines.append(f"- {json.dumps(path, ensure_ascii=False)}: {role}{where}")
+    return "\n".join(lines)
+
+
+def worktree_note(root: Path, branch: str, base: str) -> str:
+    return (
+        f"You are working in an isolated git worktree, {json.dumps(str(root))}, on the branch "
+        f"{json.dumps(branch)}, made from commit {base[:12]}. It is not the user's own working copy: "
+        "your changes stay here until the user reviews them. Stay on this branch (do not switch branches "
+        "or push), and leave your work in the files here; committing it to this branch is fine."
+    )
+
+
+CONTINUE_NOTE = (
+    "Continue this task from where you stopped. If you think it is already "
+    "finished, check the result and say so.\n\nThe task:\n"
+)
+# The user's reply after reviewing the work, to the same session...
+REPLY_NOTE = (
+    "The user reviewed your work and replied:\n\n{message}\n\n"
+    "Continue the task accordingly. End with the RESULT line as before."
+)
+# What the merge queue's message to the agent ends with (see mergequeue.py).
+MERGE_END_NOTE = "\n\n(This message comes from VibeTrack's merge queue, not from the user.)"
+# ...or, when that session cannot be resumed, to a fresh agent after the prompt.
+PREVIOUS_LIMIT = 3000
+# A run that continues work the subscription's usage limit cut off: the same
+# session when it can be resumed, else a new agent that is told about the
+# partial work (it is in the worktree when that was taken up again).
+LIMIT_RESUME_NOTE = (
+    "The subscription usage limit has been reset. Continue from where you stopped. "
+    "If you think the task is already finished, check the result and say so."
+)
+LIMIT_FRESH_WORKTREE_NOTE = (
+    "\n\nAn earlier agent worked on this task and was cut off by the subscription usage limit; "
+    "its session cannot be continued. Its partial work is already in this worktree: run `git status` "
+    "and `git diff --stat` (and `git log`) to see what is done, and continue from there instead of "
+    "starting over."
+)
+LIMIT_FRESH_NOTE = (
+    "\n\nAn earlier agent worked on this task and was cut off by the subscription usage limit; "
+    "its session cannot be continued and its worktree is not available. Check what is already done "
+    "before you start."
+)
+
+
+REVIEW_NOTE = """\
+You are the reviewer of VibeTrack task {ref}: {title}. Review the work of {worker}; do not do it again and do not change any files.
+
+The task:
+{prompt}
+
+What the agent reported:
+{result}
+{where}
+Check that the work does what the task asks (read the changes, run the project's checks if that helps). Then give your verdict exactly once, with the VibeTrack MCP tool `review_task` (id "{ref}"):
+- verdict "approve" when the task is done (a short comment is welcome);
+- verdict "request_changes" with a body that says exactly what has to change: the text goes to {worker}, which continues the task.
+(This message comes from VibeTrack, not from the user.) If the tool is not available, say so and end with `RESULT: BLOCKED`."""
+REVIEW_WHERE = (
+    "\nThe changes are on the branch {branch} (made from commit {base}); this folder is a checkout of it. "
+    "`git diff {base}..HEAD` shows them.\n"
+)
+
+
+INTERACTIVE_NOTE = (
+    "\n\nAn interactive Claude Code session worked on this task before you. "
+    "Its last note:\n{note}"
+)
+
+
+def clip_previous(text: str) -> str:
+    text = text.strip()
+    return text[:PREVIOUS_LIMIT].rstrip() + " [cut]" if len(text) > PREVIOUS_LIMIT else text
+
+
+def review_input(conn, run, task) -> str:
+    """The prompt of a review run: the task, what its agent reported and where
+    the changes are, and how to give the verdict."""
+    ref = store.ref_of(conn, task["id"])
+    work = conn.execute(
+        "SELECT r.summary, r.error, r.branch, r.base_commit, a.name AS agent FROM runs r "
+        "LEFT JOIN agents a ON a.id = r.agent_id WHERE r.task_id = ? AND r.trigger != 'review' "
+        "AND r.status != 'queued' ORDER BY r.id DESC LIMIT 1", (task["id"],)).fetchone()
+    note = conn.execute("SELECT c.body FROM comments c JOIN actors a ON a.id = c.actor_id "
+                        "WHERE c.task_id = ? AND a.kind = 'agent' ORDER BY c.id DESC LIMIT 1", (task["id"],)).fetchone()
+    result = (work["summary"] or work["error"]) if work else None
+    result = clip_previous(result or (note["body"] if note else "") or "(nothing reported)")
+    branch = conn.execute("SELECT branch, base_commit FROM runs WHERE task_id = ? AND branch IS NOT NULL "
+                          "ORDER BY id DESC LIMIT 1", (task["id"],)).fetchone()
+    where = REVIEW_WHERE.format(branch=branch["branch"], base=branch["base_commit"][:12]) if branch else ""
+    return REVIEW_NOTE.format(ref=ref, title=task["title"], prompt=task["prompt"], result=result, where=where,
+                              worker=(work["agent"] if work and work["agent"] else "the assignee"))
+
+
+def run_input(conn, run, task, resume: bool, files_note: str, reused: bool = False) -> str:
+    """What the run writes to the agent's stdin. `reused`: the run works in
+    the worktree of the run it continues."""
+    if run["trigger"] == reviews.TRIGGER:
+        return review_input(conn, run, task)
+    if agents.field(run, "purpose") == plans.PURPOSE and run["trigger"] != "limit":
+        message = agents.field(run, "message")
+        if resume and message:
+            return PLAN_REPLY_NOTE.format(message=message)
+        return plans.prompt(conn, task, message) + files_note
+    if run["trigger"] == "limit":
+        if resume:
+            return LIMIT_RESUME_NOTE
+        return task["prompt"] + files_note + (LIMIT_FRESH_WORKTREE_NOTE if reused else LIMIT_FRESH_NOTE)
+    message = agents.field(run, "message")
+    if mergequeue.is_merge_run(run) and message:
+        # the merge queue asks the agent that did the task to settle something in its worktree
+        return (message + MERGE_END_NOTE if resume
+                else task["prompt"] + files_note + "\n\nYour changes were not merged yet:\n" + message + MERGE_END_NOTE)
+    # A fresh agent after an interactive session gets that session's last note.
+    # (`task` is the row read before this run claimed the task.)
+    interactive = None if resume else store.interactive_note(conn, task)
+    if not message:
+        text = (CONTINUE_NOTE if resume else "") + task["prompt"] + files_note
+        if interactive and interactive.strip():
+            text += INTERACTIVE_NOTE.format(note=clip_previous(interactive))
+        return text
+    if resume:
+        return REPLY_NOTE.format(message=message)
+    text = task["prompt"] + files_note
+    if interactive and interactive.strip():
+        result = clip_previous(interactive)
+    else:
+        previous = conn.execute(
+            "SELECT summary, error FROM runs WHERE task_id = ? AND id < ? AND trigger != 'review' "
+            "AND (summary IS NOT NULL OR error IS NOT NULL) ORDER BY id DESC LIMIT 1",
+            (task["id"], run["id"]),
+        ).fetchone()
+        result = clip_previous(previous["summary"] or previous["error"] or "") if previous else ""
+    if result:
+        return text + f"\n\nPrevious result:\n{result}\n\nThe user replied:\n{message}"
+    return text + f"\n\nThe user added:\n{message}"
+
+
+def deny_rules(task_id: int | None = None) -> list[str]:
+    """Best-effort rules that keep an unattended run away from VibeTrack's own
+    data and dashboard: the database, the login secret, run logs, other tasks'
+    attachments, and shell commands that name the dashboard's address.
+
+    These are Claude Code permission rules, not a sandbox: an agent with
+    Shell can still reach the same files by another route (a script, a
+    differently spelled path), and the Browser sticker drives the user's real
+    Chrome, which is logged in to the dashboard. The task's own attachments
+    stay readable, because the agent is asked to read them."""
+    home = paths.home().resolve()
+    root = "/" + str(home)  # `//path` is an absolute path in a permission rule
+    rules = [
+        f"Read({root}/vibetrack.db*)",
+        f"Read({root}/secret*)",
+        f"Read({root}/*.log)",
+        f"Read({root}/*.log.*)",  # daemon.log.1, kept by housekeeping
+        f"Read({root}/*.lock)",
+        f"Read({root}/logs/**)",
+    ]
+    # Nothing in the data folder may be edited, except the worktrees: that is
+    # where the run works, and a deny rule beats any allow rule, so a rule for
+    # the whole folder would lock the agent out of its own checkout. Each
+    # entry is denied by name instead, plus the files that appear while a run
+    # is going (a rotated daemon log, the settings file, the logs folder).
+    fixed = ("vibetrack.db*", "secret*", "*.log", "*.log.*", "*.lock", "settings.json*", "logs/**", "attachments/**")
+    rules += [f"Edit({root}/{pattern})" for pattern in fixed]
+    for entry in sorted(home.iterdir(), key=lambda e: e.name):
+        if entry.name == WORKTREES:
+            continue
+        rules.append(f"Edit({root}/{entry.name})")
+        if entry.is_dir() and not entry.is_symlink():
+            rules.append(f"Edit({root}/{entry.name}/**)")
+    folder = home / "attachments"
+    if folder.is_dir():
+        # Files are shared by content (`<sha256>.<ext>`), so the folder is
+        # readable and every file the task does not use is denied by name;
+        # previews and the old per-task folders other than its own as well.
+        own_dir = str(int(task_id)) if task_id is not None else None
+        own = attachments.own_files(task_id) if task_id is not None else set()
+        for entry in sorted(folder.iterdir(), key=lambda e: e.name):
+            if entry.is_dir():
+                if entry.name != own_dir:
+                    rules.append(f"Read({root}/attachments/{entry.name}/**)")
+            elif entry.name not in own:
+                rules.append(f"Read({root}/attachments/{entry.name})")
+    port = paths.web_port()
+    for host in ("127.0.0.1", "localhost", "0.0.0.0"):
+        rules.append(f"Bash(*{host}:{port}*)")
+    rules += ["WebFetch(domain:127.0.0.1)", "WebFetch(domain:localhost)"]
+    return rules
+
+
+def run_settings(task_id: int | None = None) -> str:
+    """The `--settings` JSON of a run. Claude Code merges its deny list with
+    the user's and the repository's, and a deny rule beats any allow rule."""
+    return json.dumps({"permissions": {"deny": deny_rules(task_id)}}, separators=(",", ":"))
+
+
+def pick_model(conn, task, run, settings: dict, planning: bool) -> tuple[dict, str | None, str | None]:
+    """The run's settings with a real model in place of "auto", the model and
+    why it was picked (both recorded on the run; None when Claude Code's own
+    default is used). A planning run reads only (see plans.py)."""
+    if planning:
+        settings = plans.run_settings(settings)
+        explicit = agents.field(settings.get("agent"), "model") not in (None, "", router.AUTO)
+        reason = "the Product Owner's model" if explicit else router.choose(conn, task, run, purpose="plan")[1]
+        return settings, settings["model"], reason
+    if settings.get("model") == router.AUTO:
+        model, reason = router.choose(conn, task, run)
+        return {**settings, "model": model}, model, reason
+    if settings.get("model"):
+        on_task = agents.field(task, "model") not in (None, "")
+        return settings, settings["model"], "set on the task" if on_task else "the agent's model"
+    return settings, None, None
+
+
+def build_command(
+    claude: str, task, session_id: str, extra_dirs: list[str], note: str | None = None,
+    resume: bool = False, settings: dict | None = None,
+) -> list[str]:
+    """`settings` are the effective run settings from `agents.resolve`;
+    without them the task's own settings are used.
+
+    Values that come from the user go after `=` (`--model=x`), so a value can
+    never be read as another flag; they are validated in `store` as well."""
+    settings = settings or agents.plain(task)
+    system = SYSTEM_NOTE
+    for extra in (note, agents.BROWSER_NOTE if settings["use_browser"] else None, agents.role_note(settings)):
+        if extra:
+            system += "\n\n" + extra
+    cmd = [
+        claude,
+        "--print",
+        "--output-format", "stream-json",
+        "--verbose",
+        # the same agent continues its session, or a new one starts
+        "--resume" if resume else "--session-id", session_id,
+        "--name", f"vt-{task['id']}: {task['title']}"[:80],
+        "--append-system-prompt", system,
+        # Always explicit: without it a run would inherit `defaultMode` from
+        # the user's or the repository's settings, possibly looser than ours.
+        f"--permission-mode={access.cli_mode(settings['permission_mode'])}",
+        f"--settings={run_settings(task['id'])}",
+    ]
+    if settings["model"]:
+        cmd.append(f"--model={settings['model']}")
+    if settings["effort"]:
+        cmd.append(f"--effort={settings['effort']}")
+    if settings["allowed_tools"]:
+        cmd.append(f"--allowed-tools={settings['allowed_tools']}")
+    if settings["use_browser"]:
+        cmd += ["--chrome"]
+    for directory in extra_dirs:
+        cmd.append(f"--add-dir={directory}")
+    return cmd
+
+
+def kill_group(pid: int) -> None:
+    """Terminate the child's whole process group (it runs in its own session)."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        if sig is signal.SIGTERM:
+            deadline = threading.Event()
+            for _ in range(KILL_GRACE_SEC * 10):
+                try:
+                    os.killpg(pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    return
+                deadline.wait(0.1)
+
+
+class Registry:
+    """Processes the daemon is running right now, so shutdown can stop them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: dict[int, subprocess.Popen] = {}
+
+    def add(self, run_id: int, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs[run_id] = proc
+
+    def remove(self, run_id: int) -> None:
+        with self._lock:
+            self._procs.pop(run_id, None)
+
+    def get(self, run_id: int) -> subprocess.Popen | None:
+        with self._lock:
+            return self._procs.get(run_id)
+
+    def kill_all(self) -> None:
+        with self._lock:
+            procs = list(self._procs.values())
+        for proc in procs:
+            kill_group(proc.pid)
+
+
+def execute(run_id: int, stopping: threading.Event, registry: Registry) -> str:
+    """Run one queued run to completion. Returns the final status."""
+    conn = db.connect()
+    try:
+        return _execute(conn, run_id, stopping, registry)
+    finally:
+        conn.close()
+
+
+def prior_worktree(conn, session_id: str | None, place) -> dict | None:
+    """The worktree of the run that owned `session_id`: where its session is
+    kept and what a run that continues it works on. None if there is none, or
+    it is not a worktree of the repository the run starts in now."""
+    if not session_id or place is None:
+        return None
+    row = conn.execute(
+        "SELECT worktree, branch, base_commit FROM runs WHERE session_id = ? AND worktree IS NOT NULL "
+        "AND branch IS NOT NULL ORDER BY id DESC LIMIT 1", (session_id,),
+    ).fetchone()
+    if row is None or not row["branch"] or not row["base_commit"]:
+        return None
+    root = Path(row["worktree"])
+    return {"root": root, "branch": row["branch"], "base": row["base_commit"],
+            "cwd": worktree.cwd_in(root, place.prefix)}
+
+
+def queue_worktree(conn, run, task_id: int, place) -> dict | None:
+    """The worktree a run of the merge queue works in. A conflict or a failed
+    check is settled in the merge worktree, where the merge is built (see
+    mergequeue.py); a failed merge returned to the agent goes back to the
+    worktree of the task's latest run with a branch. Either way, whether or
+    not the agent's session can be continued there."""
+    if place is None:
+        return None
+    if run["trigger"] == reviews.TRIGGER:
+        # the reviewer reads the work where it was done (its branch, checked out again if the folder is gone)
+        row = conn.execute(
+            "SELECT id, worktree, branch, base_commit FROM runs WHERE task_id = ? AND branch IS NOT NULL "
+            "AND base_commit IS NOT NULL AND trigger != 'review' ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+        if row is None:
+            return None
+        root = Path(row["worktree"]) if row["worktree"] else worktree.run_dir(row["id"])
+        return {"root": root, "branch": row["branch"], "base": row["base_commit"],
+                "cwd": worktree.cwd_in(root, place.prefix), "shared": True}
+    if agents.field(run, "purpose") in mergequeue.IN_MERGE_WORKTREE:
+        root, branch = mergequeue.merge_place(conn, task_id)
+        if not worktree.is_worktree_of(root, place.top):
+            return None
+        return {"root": root, "branch": branch, "base": worktree.head_commit(root),
+                "cwd": worktree.cwd_in(root, place.prefix), "merge": True}
+    row = conn.execute(
+        "SELECT id, worktree, branch, base_commit FROM runs WHERE task_id = ? AND branch IS NOT NULL "
+        "AND base_commit IS NOT NULL ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    if row is None:
+        return None
+    root = Path(row["worktree"]) if row["worktree"] else worktree.run_dir(row["id"])
+    return {"root": root, "branch": row["branch"], "base": row["base_commit"],
+            "cwd": worktree.cwd_in(root, place.prefix)}
+
+
+def isolate(conn, run, task, project, place, prior, resume: bool, reuse: bool = False):
+    """Gives the run its worktree and records it on the run. A run that
+    continues a session goes back to that session's worktree (checked out
+    again from its branch if the folder is gone); when that cannot be done it
+    gets a new one, and a new session. A `prior` given with `resume` False
+    (a new agent after the usage limit) takes up the same worktree with a new
+    session. Returns (the folder `claude` starts in, the worktree, whether
+    the session is continued). Raises WorktreeError
+    when no worktree can be made: the run must not fall back to the user's
+    own folder."""
+    created = None
+    if prior is not None:
+        try:
+            worktree.restore(place.top, prior["root"], prior["branch"])
+            created = worktree.Created(prior["root"], prior["branch"], prior["base"], fresh=False)
+        except worktree.WorktreeError:
+            if reuse:
+                raise  # a run of the merge queue never starts from scratch: the changes are in that branch
+            resume = False
+    if created is None:
+        branch = worktree.branch_name(project["key"], task["number"], run["id"])
+        created = worktree.create(place.top, worktree.run_dir(run["id"]), branch)
+    if prior is not None and (prior.get("merge") or prior.get("shared")) and not created.fresh:
+        # The merge worktree is the queue's: the run records the folder it
+        # worked in, not a branch of its own (Review keeps showing the task's
+        # branch, and a later reply continues in the task's worktree).
+        conn.execute("UPDATE runs SET worktree = ? WHERE id = ?", (str(created.root), run["id"]))
+        return worktree.cwd_in(created.root, place.prefix), created, resume
+    conn.execute(
+        "UPDATE runs SET worktree = ?, branch = ?, base_commit = ? WHERE id = ?",
+        (str(created.root), created.branch, created.base, run["id"]),
+    )
+    return worktree.cwd_in(created.root, place.prefix), created, resume
+
+
+def discard_worktree(created) -> None:
+    try:
+        worktree.remove(created.root, branch=created.branch)
+    except worktree.WorktreeError:
+        pass
+
+
+def settle_empty(created, place, outcome: str | None) -> str | None:
+    """A run that ended ok without changing anything in its worktree: the
+    worktree folder goes at once (the branch, which holds nothing, until the
+    person closes the task or sends it back; see `runchanges.close_empty`),
+    and an agent that gave no verdict is taken to have stopped: `blocked`.
+    One that said DONE keeps it (some tasks are answers, not changes).
+    Returns the outcome."""
+    try:
+        empty = worktree.changes(place.top, created.base, created.branch, created.root).empty
+    except worktree.WorktreeError:
+        return outcome
+    if not empty:
+        return outcome
+    try:
+        worktree.remove(created.root, repo=place.top)
+    except worktree.WorktreeError:
+        pass
+    return outcome or "blocked"
+
+
+def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -> str:
+    run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if run is None:
+        return "missing"
+    task = conn.execute("SELECT * FROM tasks WHERE id = ?", (run["task_id"],)).fetchone()
+    repo_rows = conn.execute(
+        "SELECT id, path, label FROM repos WHERE project_id = ? "
+        "ORDER BY (id = ?) DESC, id",
+        (task["project_id"], task["repo_id"] or -1),
+    ).fetchall()
+    repos = [r["path"] for r in repo_rows]
+    project = conn.execute("SELECT key, allow_no_git FROM projects WHERE id = ?", (task["project_id"],)).fetchone()
+    # A git repository gets its own worktree (see `isolate`); the session of an
+    # earlier run lives under the folder that run worked in, so resuming looks
+    # there. Nothing is created yet: that happens once the run is claimed.
+    place = worktree.locate(repos[0]) if repos and Path(repos[0]).is_dir() else None
+    wanted = run["resume_session"] if "resume_session" in run.keys() else None
+    prior = prior_worktree(conn, wanted, place)
+    merging = mergequeue.is_merge_run(run)
+    reviewing = run["trigger"] == reviews.TRIGGER
+    if merging or reviewing:
+        target = queue_worktree(conn, run, task["id"], place)
+        if target is not None and target.get("merge") and wanted and prior is not None:
+            # Claude Code keeps a session under the folder it ran in: a copy
+            # lets the agent continue it in the merge worktree.
+            agents.copy_session(wanted, str(prior["cwd"]), str(target["cwd"]))
+        prior = target or prior
+    session_cwd = (prior and prior["cwd"]) if place else (repos[0] if repos else None)
+    resume = bool(wanted and session_cwd and agents.session_exists(wanted, session_cwd))
+    session_id = wanted if resume else str(uuid.uuid4())
+    log_path = paths.logs_dir() / f"run-{run_id}.jsonl"
+    # The agent recorded when the run was queued; a run queued without one
+    # gets the task's agent now.
+    settings = agents.resolve(conn, task, agents.field(run, "agent_id"))
+    agent_id = settings["agent"]["id"] if settings["agent"] is not None else None
+    planning = agents.field(run, "purpose") == plans.PURPOSE
+    settings, model, model_reason = pick_model(conn, task, run, settings, planning)
+
+    # The claim and the check that the run's folders are free are one write
+    # transaction (see repolock.py): the first repository is isolated when it
+    # is in git (a worktree is made of it below), the others are changed in
+    # place. A run that collides with another run stays queued for a later tick.
+    lock = repolock.arrange(repos, place.top if place is not None else None)
+    with db.tx(conn):
+        if repolock.blocker(run_id, (run["queued_at"], run_id), lock, repolock.holds(conn)) is not None:
+            claimed = conn.execute("SELECT 1 FROM runs WHERE id = ? AND status = 'queued'", (run_id,)).fetchone()
+            return DEFERRED if claimed else "skipped"
+        claimed = conn.execute(
+            "UPDATE runs SET status = 'running', started_at = ?, session_id = ?, log_path = ?, "
+            "agent_id = COALESCE(agent_id, ?), repo_keys = ?, model = ?, model_reason = ? "
+            "WHERE id = ? AND status = 'queued'",
+            (db.now(), session_id, str(log_path), agent_id, lock.dumps(), model, model_reason, run_id),
+        ).rowcount
+    if not claimed:
+        return "skipped"
+    if stopping.is_set():
+        return finish(conn, run, task, "interrupted", error="daemon is shutting down")
+    if cancel_requested(conn, run_id):
+        return finish(conn, run, task, "cancelled", error=STOPPED_NOTE)
+
+    claude = find_claude()
+    if claude is None:
+        return finish(conn, run, task, "failed", error="claude CLI not found in PATH")
+    if not repos:
+        return finish(conn, run, task, "failed", error="project has no repository")
+    cwd = repos[0]
+    if not Path(cwd).is_dir():
+        return finish(conn, run, task, "failed", error=f"repository not found: {cwd}")
+
+    created = None
+    if place is not None:
+        was_resume = resume
+        try:
+            # a run after the usage limit goes back to the worktree even when its
+            # session is gone; a run of the merge queue always works where the merge is
+            again = prior if resume or merging or reviewing or run["trigger"] == "limit" else None
+            cwd, created, resume = isolate(conn, run, task, project, place, again, resume, reuse=merging)
+            if reviewing and created is not None and created.fresh:
+                # the work's branch is gone: read in a throwaway folder, which leaves no branch of its own
+                conn.execute("UPDATE runs SET branch = NULL, base_commit = NULL WHERE id = ?", (run_id,))
+        except worktree.WorktreeError as exc:
+            return finish(conn, run, task, "failed", error=f"cannot create a git worktree for this run: {exc}")
+        if was_resume and not resume:
+            # the earlier session cannot be continued from here: a new one starts
+            session_id = str(uuid.uuid4())
+            conn.execute("UPDATE runs SET session_id = ? WHERE id = ?", (session_id, run_id))
+    elif not project["allow_no_git"]:
+        # Without git there is nothing to undo the agent's changes with, and
+        # the folder would be changed directly. Only a project that allows it
+        # in its settings runs here.
+        return finish(conn, run, task, "failed", error=f"repository is not a git repository: {cwd}")
+
+    # Only the first repository is isolated. The others (`--add-dir` below) stay
+    # the user's own folders, writable by the agent: a run has one worktree
+    # record, and the other repositories are usually read for reference.
+    # `repos_note` tells the agent which folder is which.
+    labels = [(r["path"], r["label"]) for r in repo_rows]
+    note = repos_note([(str(cwd), labels[0][1])] + labels[1:])
+    if created is not None:
+        note = "\n\n".join(filter(None, [note, worktree_note(created.root, created.branch, created.base)]))
+    # Attached screenshots and files: the agent gets their paths in the prompt
+    # and read access to the folder that holds them (other tasks' files in it
+    # are denied by `deny_rules`).
+    files_note = attachments.prompt_note(conn, task["id"])
+    extra_dirs = repos[1:] + ([str(attachments.root())] if attachments.live_rows(conn, task["id"]) else [])
+    cmd = build_command(claude, task, session_id, extra_dirs, note, resume, settings)
+    try:
+        log = RunLog(paths.open_private(log_path, "w"))
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=agent_env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+    except OSError as exc:
+        if created is not None and created.fresh:
+            discard_worktree(created)
+        return finish(conn, run, task, "failed", error=f"cannot start claude: {exc}")
+
+    registry.add(run_id, proc)
+    if task["kind"] == "once":
+        # The board shows this session as the agent on the task.
+        conn.execute(
+            "UPDATE tasks SET claimed_at = ?, claimed_session = ? WHERE id = ?",
+            (db.now(), session_id, task["id"]),
+        )
+    conn.execute("UPDATE runs SET pid = ? WHERE id = ?", (proc.pid, run_id))
+    # A stop asked for before the pid was recorded found nothing to kill. The
+    # pid is written first and the flag read second (`cancel_run` does the
+    # opposite), so one of the two always sees the other.
+    if cancel_requested(conn, run_id):
+        kill_group(proc.pid)
+
+    timed_out = threading.Event()
+
+    def on_timeout() -> None:
+        timed_out.set()
+        kill_group(proc.pid)
+
+    timer = threading.Timer(task["timeout_sec"], on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    result = None
+    tail: deque[str] = deque(maxlen=20)
+    try:
+        try:
+            reused = created is not None and not created.fresh
+            proc.stdin.write(run_input(conn, run, task, resume, files_note, reused))
+            proc.stdin.close()
+        except OSError:
+            pass
+        for line in proc.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                log.write(line)
+                if line.strip():
+                    tail.append(line.rstrip())
+                continue
+            log.write(line, essential=isinstance(event, dict) and event.get("type") == "result")
+            if isinstance(event, dict) and event.get("type") == "result":
+                result = event
+            elif isinstance(event, dict) and event.get("type") == "rate_limit_event":
+                record_usage(conn, event)
+        exit_code = proc.wait()
+    finally:
+        timer.cancel()
+        registry.remove(run_id)
+        log.close()
+
+    # `finish` turns any non-ok end of a run the user asked to stop into `cancelled`.
+    if timed_out.is_set():
+        status, error = "timeout", f"killed after {task['timeout_sec']}s"
+    elif stopping.is_set() and exit_code != 0:
+        status, error = "interrupted", "the scheduler stopped during the run; the agent continues in a new run"
+    elif exit_code == 0 and result is not None and not result.get("is_error"):
+        status, error = "ok", None
+    else:
+        error = (
+            (result or {}).get("result")
+            or (result or {}).get("subtype")
+            or "\n".join(tail)
+            or f"claude exited with code {exit_code}"
+        )
+        # The subscription's limit is not the agent's failure: the work waits
+        # for the reset and continues (`taskqueue.continue_limited`).
+        status = "limited" if taskqueue.hit_limit(error) else "failed"
+
+    outcome, summary = split_verdict((result or {}).get("result")) if status == "ok" else (None, None)
+    said_blocked = outcome == "blocked"
+    if planning:
+        # The Product Owner only reads: its plan is the result, not a branch.
+        if status == "ok":
+            outcome, summary = plans.ingest(conn, task, run_id, (result or {}).get("result"))
+        if created is not None and created.fresh:
+            discard_worktree(created)
+    elif reviewing:
+        # the reviewer only reads too: a throwaway checkout goes, the work's own worktree stays
+        if created is not None and created.fresh:
+            discard_worktree(created)
+    elif status == "ok" and created is not None and not merging:
+        outcome = settle_empty(created, place, outcome)
+    return finish(
+        conn,
+        run,
+        task,
+        status,
+        error=error,
+        summary=summary,
+        outcome=outcome,
+        exit_code=exit_code,
+        cost_usd=(result or {}).get("total_cost_usd"),
+        said_blocked=said_blocked,
+    )
+
+
+def record_usage(conn, event) -> None:
+    """Best effort: subscription usage must never affect the run."""
+    try:
+        seen = usage.from_event(event)
+        if seen:
+            usage.save(conn, seen)
+    except Exception:  # noqa: BLE001 - a display nicety, never a failure
+        pass
+
+
+def cancel_requested(conn, run_id: int) -> bool:
+    row = conn.execute("SELECT cancel_requested FROM runs WHERE id = ?", (run_id,)).fetchone()
+    return bool(row and row["cancel_requested"])
+
+
+def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=None,
+           cost_usd=None, outcome=None, expect=db.ACTIVE, said_blocked: bool = True) -> str:
+    """Record the end of a run. A run that is no longer in one of the `expect`
+    states was ended by someone else already (a stop that came first, the
+    scheduler's cleanup): nothing is written and its current status returned.
+
+    A run the user asked to stop ends as `cancelled`, however the process
+    ended (killed, timed out, scheduler stopping), unless the agent had
+    already finished the work (`ok`). Nothing continues or retries it.
+
+    A run that stopped on the usage limit (`limited`) leaves a one-off task
+    In progress, not in Review: it continues when the limit resets. A
+    planning run (an epic's Product Owner) always waits for a person in Review.
+
+    A run whose agent reported `RESULT: BLOCKED` puts a one-off task in
+    Blocked, with the agent's words as the reason. `said_blocked` is False for
+    an outcome VibeTrack inferred (`settle_empty`: no verdict and no changes):
+    the agent did not ask anyone anything, so that task waits in Review as
+    before, where the empty result is shown."""
+    planning = agents.field(run, "purpose") == plans.PURPOSE
+    with db.tx(conn):
+        current = conn.execute(
+            "SELECT status, cancel_requested FROM runs WHERE id = ?", (run["id"],)
+        ).fetchone()
+        if current is None or current["status"] not in expect:
+            return current["status"] if current else "missing"
+        if current["cancel_requested"] and status != "ok":
+            status, error, summary, outcome = "cancelled", STOPPED_NOTE, None, None
+        finished_at = db.now()
+        until = taskqueue.limit_until(conn, error, finished_at) if status == "limited" else None
+        conn.execute(
+            "UPDATE runs SET status = ?, finished_at = ?, error = ?, summary = ?, "
+            "exit_code = ?, cost_usd = ?, outcome = ?, limit_until = ? WHERE id = ?",
+            (
+                status,
+                finished_at,
+                (error or None) and str(error)[:SUMMARY_LIMIT],
+                (summary or None) and str(summary)[:SUMMARY_LIMIT],
+                exit_code,
+                cost_usd,
+                outcome,
+                until,
+                run["id"],
+            ),
+        )
+        reviewed = run["trigger"] == reviews.TRIGGER
+        continued = status == "interrupted" and not reviewed and continue_run(conn, run)
+        if reviewed and task["kind"] == "once":
+            # a review run never moves the task: the verdict does (store.submit_review)
+            store.settle_review_run(conn, run, task, status)
+        elif status == "cancelled":
+            # The task stays where it is (In progress for a one-off task: the
+            # person decides what happens next, and a task back in To do
+            # would be taken by the queue at once). The feed says why.
+            conn.execute(
+                "INSERT INTO comments (task_id, run_id, actor_id, author, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (task["id"], run["id"], actors.system_id(conn), actors.SYSTEM_NAME, STOPPED_NOTE, db.now()),
+            )
+        elif task["kind"] == "once" and not continued and status != "limited":
+            # A run the agent finished (done, failed or timed out) waits for
+            # the user in Review; only a person closes a task, unless the
+            # agent may close tasks without review and the work is done.
+            # A run the agent ended saying it is blocked (`ok` with the outcome
+            # `blocked`) goes to Blocked instead, with the agent's words as
+            # the reason: it needs someone to answer, not to check its work.
+            # A failed or timed-out run is a fault of the run, not a question
+            # for anyone, so it stays in Review.
+            # A run interrupted too many times goes to Backlog, not To do:
+            # the queue would start it again, and again.
+            # Keep any status someone explicitly set while the run was active.
+            reason = None
+            if status == "interrupted":
+                column = "backlog"
+            elif status == "ok" and outcome == "blocked" and said_blocked and not planning:
+                column = "blocked"
+                reason = store.clean_reason(summary) or BLOCKED_NO_REASON
+            elif (status == "ok" and outcome != "blocked" and not planning
+                  and skips_review(conn, run, task)):
+                column = "done"
+            else:
+                column = "review"
+            moved = conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ?, blocked_reason = ? "
+                "WHERE id = ? AND status = 'in_progress'",
+                (column, db.now(), reason, task["id"]),
+            ).rowcount
+            if moved and column == "review" and not planning:
+                store.queue_review(conn, store.get_task(conn, task["id"]))
+            if status == "ok" and outcome == "done" and not planning:
+                # a project that merges by itself puts the finished work in the merge queue
+                mergequeue.auto_enqueue(conn, run, task)
+        plan_retry(conn, run, task, status, until)
+    return status
+
+
+def process_is_ours(pid: int | None) -> bool:
+    """Whether `pid` is still a `claude` started as a run's own process group.
+    A pid can be reused by an unrelated program after the run ended."""
+    if not pid:
+        return False
+    try:
+        if os.getpgid(pid) != pid:  # runs start with `start_new_session=True`
+            return False
+    except OSError:
+        return False
+    from vibetrack import scheduler
+
+    return scheduler.looks_like_claude(pid)
+
+
+def cancel_run(conn, run_id: int, registry: Registry | None = None, wait: float = CANCEL_WAIT_SEC) -> str:
+    """Stop a run for the user, from any process.
+
+    * queued: it becomes `cancelled` at once and never starts;
+    * running: the request is written to the run (`cancel_requested`) and its
+      process group is killed. The process that owns the run (the daemon)
+      sees it and records `cancelled`; this waits up to `wait` seconds for
+      that. A run nobody owns any more (its process is gone and no daemon
+      records the end) is closed here.
+
+    Returns `cancelled`, or `stopping` if the owner has not recorded the end
+    yet. Raises `store.NotFound` for an unknown run and `store.Invalid` for
+    one that already ended."""
+    flagged = conn.execute(
+        "UPDATE runs SET cancel_requested = 1 WHERE id = ? AND status IN ('queued', 'running')", (run_id,)
+    ).rowcount
+    run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if run is None:
+        raise store.NotFound(f"no run {run_id}")
+    if not flagged:
+        raise store.Invalid(f"run {run_id} already ended ({run['status']}), there is nothing to stop")
+    task = conn.execute("SELECT * FROM tasks WHERE id = ?", (run["task_id"],)).fetchone()
+    if run["status"] == "queued":
+        if finish(conn, run, task, "cancelled", error=STOPPED_NOTE, expect=("queued",)) == "cancelled":
+            return "cancelled"
+        run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()  # it just started
+    proc = registry.get(run_id) if registry else None
+    pid = proc.pid if proc else (run["pid"] if process_is_ours(run["pid"]) else None)
+    if pid:
+        kill_group(pid)
+    # With a process to kill, its owner records the end within moments. A
+    # recorded pid that is not ours (gone, or reused) leaves nobody to do it
+    # unless the owner is just noticing the exit: give it a short time.
+    gone = pid is None and run["pid"] is not None
+    deadline = time.monotonic() + (min(wait, ORPHAN_WAIT_SEC) if gone else wait)
+    while True:
+        run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if run["status"] not in db.ACTIVE:
+            return run["status"]
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    if run["status"] == "running" and run["pid"] and not process_is_ours(run["pid"]):
+        return finish(conn, run, task, "cancelled", error=STOPPED_NOTE, expect=("running",))
+    return "stopping"
+
+
+def skips_review(conn, run, task) -> bool:
+    """Whether the run's agent (else the task's) closes tasks without review.
+    Not when somebody picked a reviewer for the task or its project: that
+    reviewer reviews."""
+    if reviews.explicit(conn, store.get_task(conn, task["id"])) is not None:
+        return False
+    row = conn.execute(
+        "SELECT a.* FROM runs r JOIN agents a ON a.id = r.agent_id WHERE r.id = ?", (run["id"],)
+    ).fetchone() or agents.for_task(conn, task)
+    return bool(agents.field(row, "skip_review", 0))
+
+
+def continue_run(conn, run) -> bool:
+    """A run cut off by the scheduler stopping (a restart, an update, a crash
+    or a reboot) is not lost: a new run is queued at once that resumes the
+    same Claude session, so the agent picks up where it stopped. It starts on
+    the first tick of the next scheduler. Returns False past the limit."""
+    chain = run["attempt"] if run["trigger"] == "retry" and run["resume_session"] else 0
+    if chain >= MAX_CONTINUATIONS:
+        return False
+    # The row passed in may predate the claim that recorded the session and agent.
+    session, agent_id, pid, message, queued_at, purpose = conn.execute(
+        "SELECT session_id, agent_id, pid, message, queued_at, purpose FROM runs WHERE id = ?", (run["id"],)
+    ).fetchone()
+    # A user's reply that never reached the agent (cut off before Claude
+    # started) travels on to the next run. The new run keeps the place in the
+    # line of the run it continues: it finishes the work it left in the
+    # repository before runs that were queued behind it start there.
+    run_id = db.queue_run(conn, run["task_id"], "retry", chain + 1, run["scheduled_for"], agent_id,
+                          resume_session=session, message=message if pid is None else None,
+                          queued_at=queued_at, purpose=purpose)
+    return run_id is not None
+
+
+def plan_retry(conn, run, task, status: str, limit_until: int | None = None) -> None:
+    """Failed scheduled runs get retried with backoff; a timeout is not
+    retried (it would most likely burn the same time and usage again).
+    Interrupted runs are continued right away by `continue_run`. A run that
+    stopped on the usage limit is tried again when the limit resets, with
+    the attempt it had: the limit is not a failure and costs no attempt."""
+    if task["kind"] != "recurring" or run["trigger"] == "manual":
+        return
+    if status == "limited" and limit_until is not None:
+        retry_at, attempt = limit_until, run["attempt"]
+    elif status == "failed" and run["attempt"] < MAX_ATTEMPTS:
+        retry_at, attempt = db.now() + RETRY_BACKOFF_SEC * run["attempt"], run["attempt"] + 1
+    else:
+        return
+    conn.execute(
+        "UPDATE tasks SET retry_at = ?, retry_attempt = ? WHERE id = ?",
+        (retry_at, attempt, task["id"]),
+    )

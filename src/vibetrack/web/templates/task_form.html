@@ -1,0 +1,182 @@
+{% extends "base.html" %}
+{% from "partials/task_choice.html" import task_choice, chevron %}
+{% from "macros.html" import page_head %}
+{% set recurring = kind == "recurring" %}
+{% set start_active = not task and not recurring and form.start_active|default(false) %}
+{% set to_backlog = not task and not recurring and not start_active and form.start_status|default(none) == "backlog" %}
+{% set heading = ("Edit " ~ ("recurring task" if recurring else "task")) if task else ("New recurring task" if recurring else ("New active task" if start_active else ("New task in Backlog" if to_backlog else "New task"))) %}
+{% block title %}{{ heading }}{% endblock %}
+{% block kind %}form{% endblock %}
+{% block content %}
+{% macro field_error(name) -%}
+{% if errors.get(name) %}<p class="err" id="e-{{ name }}">{{ errors[name] }}</p>{% endif %}
+{%- endmacro %}
+{% macro aria(name) -%}
+{% if errors.get(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% endif %}
+{%- endmacro %}
+{% call page_head(heading, none, "recurring" if recurring else "tasks", ("/tasks/" ~ task.id if task else ("/recurring" if recurring else "/tasks"), "Back to task" if task else ("Recurring tasks" if recurring else "Agent tasks"))) %}{% endcall %}
+<div class="task-editor">
+{% if not projects %}
+<div class="empty"><p>Tasks belong to a project. <a href="/projects/new">Create a project</a> first.</p></div>
+{% else %}
+<form class="task-editor-form form-layout" method="post" action="{{ '/tasks/' ~ task.id if task else '/tasks' }}" enctype="multipart/form-data" novalidate>
+  <input type="hidden" name="_token" value="{{ token }}">
+  <input type="hidden" name="kind" value="{{ kind }}">
+  {% if start_active %}<input type="hidden" name="start_active" value="1">{% endif %}
+  {% if to_backlog %}<input type="hidden" name="column" value="backlog">{% endif %}
+  {% if errors.get("_") %}<p class="flash form-flash" role="alert">{{ errors["_"] }}</p>{% endif %}
+
+  <div class="form-contents task-editor-grid">
+    <section class="panel form-main task-editor-panel task-editor-brief" aria-labelledby="task-brief-title">
+      <h2 id="task-brief-title">Task brief</h2>
+      <div class="field{{ ' bad' if errors.get('title') }}">
+        <label for="f-title">Title</label>
+        <input id="f-title" name="title" value="{{ form.title }}" maxlength="200" placeholder="What needs doing?" required{% if start_active and not errors %} autofocus{% endif %}{{ aria("title") }}>
+        {{ field_error("title") }}
+      </div>
+
+      <div class="field{{ ' bad' if errors.get('prompt') }}">
+        <label for="f-prompt">Prompt</label>
+        <textarea id="f-prompt" name="prompt" rows="10" maxlength="20000" placeholder="Describe the work, relevant context, and what done looks like." required{{ aria("prompt") }}>{{ form.prompt }}</textarea>
+        <p class="hint">Claude runs unattended. Include any constraints and how to verify the result.</p>
+        {{ field_error("prompt") }}
+      </div>
+      <div class="field{{ ' bad' if errors.get('files') }}">
+        <span class="field-label">Attachments</span>
+        {% with attach_id="attach-editor" %}{% include "partials/attach_field.html" %}{% endwith %}
+        {% if task %}<p class="hint">Files already attached stay; manage them on the task page.</p>{% endif %}
+        {{ field_error("files") }}
+      </div>
+    </section>
+    <aside class="panel panel-side form-aside task-editor-panel task-editor-context" aria-labelledby="task-workspace-title">
+      <h2 id="task-workspace-title">Workspace</h2>
+      <div class="field narrow{{ ' bad' if errors.get('project_id') }}">
+        <label for="f-project">Project</label>
+        {% call task_choice() %}
+          <select id="f-project" name="project_id" hx-get="/partials/repo-field" hx-trigger="change" hx-target="#repo-field" hx-swap="outerHTML"{{ aria("project_id") }}>
+            {% for p in projects %}<option value="{{ p.id }}" data-project-key="{{ p.key }}" data-agent-id="{{ agent_actor.get(p.agent_id or default_agent_id) }}"{% if form.project_id|string == p.id|string %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
+          </select>
+        {% endcall %}
+        {{ field_error("project_id") }}
+      </div>
+
+      <div class="field narrow{{ ' bad' if errors.get('assignee_id') or errors.get('agent_id') }}">
+        <label for="f-agent">Assignee</label>
+        {% with select_id="f-agent", selected=form.assignee_id, picked=form.agent_picked|default(false) %}{% include "partials/assignee_select.html" %}{% endwith %}
+        <p class="hint">An agent runs the task (model, access and working rules); a person moves it by hand and nothing runs it. <a href="/agents">Manage agents</a></p>
+        {{ field_error("assignee_id") }}{{ field_error("agent_id") }}
+      </div>
+
+      {% if not recurring %}
+      <div class="field narrow{{ ' bad' if errors.get('reviewer_id') }}">
+        <label for="f-reviewer">Reviewer</label>
+        {% with select_id="f-reviewer", selected=form.get("reviewer_id", ""), default_label="Default (project's reviewer, else you)" %}{% include "partials/reviewer_select.html" %}{% endwith %}
+        <p class="hint">Looks at the finished work in Review. An agent reviews in a run of its own and gives a verdict; a person does it on the task page.</p>
+        {{ field_error("reviewer_id") }}
+      </div>
+      {% endif %}
+
+      {% with selected=form.repo_id %}{% include "partials/repo_field.html" %}{% endwith %}
+      {{ field_error("repo_id") }}
+
+      {% if not recurring %}
+      <div class="field-row plan-fields">
+        <div class="field{{ ' bad' if errors.get('priority') }}">
+          <label for="f-priority">Priority</label>
+          {% call task_choice("priority") %}
+          <select id="f-priority" name="priority"{{ aria("priority") }}>
+            {% for value, label in (("0", "P0 · urgent"), ("1", "P1 · high"), ("2", "P2 · normal"), ("3", "P3 · low")) %}
+            <option value="{{ value }}"{% if (form.get("priority") or "2")|string|upper|replace("P", "") == value %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          {% endcall %}
+          {{ field_error("priority") }}
+        </div>
+        <div class="field{{ ' bad' if errors.get('due_at') }}">
+          <label for="f-due">Due date</label>
+          {% call task_choice("date") %}
+          <input id="f-due" name="due" type="date" value="{{ form.get('due') or '' }}"{{ aria("due_at") }}>
+          {% endcall %}
+          {{ field_error("due_at") }}
+        </div>
+      </div>
+      <div class="field narrow{{ ' bad' if errors.get('parent_id') }}">
+        <label for="f-parent">Parent task</label>
+        <input id="f-parent" name="parent" value="{{ form.get('parent') or '' }}" class="mono" placeholder="LAND-12" autocomplete="off"{{ aria("parent_id") }}>
+        <p class="hint">Makes this a subtask. The parent is in the same project.</p>
+        {{ field_error("parent_id") }}
+      </div>
+      {% if not task %}
+      <div class="field narrow{{ ' bad' if errors.get('depends_on') }}">
+        <label for="f-deps">Depends on</label>
+        <input id="f-deps" name="depends_on" value="{{ form.get('depends_on') or '' }}" class="mono" placeholder="LAND-3, LAND-4" autocomplete="off"{{ aria("depends_on") }}>
+        <p class="hint">Agents start it only once these tasks are closed. Change them later on the task page.</p>
+        {{ field_error("depends_on") }}
+      </div>
+      <div class="field">
+        <label class="check"><input type="checkbox" name="is_epic" value="1"{% if form.get('is_epic') == '1' %} checked{% endif %}> Epic: a Product Owner plans it into subtasks for the team</label>
+        <p class="hint">For big work. The Product Owner agent (an agent named or titled "Product Owner", else this task's agent) reads the project and proposes subtasks with an agent and a model each; you approve the plan before anything is built.</p>
+      </div>
+      {% endif %}
+      {% endif %}
+
+      {% if recurring %}
+      <div class="field narrow{{ ' bad' if errors.get('schedule') }}">
+        <label for="f-schedule">Schedule</label>
+        <input id="f-schedule" name="schedule" value="{{ form.schedule or '' }}" class="mono" required placeholder="daily 09:00"{{ aria("schedule") }}>
+        <p class="hint"><code>daily 09:00</code> · <code>weekdays 09:00</code> · <code>mon,thu 18:30</code> · <code>every 30m</code></p>
+        {{ field_error("schedule") }}
+      </div>
+      {% endif %}
+
+      {% set adv_open = errors.get("model") or errors.get("allowed_tools") or errors.get("timeout_sec")
+         or errors.get("permission_mode") or form.model or run_access.custom
+         or run_access.mode not in ("", "auto") or run_access.stickers|selectattr("checked")|list
+         or form.use_browser|default(false) or (form.timeout_sec|string not in ("", "1800")) %}
+      <details class="adv task-overrides"{% if adv_open %} open{% endif %}>
+        <summary>
+          <span class="task-choice-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+                 stroke-width="1.25" stroke-linecap="round" focusable="false">
+              <path d="M2.5 4h11m-11 4h11m-11 4h11"/>
+              <path d="M6 2.5v3m4 1v3m-5 1v3" stroke-width="1.75"/>
+            </svg>
+          </span>
+          Override for this task
+          {{ chevron() }}
+        </summary>
+        <p class="hint overrides-hint">Usually empty: the task runs exactly as its agent. Use this only when one task needs something different. Access can only be made stricter here; tools picked here add tools to the agent's.</p>
+        <div class="overrides-access">
+        {% with tools_hint="Adds tools to the agent's: the run may use these and everything the agent may." %}{% include "partials/access_fields.html" %}{% endwith %}
+        </div>
+        <div class="adv-grid">
+          <div class="field{{ ' bad' if errors.get('model') }}">
+            <label for="f-model">Model</label>
+            <input id="f-model" name="model" value="{{ form.model or '' }}" class="mono" placeholder="default"{{ aria("model") }}>
+            <p class="hint">Only for this task. Empty uses the agent's model.</p>
+            {{ field_error("model") }}
+          </div>
+          <div class="field{{ ' bad' if errors.get('allowed_tools') }}">
+            <label for="f-tools">Other allowed tools</label>
+            <input id="f-tools" name="allowed_tools" value="{{ run_access.custom }}" class="mono" placeholder="Bash(git *) mcp__server__tool"{{ aria("allowed_tools") }}>
+            <p class="hint">Tool rules typed by hand; like the stickers, they add tools to the agent's.</p>
+            {{ field_error("allowed_tools") }}
+          </div>
+          <div class="field{{ ' bad' if errors.get('timeout_sec') }}">
+            <label for="f-timeout">Timeout, seconds</label>
+            <input id="f-timeout" name="timeout_sec" value="{{ form.timeout_sec }}" inputmode="numeric" class="mono"{{ aria("timeout_sec") }}>
+            <p class="hint">60 to 14400. The run is stopped after this.</p>
+            {{ field_error("timeout_sec") }}
+          </div>
+        </div>
+      </details>
+    </aside>
+  </div>
+  <footer class="form-actions">
+    <a class="btn" href="{{ '/tasks/' ~ task.id if task else ('/recurring' if recurring else '/tasks') }}">Cancel</a>
+    <button class="btn primary" type="submit">{{ "Save changes" if task else "Create task" }}</button>
+  </footer>
+</form>
+{% endif %}
+</div>
+{% endblock %}

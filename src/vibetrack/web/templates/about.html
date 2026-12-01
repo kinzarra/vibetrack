@@ -1,0 +1,209 @@
+{% extends "base.html" %}
+{% from "macros.html" import copy, page_head %}
+{% from "partials/about_icons.html" import icon %}
+{% block title %}About{% endblock %}
+
+{% block kind %}about-page{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ asset('about.css') }}">
+{# Marks this version as seen (the nav dot goes away). A POST, so GET stays read-only. #}
+<div hx-post="/about/seen" hx-trigger="load" hx-swap="none" hidden></div>
+
+{% set about_mark %}<span class="page-icon" aria-hidden="true"><span class="brand-mark"><i></i><i></i><i></i></span></span>{% endset %}
+{% call page_head(project.name, project.tagline, "info", mark=about_mark) %}
+  {% if links.repository and links.repository.startswith("https://github.com/") %}
+  <a class="btn primary about-star" href="{{ links.repository }}" target="_blank" rel="noopener noreferrer"
+     title="Opens the repository: click Star at its top right">{{ icon("star", 16) }} Star on GitHub <span aria-hidden="true">↗</span></a>
+  {% endif %}
+{% endcall %}
+<div class="about">
+ <div class="about-main">
+  <section class="about-hero" aria-label="Overview">
+    <div class="about-intro">
+      <p class="about-release">
+        <span class="about-version" title="The version running on this Mac">v{{ version }}</span>
+        {% if latest and latest.version == version and latest.date %}
+        <span>Released <time datetime="{{ latest.date }}">{{ latest.date }}</time></span>
+        {% endif %}
+      </p>
+      {% set u = update_status %}
+      <form class="about-updates" method="post" action="/update/check">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <input type="hidden" name="next" value="/about">
+        <span>
+        {% if u.release %}
+          Version {{ u.release.version }} is available: see the banner above.
+        {% elif u.error %}
+          Could not check for updates: {{ u.error }}.
+        {% elif u.checked_at %}
+          You have the latest version, checked {{ u.checked_at|rel_time }}.
+        {% elif u.enabled %}
+          Not checked for updates yet.
+        {% else %}
+          Update checks are off (<code>vibetrack config update_check 1</code>).
+        {% endif %}
+        </span>
+        <button type="submit" class="btn sm ghost">Check now</button>
+      </form>
+      <p class="about-desc">{{ project.description }}</p>
+    </div>
+  </section>
+
+  <div class="about-cols">
+    <section class="about-section" aria-labelledby="how-h">
+      <h2 id="how-h">How it works</h2>
+      {% set short_video = video_id and '/shorts/' in (project.demo_video or '') %}
+      <div class="about-workflow{{ ' has-short' if short_video }}">
+        <div class="about-demo{{ ' is-short' if '/shorts/' in (project.demo_video or '') }}">
+          {% if video_id %}
+          <iframe src="https://www.youtube-nocookie.com/embed/{{ video_id }}" title="VibeTrack video walkthrough"
+                  loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+          <a class="about-video-link" href="{{ project.demo_video }}" target="_blank" rel="noopener noreferrer">{{ icon("youtube", 16) }} Watch the demo on YouTube <span aria-hidden="true">↗</span></a>
+          {% else %}
+          <div class="about-video-placeholder">
+            <span class="about-video-icon">{{ icon("play", 26) }}</span>
+            <strong>Video walkthrough</strong>
+            {% if project.demo_video %}<a href="{{ project.demo_video }}" target="_blank" rel="noopener noreferrer">Watch the demo <span aria-hidden="true">↗</span></a>
+            {% else %}<span>Coming soon</span>{% endif %}
+          </div>
+          {% endif %}
+        </div>
+        <div class="about-flow-text">
+        <ol class="about-steps">
+          <li>
+            <span class="about-step-icon">{{ icon("folder", 20) }}</span>
+            <h3>Connect a repository</h3>
+            <p>Add one or more folders to a project. Use labels like backend or frontend to identify them.</p>
+          </li>
+          <li>
+            <span class="about-step-icon">{{ icon("board", 20) }}</span>
+            <h3>Write a task</h3>
+            <p>Describe the outcome and put it on the board, or set a schedule for recurring work.</p>
+          </li>
+          <li>
+            <span class="about-step-icon">{{ icon("agent", 20) }}</span>
+            <h3>Hand it to an agent</h3>
+            <p>Run Claude Code in your project manually, on a schedule, or from the To do queue.</p>
+          </li>
+          <li>
+            <span class="about-step-icon">{{ icon("result", 20) }}</span>
+            <h3>Review the result</h3>
+            <p>Check the summary and log, then close the task or resume its session.</p>
+          </li>
+        </ol>
+        {% if links.repository and links.repository.startswith("https://github.com/") %}
+        <a class="about-guide" href="{{ links.repository }}/blob/main/docs/GETTING_STARTED.md" target="_blank" rel="noopener noreferrer">
+          <strong>New here?</strong> The step-by-step guide: install, first project, first task <span aria-hidden="true">↗</span>
+        </a>
+        {% endif %}
+        {% if short_video %}
+        <ul class="about-principles is-compact" aria-label="Principles">
+          <li>
+            <span class="about-principle-icon">{{ icon("laptop", 18) }}</span>
+            <div><h3>Runs on your Mac</h3><p>A small scheduler and a dashboard on 127.0.0.1. No server, no account.</p></div>
+          </li>
+          <li>
+            <span class="about-principle-icon">{{ icon("plan", 18) }}</span>
+            <div><h3>Uses your Claude subscription</h3><p>Runs sign in with your Claude Code login and never spend API credits.</p></div>
+          </li>
+          <li>
+            <span class="about-principle-icon">{{ icon("lock", 18) }}</span>
+            <div><h3>Your data stays here</h3><p>Tasks, runs and logs live in a SQLite file in <code>~/.vibetrack</code> and never leave the machine.</p></div>
+          </li>
+        </ul>
+        {% endif %}
+        </div>
+      </div>
+    </section>
+
+    {% if not short_video %}
+    <ul class="about-principles" aria-label="Principles">
+      <li>
+        <span class="about-principle-icon">{{ icon("laptop", 18) }}</span>
+        <div><h3>Runs on your Mac</h3><p>A small scheduler and a dashboard on 127.0.0.1. No server, no account.</p></div>
+      </li>
+      <li>
+        <span class="about-principle-icon">{{ icon("plan", 18) }}</span>
+        <div><h3>Uses your Claude subscription</h3><p>Runs sign in with your Claude Code login and never spend API credits.</p></div>
+      </li>
+      <li>
+        <span class="about-principle-icon">{{ icon("lock", 18) }}</span>
+        <div><h3>Your data stays here</h3><p>Tasks, runs and logs live in a SQLite file in <code>~/.vibetrack</code> and never leave the machine.</p></div>
+      </li>
+    </ul>
+    {% endif %}
+
+  </div>
+ </div>
+ <div class="about-aside">
+    {% if latest %}
+    <aside class="about-new" aria-labelledby="about-new-h">
+      <h2 id="about-new-h">What's new in {{ latest.version }}</h2>
+      {% if latest.title %}<p class="about-new-title">{{ latest.title }}</p>{% endif %}
+      <a href="/about/releases?version={{ latest.version }}">Read release notes <span aria-hidden="true">→</span></a>
+    </aside>
+    {% endif %}
+    <div class="about-side">
+      {% if author.name or author.bio or contacts or author.support or author.sponsor %}
+      <section class="side-card about-author" aria-labelledby="author-h">
+        <h2 id="author-h" class="sr">Author</h2>
+        <div class="about-person">
+          {% if author.name %}
+          <span class="about-avatar" aria-hidden="true">
+            {{ author.name[:1]|upper }}
+            {% if avatar_url %}<img src="{{ avatar_url }}" alt="" width="46" height="46" decoding="async" referrerpolicy="no-referrer">{% endif %}
+          </span>
+          {% endif %}
+          <div>
+            <p class="about-person-name">{{ author.name or "The author" }}</p>
+            <p class="about-muted">Made {{ project.name }}</p>
+          </div>
+        </div>
+        {% if author.bio %}<p class="about-bio">{{ author.bio }}</p>{% endif %}
+        {% if contacts %}
+        <ul class="about-contacts" aria-label="Contacts">
+          {% for c in contacts %}
+          <li class="contact-{{ c.key }}">
+            <a class="about-contact" href="{{ c.url }}" title="{{ c.text }}"{% if c.key != "email" %} target="_blank" rel="noopener noreferrer"{% endif %}>
+              <span class="about-contact-icon">{{ icon(c.key, 17) }}</span>
+              <span class="about-contact-label">{{ c.text }}</span>
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+        {% if author.sponsor %}
+        <a class="about-pill is-sponsor" href="{{ author.sponsor }}" target="_blank" rel="noopener noreferrer">{{ icon("heart", 15) }}<span>Support the project</span></a>
+        {% endif %}
+        {% if author.support %}
+        <p class="about-support">{{ icon("heart", 15) }}
+          {% if author.support_url %}<a href="{{ author.support_url }}" target="_blank" rel="noopener noreferrer">{{ author.support }}</a>{% else %}<span>{{ author.support }}</span>{% endif %}
+        </p>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      {% if links.repository or links.issues %}
+      <section class="side-card" aria-labelledby="links-h">
+        <h2 id="links-h" class="about-side-h">Project</h2>
+        <ul class="about-links">
+          {% if links.repository %}<li><a href="{{ links.repository }}" target="_blank" rel="noopener noreferrer">{{ icon("github", 16) }}<span>Source code</span></a></li>{% endif %}
+          {% if links.issues %}<li><a href="{{ links.issues }}" target="_blank" rel="noopener noreferrer">{{ icon("bug", 16) }}<span>Report a bug</span></a></li>{% endif %}
+          {% if links.producthunt %}<li><a href="{{ links.producthunt }}" target="_blank" rel="noopener noreferrer">{{ icon("producthunt", 16) }}<span>Product Hunt</span></a></li>{% endif %}
+          {% if links.docs %}<li><a href="{{ links.docs }}" target="_blank" rel="noopener noreferrer">{{ icon("book", 16) }}<span>Documentation</span></a></li>{% endif %}
+          {% if links.license %}<li><a href="{{ links.license }}" target="_blank" rel="noopener noreferrer">{{ icon("scale", 16) }}<span>License</span><span class="about-muted">{{ project.license }}</span></a></li>
+          {% else %}<li><span class="about-link-static">{{ icon("scale", 16) }}<span>License</span><span class="about-muted">{{ project.license }}</span></span></li>{% endif %}
+        </ul>
+      </section>
+      {% endif %}
+    </div>
+
+    <section class="side-card about-diag" aria-labelledby="diag-h">
+      <h2 id="diag-h" class="about-side-h">Reporting a bug?</h2>
+      <p class="about-muted">Paste this into the issue. It has versions and the data folder, nothing from your tasks.</p>
+      <pre class="about-sysinfo">{{ sysinfo }}</pre>
+      {{ copy(sysinfo, "Copy system info") }}
+    </section>
+  </div>
+</div>
+{% endblock %}

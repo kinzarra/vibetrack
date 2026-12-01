@@ -1,0 +1,46 @@
+{% from "macros.html" import face, globe %}
+{% set t = d.task %}
+{% set a = d.agent %}
+{% set person = d.person %}
+<section id="task-agent" class="side-card task-agent" aria-labelledby="h-agent">
+  <h2 id="h-agent">Assignee</h2>
+  {% if person %}
+  <a class="agent-card" href="/agents#person-{{ person.id }}">
+    {{ face(person|person_face, "lg") }}
+    <span class="agent-card-text">
+      <strong>{{ person.name }}</strong>
+      <span>Person{% if person.contact %} · {{ person.contact }}{% endif %}</span>
+    </span>
+  </a>
+  <p class="task-person-note">A person works on this task: no agent runs it. Move it through the statuses by hand.</p>
+  {% elif a %}
+  <a class="agent-card" href="/agents#agent-{{ a.id }}">
+    {{ face(a|agent_face, "lg") }}
+    <span class="agent-card-text">
+      <strong>{{ a.name }}</strong>
+      <span>{{ a.role or "No role" }}{% if not t.agent_id %} · {{ "project's agent" if t.eff_agent_default == 0 else "default agent" }}{% endif %}</span>
+    </span>
+  </a>
+  <p class="agent-props">
+    <span class="agent-prop">{{ a.model or "default model" }}</span>
+    {% if a.effort %}<span class="agent-prop">effort {{ a.effort }}</span>{% endif %}
+    <span class="agent-prop">{{ a.permission_mode|mode_label }}</span>
+    {% if a.use_browser %}<span class="agent-prop browser-on">{{ globe() }} Chrome</span>{% endif %}
+  </p>
+  {% set overrides = [] %}
+  {% if t.model %}{% set _ = overrides.append("model " ~ t.model) %}{% endif %}
+  {% if t.permission_mode and t.permission_mode != "auto" %}{% set _ = overrides.append(t.permission_mode|task_mode_label) %}{% endif %}
+  {% if t.allowed_tools %}{% set _ = overrides.append("adds tools to the agent's") %}{% endif %}
+  {% if t.use_browser and not a.use_browser %}{% set _ = overrides.append("Chrome") %}{% endif %}
+  {% if overrides %}<p class="agent-overrides" title="Set in Edit → Override for this task">Changed for this task: {{ overrides|join(", ") }}</p>{% endif %}
+  {% endif %}
+  <form method="post" action="/tasks/{{ t.id }}/agent" hx-post="/tasks/{{ t.id }}/agent" hx-trigger="change"
+        hx-target="#task-agent" hx-swap="outerHTML" hx-disabled-elt="find select">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/tasks/{{ t.id }}">
+    <label class="sr" for="task-agent-select">Switch assignee</label>
+    {% with select_id="task-agent-select", agents=d.agents, people=d.people, agent_actor=d.agent_actor,
+            selected=(person.id if person else (d.agent_actor.get(a.id) if a else "")), picked=false %}{% include "partials/assignee_select.html" %}{% endwith %}
+    <noscript><button type="submit" class="btn sm">Switch</button></noscript>
+  </form>
+</section>

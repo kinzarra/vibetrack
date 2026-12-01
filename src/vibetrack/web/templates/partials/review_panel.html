@@ -1,0 +1,37 @@
+{# A task in Review: what the agent did, and the two ways forward. #}
+{% from "macros.html" import badge, face, time with context %}
+{% set t = d.task %}
+{% set rv = d.review %}
+{% set needs_you = rv.state in ("blocked", "failed", "timeout") %}
+<section id="review" class="review-panel{{ (' st-' ~ rv.state) if rv.state }}" aria-labelledby="h-review">
+  <header class="review-head">
+    <div class="review-title">
+      <h2 id="h-review"><span class="review-mark" aria-hidden="true"></span>Review</h2>
+      {% if rv.state %}{% if rv.run %}<a class="plain" href="/runs/{{ rv.run.id }}" aria-label="Run {{ rv.run.id }}: {{ rv.state|run_label }}">{{ badge(rv.state) }}</a>{% else %}{{ badge(rv.state) }}{% endif %}{% endif %}
+      {% if rv.who %}<span class="review-who">{{ face(rv.who, "sm") }}{{ rv.who.name }}{% if rv.at %} <span class="muted">· {{ time(rv.at) }}</span>{% endif %}</span>{% endif %}
+    </div>
+    <form class="inline" method="post" action="/tasks/{{ t.id }}/review">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="next" value="/tasks/{{ t.id }}">
+      <input type="hidden" name="verdict" value="approve">
+      <button class="btn primary review-done" type="submit" title="Approve: the task is done">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 8.5l3 3 6-7"/></svg>
+        Approve
+      </button>
+    </form>
+  </header>
+  {% if d.reviewer %}<p class="review-reviewer muted">Reviewer: <strong>{{ d.reviewer.name }}</strong>{% if d.reviewer.kind == "agent" %} (agent){% if d.active %}: reviewing now{% endif %}{% endif %}</p>{% endif %}
+  <p class="review-lead">
+    {%- if rv.state == "blocked" %}The agent could not finish and needs you. Read why, then request changes so it can continue, or close the task.
+    {%- elif rv.state in ("failed", "timeout") %}The run {{ "timed out" if rv.state == "timeout" else "failed" }}. Check what happened, then request changes to send the assignee back to work, or close the task.
+    {%- else %}The agent finished. Check the result, then approve the task or request changes with a reply.
+    {%- endif %}</p>
+  {% if rv.text %}
+  <div class="md-fold review-result">
+    <div class="out md{{ ' err' if rv.state in ('failed', 'timeout') }}{{ ' is-long' if rv.text|length > 700 }}">{{ rv.text|markdown }}</div>
+    {% if rv.text|length > 700 %}<details><summary><span class="more">Show all</span><span class="less">Show less</span></summary></details>{% endif %}
+  </div>
+  {% endif %}
+  {% if rv.changes %}{% include "partials/review_changes.html" %}{% endif %}
+  {% with oob=False, v=v_composer %}{% include "partials/comment_form.html" %}{% endwith %}
+</section>

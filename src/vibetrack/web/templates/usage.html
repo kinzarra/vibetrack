@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head, time %}
+{% block title %}Usage{% endblock %}
+{% block content %}
+{% call page_head("Usage", "How fast agents use your Claude subscription, and how to make it last.", "run") %}{% endcall %}
+
+{% if saved == "restart" %}
+<p class="usage-note ok" role="status">Saved. The new number of agents at once applies when the agents working now finish: the scheduler restarts by itself then.</p>
+{% elif saved %}
+<p class="usage-note ok" role="status">Saved.</p>
+{% endif %}
+{% if u.week_pause %}
+<p class="usage-note warn" role="status">The queue is paused: {{ u.week_pause.percent }}% of this week's usage is used (pause at {{ u.week_pause.cap }}%). Run still starts a task by hand.</p>
+{% endif %}
+
+<section class="usage-grid">
+  <article class="home-card usage-card" aria-labelledby="u-windows">
+    <header class="home-card-head"><h2 id="u-windows">Subscription now</h2></header>
+    {% if u.usage %}
+    <ul class="usage-bars">
+      {% for part in u.usage.parts %}
+      <li>
+        <span class="um-label">{{ part.label }}</span>
+        <meter min="0" max="100" low="60" high="85" optimum="20" value="{{ part.percent }}">{{ part.percent }}%</meter>
+        <span class="um-value">{{ part.percent }}%{% if part.resets_at %} <small>· resets {{ time(part.resets_at, upcoming=True) }}</small>{% endif %}</span>
+      </li>
+      {% endfor %}
+    </ul>
+    {% if u.forecast %}
+    <p class="hint">At the pace of this 5-hour window, it runs out {{ time(u.forecast, upcoming=True) }}.</p>
+    {% endif %}
+    {% else %}
+    <p class="hint">No usage seen yet: it shows up after the first run.</p>
+    {% endif %}
+  </article>
+
+  <article class="home-card usage-card" aria-labelledby="u-day">
+    <header class="home-card-head"><h2 id="u-day">Last 24 hours</h2></header>
+    <dl class="usage-facts">
+      <div><dt>Runs</dt><dd>{{ u.day.runs }}</dd></div>
+      <div><dt>At API prices</dt><dd>${{ u.day.cost }}</dd></div>
+      <div><dt>Opus share</dt><dd>{{ u.day.opus_share }}%</dd></div>
+      <div class="{{ 'is-bad' if u.day.waste.share >= 25 }}"><dt>Wasted</dt><dd>{{ u.day.waste.runs }} runs<small>${{ u.day.waste.cost }} at API prices</small></dd></div>
+    </dl>
+    <p class="hint">Wasted: runs cut off by a restart, stopped, stopped by the limit, or done again. A restart while agents work wastes the most: use <code>vibetrack restart --wait</code>.</p>
+  </article>
+</section>
+
+<section class="home-card usage-card" aria-labelledby="u-profile">
+  <header class="home-card-head"><h2 id="u-profile">How hard agents work</h2></header>
+  <form method="post" action="/settings/usage" class="usage-profiles">
+    <input type="hidden" name="_token" value="{{ token }}">
+    {% for key, p in u.profiles.items() %}
+    <button class="usage-profile{{ ' is-current' if u.profile == key }}" type="submit" name="profile" value="{{ key }}"
+            aria-pressed="{{ 'true' if u.profile == key else 'false' }}">
+      <strong>{{ p.label }}</strong>
+      <span>{{ p.summary }}</span>
+      <small>{{ p["values"].workers }} at once · opus up to {{ p["values"].opus_share }}% · {{ p["values"].limit_batch }} woken per tick{% if p["values"].pause_at_week %} · pause at {{ p["values"].pause_at_week }}% of the week{% endif %}</small>
+    </button>
+    {% endfor %}
+  </form>
+  {% if not u.profile %}<p class="hint">Your settings are a custom mix (below).</p>{% endif %}
+
+  <details class="usage-fine"{% if not u.profile %} open{% endif %}>
+    <summary>Fine-tune</summary>
+    <form method="post" action="/settings/usage" class="form usage-form">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="profile" value="custom">
+      {% for key, label in [("workers", "Agents at once"), ("opus_share", "Opus at most (% of a day's runs)"), ("limit_batch", "Tasks woken per tick after the limit resets"), ("pause_at_week", "Pause the queue at (% of the week; 0 = never)")] %}
+      {% set s = u.settings[key] %}
+      <div class="field narrow">
+        <label for="u-{{ key }}">{{ label }}</label>
+        <input id="u-{{ key }}" name="{{ key }}" type="number" inputmode="numeric" min="{{ s.minimum }}"{% if s.maximum is not none %} max="{{ s.maximum }}"{% endif %} value="{{ u['values'][key] }}"{% if key in u.from_env %} disabled{% endif %}>
+        <p class="hint">{{ s.help }}{% if key in u.from_env %} Set by the environment variable {{ s.env }}.{% endif %}{% if key == "workers" and u.running_workers != u['values'].workers %} The scheduler runs {{ u.running_workers }} now.{% endif %}</p>
+      </div>
+      {% endfor %}
+      <div><button class="btn primary" type="submit">Save</button></div>
+    </form>
+  </details>
+</section>
+
+<section class="usage-grid">
+  {% for title, rows in [("By agent, last 7 days", u.week.by_agent), ("By model, last 7 days", u.week.by_model)] %}
+  <article class="home-card usage-card">
+    <header class="home-card-head"><h2>{{ title }}</h2></header>
+    {% if rows %}
+    <table class="usage-table">
+      <thead><tr><th scope="col">Name</th><th scope="col">Runs</th><th scope="col">API price</th><th scope="col">Share</th></tr></thead>
+      <tbody>
+      {% for r in rows %}
+      <tr><td>{{ r.name }}</td><td>{{ r.runs }}</td><td>${{ r.cost }}</td><td><meter class="usage-share" min="0" max="100" value="{{ r.share }}" aria-label="{{ r.share }}% of the week"></meter> {{ r.share }}%</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="hint">No runs this week.</p>{% endif %}
+  </article>
+  {% endfor %}
+</section>
+
+<section class="home-card usage-card" aria-labelledby="u-top">
+  <header class="home-card-head"><h2 id="u-top">Most expensive tasks, last 7 days</h2></header>
+  {% if u.week.top_tasks %}
+  <ol class="usage-top">
+    {% for t in u.week.top_tasks %}
+    <li><a href="/tasks/{{ t.id }}">{{ t.key }}-{{ t.number }}</a> {{ t.title }} <span class="muted">· {{ t.runs }} runs · ${{ t.cost }}</span></li>
+    {% endfor %}
+  </ol>
+  {% else %}<p class="hint">No runs this week.</p>{% endif %}
+  <p class="hint">Tips: set an agent's model to <strong>Auto</strong> so VibeTrack picks haiku, sonnet or opus per task; give a big piece of work to an <strong>epic</strong> so a Product Owner splits it for the right agents.</p>
+</section>
+{% endblock %}

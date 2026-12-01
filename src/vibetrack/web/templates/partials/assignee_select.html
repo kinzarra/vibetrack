@@ -1,0 +1,17 @@
+{# Who a task is assigned to: agents and people, in two groups. Values are
+   actor ids (actors.py). `select_id`, `selected` (an actor id) and `picked`
+   (the person chose it, so it no longer follows the project) come from the
+   caller, with `agents`, `agent_actor` and `people` from views.agent_choices. #}
+{% from "partials/task_choice.html" import task_choice %}
+{% call task_choice("agent") %}
+  <select id="{{ select_id }}" name="assignee_id" data-agent-picker{% if picked %} data-touched="1"{% endif %}>
+    <optgroup label="Agents">
+      {% for a in agents %}{% set value = agent_actor.get(a.id) %}<option value="{{ value }}"{% if selected|string == value|string %} selected{% endif %}>{{ a.name }}{% if a.role %} · {{ a.role }}{% endif %}</option>{% endfor %}
+    </optgroup>
+    {% if people %}
+    <optgroup label="People">
+      {% for p in people %}<option value="{{ p.id }}"{% if selected|string == p.id|string %} selected{% endif %}>{{ p.name }}{% if p.contact %} · {{ p.contact }}{% endif %}</option>{% endfor %}
+    </optgroup>
+    {% endif %}
+  </select>
+{% endcall %}

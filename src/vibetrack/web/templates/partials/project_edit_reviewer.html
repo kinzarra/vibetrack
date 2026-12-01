@@ -1,0 +1,14 @@
+<section id="project-edit-reviewer" class="project-panel" aria-labelledby="project-reviewer-title">
+  <h2 id="project-reviewer-title">Reviewer</h2>
+  <form method="post" action="/projects/{{ p.id }}/reviewer" hx-post="/projects/{{ p.id }}/reviewer"
+        hx-target="#project-edit-reviewer" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+    <label for="project-reviewer">Who reviews this project's tasks <span>(a task can pick another; an agent reviews in a run of its own)</span></label>
+    <div class="project-field-row">
+      {% with select_id="project-reviewer", agents=c.agents, people=c.people, agent_actor=c.agent_actor, selected=(c.reviewer.id if c.reviewer else ""), default_label="The owner of the board" %}{% include "partials/reviewer_select.html" %}{% endwith %}
+      <button class="btn primary" type="submit">Save reviewer</button>
+    </div>
+  </form>
+  <div id="project-reviewer-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+</section>

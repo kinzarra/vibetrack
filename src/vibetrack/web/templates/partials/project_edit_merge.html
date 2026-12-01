@@ -1,0 +1,25 @@
+<section id="project-edit-merge" class="project-panel" aria-labelledby="project-merge-title">
+  <h2 id="project-merge-title">Merging</h2>
+  <p>Accepting a run puts its branch in the merge queue: the daemon merges one branch at a time in a worktree of its own (merge/KEY-N from the latest main), asks the agent to settle conflicts and failing checks there, and only then moves your branch forward. You never merge by hand.</p>
+  <form method="post" action="/projects/{{ p.id }}/merge" hx-post="/projects/{{ p.id }}/merge"
+        hx-target="#project-edit-merge" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+    <label class="project-field" for="project-check-command">Check command</label>
+    <div class="project-field-row">
+      <input id="project-check-command" name="check_command" type="text" maxlength="500" value="{{ p.check_command or '' }}"
+             placeholder="uv run pytest -q" autocomplete="off" spellcheck="false" aria-describedby="project-merge-hint">
+    </div>
+    <label class="project-field" for="project-auto-merge">Merge by itself</label>
+    <div class="project-field-row">
+      <select id="project-auto-merge" name="auto_merge">
+        <option value=""{% if p.auto_merge is none %} selected{% endif %}>Default: on when there is a check command</option>
+        <option value="1"{% if p.auto_merge == 1 %} selected{% endif %}>On: finished work is merged without waiting for Accept</option>
+        <option value="0"{% if p.auto_merge == 0 %} selected{% endif %}>Off: merge only after Accept</option>
+      </select>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+    <p id="project-merge-hint" class="muted">The check runs in the run's worktree before every merge (15 minutes at most); empty means no check. When it fails, the agent gets the output and fixes it, twice at most. With auto-merge a task reaches Review already merged, with a Revert button.</p>
+  </form>
+  <div id="project-merge-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+</section>

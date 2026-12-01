@@ -1,0 +1,105 @@
+{% from "macros.html" import badge, face, globe, plus, strip, time with context %}
+{% set a = c.agent %}
+<article class="pcard acard tag-{{ a.color }}" id="agent-{{ a.id }}" aria-labelledby="aname-{{ a.id }}">
+  <header class="pcard-head">
+    {{ face(a|agent_face, "xl") }}
+    <div class="project-identity">
+      <h2 id="aname-{{ a.id }}">{{ a.name }}{% if a.is_default %} <span class="acard-default">Default</span>{% endif %}</h2>
+      <span class="acard-role{{ ' is-empty' if not a.role }}">{{ a.role or "No role" }}</span>
+    </div>
+    <a class="btn sm project-edit-toggle" href="/agents/{{ a.id }}/edit" aria-label="Edit agent {{ a.name }}">Edit</a>
+  </header>
+
+  <div class="pstats acard-stats">
+    <a class="pstat st-in_progress" href="/tasks"><strong>{{ c.open }}</strong><span>Open task{{ "" if c.open == 1 else "s" }}</span></a>
+    <span class="pstat st-recurring" title="Runs started in the last 7 days"><strong>{{ c.week }}</strong><span>Run{{ "" if c.week == 1 else "s" }} this week</span></span>
+  </div>
+
+  <div class="acard-config" aria-label="Agent settings">
+    <span class="acard-model" title="Model">{{ a.model or "Default model" }}</span>
+    {% if a.effort %}<span title="Reasoning effort">{{ a.effort }} effort</span>{% endif %}
+    <span title="Access mode">{{ a.permission_mode|mode_label }}</span>
+    {% if a.use_browser %}<span>{{ globe() }} Browser</span>{% endif %}
+  </div>
+  <div class="acard-availability">
+    {% if c.working %}
+    <span class="pcard-live" title="{{ c.working|length }} run{{ '' if c.working|length == 1 else 's' }} of this agent now">
+      <span class="agent-dot" aria-hidden="true"></span>{{ c.working|length }} working
+    </span>
+    {% endif %}
+    {% if not c.working %}<span class="acard-idle">Available</span>{% endif %}
+    <span title="Maximum simultaneous runs">{{ c.working|length }} / {{ a.max_parallel }} slots</span>
+  </div>
+
+  <footer class="pcard-foot">
+    <a class="btn primary" href="/tasks/new?kind=once&amp;agent={{ a.id }}" aria-label="New task with {{ a.name }}">{{ plus() }} New task</a>
+    <div class="acard-details">
+    <button class="acard-details-trigger" type="button" popovertarget="adetails-{{ a.id }}">
+      <span>Details</span>
+      {% if c.recent %}
+      <span class="acard-activity">
+        {{ strip(c.recent|map(attribute="run")|list|reverse|list) }}
+      </span>
+      {% endif %}
+    </button>
+    <div class="acard-detail-body" id="adetails-{{ a.id }}" popover aria-labelledby="adetails-heading-{{ a.id }}">
+      <h3 class="acard-panel-heading" id="adetails-heading-{{ a.id }}">{{ a.name }}</h3>
+      <ul class="acard-chips" aria-label="Run settings">
+        <li class="tag{{ ' is-quiet' if not a.model }}" title="{{ a.model or 'default model' }}">{{ a.model or "default model" }}</li>
+        {% if a.effort %}<li class="tag tag-5">effort {{ a.effort }}</li>{% endif %}
+        <li class="tag tag-{{ {'auto': 4, 'acceptEdits': 2, 'default': 3}.get(a.permission_mode, 0) }}">{{ a.permission_mode|mode_label }}</li>
+        {% if a.use_browser %}<li class="tag tag-1 acard-browser">{{ globe() }} Browser (Chrome)</li>{% endif %}
+        {% for s in c.tools %}<li class="tag is-tool{{ ' is-connector' if s.connector }}">{{ s.label }}</li>{% endfor %}
+      </ul>
+
+      {% set src = a["source"] if "source" in a.keys() else none %}
+      {% if src %}
+      {% set linked = src.startswith("https://github.com/") or src.startswith("https://raw.githubusercontent.com/") %}
+      <span class="acard-source">Imported from {% if linked %}<a href="{{ src }}" rel="noopener noreferrer" target="_blank">{{ src[8:] }}</a>{% else %}<span class="mono">{{ src }}</span>{% endif %}</span>
+      {% endif %}
+
+      {% if a.instructions %}
+      <details class="psection pfold acard-rules-fold">
+        <summary>
+          <h3 id="arules-{{ a.id }}">Working rules</h3>
+          <span class="acard-peek">{{ a.instructions.strip().split("\n")[0] }}</span>
+        </summary>
+        <div class="acard-rules" tabindex="0" role="region" aria-labelledby="arules-{{ a.id }}">{{ a.instructions }}</div>
+      </details>
+      {% else %}
+      <div class="psection acard-rules-fold is-empty">
+        <h3>Working rules</h3>
+        <span class="acard-peek">None set. Claude follows the task prompt only.</span>
+      </div>
+      {% endif %}
+
+      <section class="psection acard-runs" aria-labelledby="aruns-{{ a.id }}">
+        <h3 id="aruns-{{ a.id }}">Latest runs</h3>
+        {% if c.recent %}
+        <ul class="pruns">
+          {% for item in c.recent %}
+          {% set r = item.run %}
+          <li>
+            <a class="prun" href="/runs/{{ r.id }}" title="{{ r.title }}">
+              <span class="prun-text"><span class="ref">{{ item.ref }}</span> {{ r.title }}</span>
+              {{ badge(r|run_state) }}
+              <span class="prun-when">{{ time(r.started_at or r.queued_at) }}</span>
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="pempty">No runs yet.</p>
+        {% endif %}
+      </section>
+    {% if not a.is_default %}
+    <form class="inline" method="post" action="/agents/{{ a.id }}/default">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="next" value="/agents#agent-{{ a.id }}">
+      <button class="btn" type="submit">Make default</button>
+    </form>
+    {% endif %}
+    </div>
+  </div>
+  </footer>
+</article>

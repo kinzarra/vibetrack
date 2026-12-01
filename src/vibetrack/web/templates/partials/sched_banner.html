@@ -1,0 +1,5 @@
+<div id="sched-banner"{% if oob %} hx-swap-oob="true"{% endif %}>
+{% if not sched.alive %}
+  <p class="banner" role="alert">Scheduler is not running. Recurring tasks will not start. Run <code>vibetrack install</code>.</p>
+{% endif %}
+</div>

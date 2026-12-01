@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% block title %}New project{% endblock %}
+{% block kind %}form{% endblock %}
+{% block content %}
+{% call page_head("New project", "Pick the folders on this Mac where Claude will run your tasks.", "projects", ("/projects", "Projects")) %}{% endcall %}
+
+<div class="project-new">
+<form id="project-form" class="form" method="post" action="/projects" novalidate>
+  <input type="hidden" name="_token" value="{{ token }}">
+  {% if errors.get("_") %}<p class="flash" role="alert">{{ errors["_"] }}</p>{% endif %}
+  <fieldset class="field{{ ' bad' if errors.get('repo') or errors.get('label') }}">
+    <legend>Repository folders</legend>
+    <p class="hint">Tasks run in the primary folder. Select a folder to edit its path or role.</p>
+    <a class="folder-drop" href="#picker-new">
+      <span class="folder-art" aria-hidden="true"><i></i></span>
+      <strong>Add repository folders</strong>
+      <span>Drag from the folder browser or click to choose.</span>
+    </a>
+    <button type="button" id="repo-manual" class="btn sm ghost">Enter a folder path</button>
+    <div id="repo-inputs">{% for value in form.repo %}{% with label=form.label[loop.index0] if loop.index0 < form.label|length else "" %}{% include "partials/repo_input.html" %}{% endwith %}{% endfor %}</div>
+    {% if errors.get("repo") %}<p class="err" id="e-repo">{{ errors["repo"] }}</p>{% endif %}
+    {% if errors.get("label") %}<p class="err" id="e-label">{{ errors["label"] }}</p>{% endif %}
+  </fieldset>
+  <div class="field{{ ' bad' if errors.get('name') }}">
+    <label for="f-name">Name</label>
+    {% with name_value=form.name, focus=False, oob=False %}{% include "partials/name_input.html" %}{% endwith %}
+    {% if errors.get("name") %}<p class="err" id="e-name">{{ errors["name"] }}</p>{% endif %}
+  </div>
+  <div class="field narrow{{ ' bad' if errors.get('key') }}">
+    <label for="f-key">Key</label>
+    <div class="key-control">
+      {% with key_value=form.key, oob=False %}{% include "partials/key_input.html" %}{% endwith %}
+      <button type="button" class="key-generate" aria-label="Generate key from project name" title="Generate key from project name">
+        <span aria-hidden="true">✦<sup>✧</sup></span>
+      </button>
+    </div>
+    {% with key="" %}{% include "partials/key_hint.html" %}{% endwith %}
+    {% if errors.get("key") %}<p class="err" id="e-key">{{ errors["key"] }}</p>{% endif %}
+  </div>
+  <div class="actions">
+    <button class="btn primary" type="submit">Create project</button>
+    <a class="btn ghost" href="/projects">Cancel</a>
+  </div>
+</form>
+<aside class="project-pick" aria-label="Find a folder">
+  {% with t="new", mode="found" %}{% include "partials/picker.html" %}{% endwith %}
+</aside>
+</div>
+<template id="repo-chip-template">{% with value="", label="" %}{% include "partials/repo_input.html" %}{% endwith %}</template>
+<dialog id="repo-editor" aria-labelledby="repo-editor-title">
+  <form class="form" method="dialog">
+    <h2 id="repo-editor-title">Edit repository</h2>
+    <label class="field">Folder path<input name="path" required placeholder="~/code/my-site" class="mono"></label>
+    <div class="field role-field">
+      <label for="repo-role">Role (optional)</label>
+      <input id="repo-role" name="role" maxlength="30" role="combobox" autocomplete="off"
+             aria-autocomplete="list" aria-expanded="false" aria-controls="role-options" placeholder="Choose or type a role">
+      <button type="button" class="role-toggle" aria-label="Show role suggestions" aria-controls="role-options" tabindex="-1"></button>
+      <div id="role-options" role="listbox" aria-label="Repository roles" hidden>
+        {% for label in LABEL_SUGGESTIONS %}<div role="option" aria-selected="false" id="repo-role-{{ loop.index }}">{{ label }}</div>{% endfor %}
+      </div>
+    </div>
+    <div class="repo-editor-actions">
+      <button type="button" class="btn ghost" data-remove>Remove</button>
+      <button type="button" class="btn ghost" data-cancel>Cancel</button>
+      <button type="submit" class="btn primary">Save</button>
+    </div>
+  </form>
+</dialog>
+{% endblock %}

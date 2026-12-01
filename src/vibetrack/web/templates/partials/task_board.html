@@ -1,0 +1,29 @@
+{% from "macros.html" import time with context %}
+<div id="task-board" class="task-board"
+     hx-get="/partials/tasks/board{{ filter_qs }}{{ '&' if filter_qs else '?' }}v={{ v }}"
+     hx-trigger="every 5s" hx-swap="outerHTML" hx-sync="this:abort"
+     {% if oob is defined and oob %}hx-swap-oob="true"{% endif %}>
+  {% for group in groups %}
+  <section class="task-lane lane-{{ group.status }}" data-lane="{{ group.status }}" aria-labelledby="lane-title-{{ group.status }}">
+    <header class="task-lane-heading">
+      <span class="task-lane-mark" aria-hidden="true"></span>
+      <h2 id="lane-title-{{ group.status }}">{{ group.label }}</h2>
+      <span id="count-{{ group.status }}" class="task-lane-count" title="{{ group.count }}">{{ group.count }}</span>
+      {% if group.status in ("backlog", "todo", "in_progress") %}
+      {% set label = {"in_progress": "New active task", "backlog": "New task in Backlog"}.get(group.status, "New task in To do") %}
+      <a class="task-lane-add" href="/tasks/new?kind=once{% if group.status != "todo" %}&amp;status={{ group.status }}{% endif %}{% if project %}&amp;project={{ project.key }}{% endif %}"
+         data-task-create="{{ group.status }}" aria-label="{{ label }}" title="{{ label }}"><span aria-hidden="true">+</span></a>
+      {% endif %}
+    </header>
+    {# One line in every lane, so the first card starts at the same height everywhere. #}
+    {% if group.status == "todo" and group.pause %}
+    {% set note = "Paused by the usage limit. Resumes " ~ time(group.pause.until, upcoming=True) ~ "." %}
+    <p class="task-lane-note" role="status" title="{{ note|striptags|trim }}">{{ note }}</p>
+    {% else %}
+    {% set note = {"backlog": "Drafts. Agents leave them alone.", "todo": "Agents take these in order.", "in_progress": "Agents are working on these.", "blocked": "Stuck: waiting for an answer.", "review": "Check the result, then close.", "done": "Finished and checked.", "canceled": "Won't be done."}[group.status] %}
+    <p class="task-lane-note" title="{{ note }}">{{ note }}</p>
+    {% endif %}
+    {% include "partials/task_group.html" %}
+  </section>
+  {% endfor %}
+</div>

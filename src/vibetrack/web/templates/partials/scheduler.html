@@ -1,0 +1,14 @@
+<div id="sched" class="top-status"
+     hx-get="/partials/scheduler?v={{ v }}" hx-trigger="every 5s" hx-swap="outerHTML">
+  {% if sched.usage %}
+  {% set u = sched.usage %}
+  <span class="usage" title="Claude subscription usage{% if u.seen_at %}, seen {{ u.seen_at|rel_time }}{% endif %} during a VibeTrack run.{% for part in u.parts %}{% if part.resets_at %} {{ part.label }} resets {{ part.resets_at|abs_time }}.{% endif %}{% endfor %}">
+    {%- for part in u.parts %}{{ part.label }} {{ part.percent }}%{{ " · " if not loop.last }}{% endfor -%}
+  </span>
+  {% endif %}
+  <span class="sched {{ 'up' if sched.alive else 'down' }}"
+        title="{% if sched.heartbeat %}Last heartbeat {{ sched.heartbeat|abs_time }}{% else %}No heartbeat yet{% endif %}">
+    <span class="pulse" aria-hidden="true"></span>{{ "Scheduler running" if sched.alive else "Scheduler stopped" }}
+  </span>
+</div>
+{% if oob %}{% include "partials/sched_banner.html" %}{% endif %}

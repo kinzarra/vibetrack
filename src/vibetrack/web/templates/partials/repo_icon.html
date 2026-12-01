@@ -1,0 +1,24 @@
+{% macro repo_icon(repo, name) %}
+  {% set directions = ("backend", "frontend", "landing", "planning") %}
+  {% set label = (repo.label or "")|trim|lower %}
+  {% set direction = label if label in directions else name|lower %}
+  <svg class="project-repo-icon{% if direction in directions %} is-{{ direction }}{% endif %}"
+       viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25"
+       stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+    {% if direction == "backend" %}
+    <rect x="2" y="2.5" width="12" height="4" rx="1"/>
+    <rect x="2" y="9.5" width="12" height="4" rx="1"/>
+    <path d="M4.5 4.5h.5m-.5 7h.5"/>
+    {% elif direction == "frontend" %}
+    <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+    <path d="M2 5.5h12M6.5 8l-1.5 1.5L6.5 11m3-3L11 9.5 9.5 11"/>
+    {% elif direction == "landing" %}
+    <path d="M8 2a6 6 0 1 0 6 6M2 8h12M8 2c-2.5 3.2-2.5 8.8 0 12 1.3-1.7 2-3.8 1.9-6M12 2v4m-2-2h4"/>
+    {% elif direction == "planning" %}
+    <rect x="2" y="3.5" width="12" height="10.5" rx="1.5"/>
+    <path d="M5 2v3m6-3v3M2 7h12M5.5 10.5l1.5 1.5 3-3"/>
+    {% else %}
+    <path d="M1.75 5V4a1 1 0 0 1 1-1h3l1.5 1.5h6a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1V5z"/>
+    {% endif %}
+  </svg>
+{% endmacro %}

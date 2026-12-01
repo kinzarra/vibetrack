@@ -1,0 +1,70 @@
+{# What the agent changed in its git worktree, where it is in the merge queue, and the buttons that fit: accept (queue it for merge), discard, close an empty run or send it back, or what to do with a failed merge (merge_state.html, merge_problem.html). #}
+{% set ch = rv.changes %}
+{% set c = ch.changes %}
+{% set m = rv.merge %}
+<div class="review-changes" id="review-changes">
+  <div class="rc-head">
+    <h3>Changes</h3>
+    <code class="rc-branch" title="The branch of this run">{{ ch.branch }}</code>
+    {% if c and not c.empty %}<span class="rc-total">{{ c.count }} file{{ "" if c.count == 1 else "s" }} <span class="d-add-n">+{{ c.added }}</span> <span class="d-del-n">&minus;{{ c.deleted }}</span></span>{% endif %}
+  </div>
+  {% if ch.overlaps %}
+  <p class="rc-note warn rc-overlap">Overlaps with
+    {% for o in ch.overlaps %}<a href="/tasks/{{ o.task_id }}">{{ o.ref }}</a> <span class="muted">({{ o.files|join(", ") }}{% if o.more %} and {{ o.more }} more{% endif %})</span>{{ ", " if not loop.last }}{% endfor %}:
+    their branches change the same files, so the second one to merge may hit a conflict. The merge queue asks the agent to settle it; you do not have to.</p>
+  {% endif %}
+  {% if ch.behind and not ch.error and not (m and (m.merged or m.reverted)) %}
+  <p class="rc-note warn rc-stale">The branch was made from an older version of {{ ch.into or "the main branch" }} ({{ ch.behind }} {{ "commit" if ch.behind == 1 else "commits" }} behind). The merge queue brings it up to date by itself.</p>
+  {% endif %}
+  {% if ch.error and not (m and (m.merged or m.reverted)) %}
+  <p class="rc-note warn">The changes cannot be read: {{ ch.error }}</p>
+  {% elif ch.error %}
+  {% elif c.empty %}
+  <p class="rc-note rc-empty"><strong>The agent changed nothing</strong>: the branch has no commits and no uncommitted changes, so there is nothing to merge. The run's working folder is already deleted.</p>
+  {% else %}
+  <ul class="rc-stat">
+    {% for f in c.files %}
+    <li><span class="rc-path">{{ f.path }}</span>{% if f.binary %}<span class="rc-bin">binary</span>{% else %}<span class="rc-nums"><span class="d-add-n">+{{ f.added }}</span> <span class="d-del-n">&minus;{{ f.deleted }}</span></span>{% endif %}</li>
+    {% endfor %}
+    {% if ch.hidden %}<li class="rc-more">… and {{ ch.hidden }} more file{{ "" if ch.hidden == 1 else "s" }}</li>{% endif %}
+  </ul>
+  {% if c.too_big %}
+  <p class="rc-note warn">The diff is too large to show here. Open the branch <code>{{ ch.branch }}</code> in your repository to read it.</p>
+  {% else %}
+  <details class="rc-diff">
+    <summary>Show the full diff</summary>
+    <pre class="diff" tabindex="0">{% for kind, line in ch.lines %}<span class="{{ kind }}">{{ line }}</span>{% endfor %}</pre>
+  </details>
+  {% endif %}
+  {% endif %}
+  {% if m %}
+  {% with branch=ch.branch, v="" %}{% include "partials/merge_state.html" %}{% endwith %}
+  {% elif c and c.empty and not ch.error %}
+  <div class="rc-actions">
+    <form class="inline" method="post" action="/tasks/{{ t.id }}/close-empty" hx-post="/tasks/{{ t.id }}/close-empty">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn primary" type="submit">Close</button>
+    </form>
+    <form class="inline" method="post" action="/tasks/{{ t.id }}/send-back" hx-post="/tasks/{{ t.id }}/send-back">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="reason" value="empty">
+      <button class="btn" type="submit">Return to agent</button>
+    </form>
+    <span class="rc-hint muted">Nothing to merge. Close removes the branch and moves the task to Done; Return to agent continues its session.</span>
+  </div>
+  {% else %}
+  <div class="rc-actions">
+    <form class="inline" method="post" action="/tasks/{{ t.id }}/accept" hx-post="/tasks/{{ t.id }}/accept"
+          hx-confirm="Accept these changes? They join the merge queue: the daemon brings the latest main into the branch, settles conflicts with the agent, runs the project's check and merges. You do not merge anything yourself.">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn primary" type="submit">Accept (merge)</button>
+    </form>
+    <form class="inline" method="post" action="/tasks/{{ t.id }}/discard" hx-post="/tasks/{{ t.id }}/discard"
+          hx-confirm="Discard the agent's changes? The worktree and the branch {{ ch.branch }} are deleted for good. Your working copy is not touched, and the task stays in Review.">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn danger" type="submit">Discard</button>
+    </form>
+    <span class="rc-hint muted">Discarding keeps the task in Review: reply to the agent to try again, or mark it done.</span>
+  </div>
+  {% endif %}
+</div>

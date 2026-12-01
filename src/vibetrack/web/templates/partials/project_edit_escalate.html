@@ -1,0 +1,18 @@
+<section id="project-edit-escalate" class="project-panel" aria-labelledby="project-escalate-title">
+  <h2 id="project-escalate-title">Escalation</h2>
+  <form method="post" action="/projects/{{ p.id }}/escalate" hx-post="/projects/{{ p.id }}/escalate"
+        hx-target="#project-edit-escalate" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+    <label for="project-escalate">Who hears when a task is blocked <span>(an agent can name someone else)</span></label>
+    <div class="project-field-row">
+      <select id="project-escalate" name="escalate_to" aria-describedby="project-escalate-hint">
+        <option value=""{% if not c.escalate %} selected{% endif %}>The owner ({{ c.escalate_owner.name if c.escalate_owner else "you" }})</option>
+        {% for a in c.escalate_choices %}<option value="{{ a.id }}"{% if c.escalate and c.escalate.id == a.id %} selected{% endif %}>{{ a.name }} ({{ "person" if a.kind == "human" else "agent" }})</option>{% endfor %}
+      </select>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+    <p class="hint" id="project-escalate-hint">Blocked tasks show this person on the board and on Home. The task's agent comes first, then this project, then the owner.</p>
+  </form>
+  <div id="project-escalate-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+</section>

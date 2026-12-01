@@ -1,0 +1,85 @@
+{% from "macros.html" import badge, copy, face, time with context %}
+<div id="feed" hx-get="/partials/tasks/{{ d.task.id }}/feed?limit={{ feed.limit }}&v={{ v }}" hx-trigger="every 5s" hx-swap="outerHTML">
+  {% if feed.entries %}
+  <ol class="feed">
+  {% for item in feed.entries %}
+    {% if item.type == "run" %}
+    {% set r = item.run %}
+    <li class="ev ev-run">
+      <span class="ev-mark s-{{ r|run_state }}" aria-hidden="true">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" focusable="false"><path d="M5 3.3v9.4a.6.6 0 0 0 .92.5l7.3-4.7a.6.6 0 0 0 0-1L5.92 2.8A.6.6 0 0 0 5 3.3z"/></svg>
+      </span>
+      <div class="ev-card">
+        <div class="ev-head">
+          <a class="ev-title" href="/runs/{{ r.id }}">Run {{ r.id }}</a>
+          {% set who = r|run_agent if r.session_id else none %}{% if who %}<span class="ev-agent" title="Claude Code session {{ who.short }}">{{ face(who, "sm") }}{{ who.name }}<span class="muted">{{ " · continued (same session)" if who.continued else (" · started fresh" if r.resume_session else "") }}</span></span>{% endif %}
+          {{ badge(r|run_state) }}
+          <span class="why">{{ r|trigger_label }}</span>
+          <span class="ev-when">{{ time(r.started_at or r.queued_at) }}{% if r.started_at %} · <span class="num">{{ r|run_duration }}</span>{% endif %}</span>
+        </div>
+        {% set text = r.summary or r.error %}
+        {% if text %}
+        <div class="md-fold">
+          <div class="out md{{ ' err' if not r.summary }}{{ ' is-long' if text|length > 700 }}">{{ text|markdown }}</div>
+          {% if text|length > 700 %}<details><summary><span class="more">Show all</span><span class="less">Show less</span></summary></details>{% endif %}
+        </div>
+        {% endif %}
+      </div>
+    </li>
+    {% elif item.type == "review" %}
+    {% set rv = item.review %}
+    <li class="ev ev-review ev-{{ rv.verdict }}">
+      <span class="ev-mark" aria-hidden="true">{{ face(item.face, "sm") }}</span>
+      <div class="ev-card">
+        <div class="ev-head">
+          <span class="author">{{ item.face.name }}</span>
+          <span class="review-verdict is-{{ rv.verdict }}">{{ item.label }}</span>
+          {% if rv.run_id %}<a class="ev-sent" href="/runs/{{ rv.run_id }}" title="The review run">review run {{ rv.run_id }}</a>{% endif %}
+          {% if rv.sent_run_id %}<a class="ev-sent" href="/runs/{{ rv.sent_run_id }}" title="The text went back to the assignee, which continued the task">sent back to the assignee</a>{% endif %}
+          <span class="ev-when">{{ time(rv.created_at) }}</span>
+        </div>
+        {% if rv.body %}<div class="body md">{{ rv.body|markdown }}</div>{% endif %}
+      </div>
+    </li>
+    {% else %}
+    {% set c = item.comment %}
+    {% set by_claude = c.actor_kind == "agent" %}
+    {% set author = c.actor_name or c.author %}
+    <li class="ev ev-note{{ ' by-claude' if by_claude }}">
+      <span class="ev-mark" aria-hidden="true">
+        {% if by_claude %}
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" focusable="false"><path d="M8 1.2l1.5 4.1a2 2 0 0 0 1.2 1.2L14.8 8l-4.1 1.5a2 2 0 0 0-1.2 1.2L8 14.8l-1.5-4.1a2 2 0 0 0-1.2-1.2L1.2 8l4.1-1.5a2 2 0 0 0 1.2-1.2z"/></svg>
+        {% else %}{{ author[:1]|upper }}{% endif %}
+      </span>
+      <div class="ev-card">
+        <div class="ev-head">
+          {% if by_claude %}{% set who = c.session_id|agent %}<span class="who-claude" title="{{ ('Claude Code session ' ~ who.short) if who else 'Written by a Claude Code session' }}">{{ who.name if who else (author or "Claude") }}</span>{% else %}<span class="author">{{ author }}</span>{% endif %}
+          {% if c.sent_run_id %}<a class="ev-sent" href="/runs/{{ c.sent_run_id }}" title="This comment went to the agent, which continued the task"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2.5 8h10M8.8 4.2 12.6 8l-3.8 3.8"/></svg>sent to {{ c.sent_agent or "the agent" }}</a>{% endif %}
+          <span class="ev-when">{{ time(c.created_at) }}</span>
+        </div>
+        <div class="body md">{{ c.body|markdown }}</div>
+        {% if item.resume %}
+        <div class="cmd-row ev-resume"><code class="cmd" title="Resume the session that wrote this">{{ item.resume }}</code>{{ copy(item.resume) }}</div>
+        {% endif %}
+      </div>
+    </li>
+    {% endif %}
+  {% endfor %}
+  </ol>
+  {% else %}
+  <div class="feed-empty">
+    <span class="feed-empty-art" aria-hidden="true">
+      <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1m-8.6 8.6-2.1 2.1"/></svg>
+    </span>
+    <p class="feed-empty-title">Nothing has happened yet</p>
+    {% if d.task.kind == "recurring" %}
+    <p>The first run lands here on schedule. Press <strong>Run now</strong> to see one right away.</p>
+    {% else %}
+    <p>Hand the task to Claude or run it in the background. Results and notes will show up here.</p>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% if feed.more %}
+  <button type="button" class="btn sm ghost" hx-get="/partials/tasks/{{ d.task.id }}/feed?limit={{ feed.limit + 30 }}" hx-target="#feed" hx-swap="outerHTML">Show older</button>
+  {% endif %}
+</div>

@@ -1,0 +1,31 @@
+<section class="home-card" aria-labelledby="activity-h">
+  <header class="home-card-head">
+    <h2 id="activity-h">Activity</h2>
+    <span class="home-card-note">Finished runs per day, last {{ c.days|length }} days</span>
+  </header>
+  <div class="chart" role="img" aria-label="{{ c.summary }}">
+    <div class="chart-y" aria-hidden="true"><span>{{ c.top }}</span><span>{{ c.half }}</span><span>0</span></div>
+    <div class="chart-plot">
+      {% for d in c.days %}
+      <svg class="chart-day{{ ' is-today' if d.today }}" viewBox="0 0 24 120" preserveAspectRatio="xMidYMax meet" focusable="false">
+        <title>{{ d.tip }}</title>
+        <rect class="chart-slot" x="0" y="0" width="24" height="120" rx="5"/>
+        {% for s in d.segments %}<path class="seg r-{{ s.key }}" d="{{ s.path }}"/>{% endfor %}
+      </svg>
+      {% endfor %}
+    </div>
+    <div class="chart-x" aria-hidden="true">{% for d in c.days %}<span{% if d.today %} class="is-today"{% endif %}>{{ d.axis }}</span>{% endfor %}</div>
+  </div>
+  <ul class="chart-legend" aria-label="Legend">
+    {% for l in c.legend %}<li><span class="swatch r-{{ l.key }}" aria-hidden="true"></span>{{ l.label }} <span class="num">{{ l.value }}</span></li>{% endfor %}
+  </ul>
+  <div class="sr">
+    <table>
+      <caption>Finished runs per day, last {{ c.days|length }} days</caption>
+      <thead><tr><th scope="col">Day</th>{% for l in c.legend %}<th scope="col">{{ l.label }}</th>{% endfor %}<th scope="col">Total</th></tr></thead>
+      <tbody>
+        {% for d in c.days %}<tr><th scope="row">{{ d.label }}</th>{% for l in c.legend %}<td>{{ d[l.key] }}</td>{% endfor %}<td>{{ d.total }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>

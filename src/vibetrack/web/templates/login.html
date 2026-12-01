@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open from your terminal · VibeTrack</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{{ asset('app.css') }}">
+</head>
+<body>
+{% from "macros.html" import page_head %}
+<main id="main" class="wrap page-prose">
+  {% call page_head("Open VibeTrack from your terminal", None, "lock") %}{% endcall %}
+  <div class="prose login-needed">
+    {% if problem %}<p>{{ problem }}</p>{% endif %}
+    <p>This dashboard can start Claude in your repositories, so it only opens for you. Run this in a terminal:</p>
+    <p><code>vibetrack open</code></p>
+    <p>It opens the dashboard in your browser and keeps you signed in on this computer.</p>
+    <p><a href="/">Try again</a></p>
+  </div>
+</main>
+</body>
+</html>

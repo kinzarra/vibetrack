@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+
+# Local data never belongs in the repo (the real DB lives in ~/.vibetrack)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.log
+
+# Secrets and machine-local config
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Private working notes, never published
+/review/
+/task.md
+/FRONT_REVIEW.md

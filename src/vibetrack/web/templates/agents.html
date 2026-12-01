@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% from "macros.html" import face, page_head, plus %}
+{% block title %}Agents{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ asset('agents.css') }}">
+<script src="{{ asset('agent-cards.js') }}" defer></script>
+{% call page_head("Agents", "Who runs your tasks: a role, a model, access and working rules.", "agents") %}
+  <div class="agent-page-actions">
+    <a class="btn" href="/agents/import">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8 2v7m-2.5-2.5L8 9l2.5-2.5M3 9v3.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V9"/></svg>
+      Import
+    </a>
+    <a class="btn primary" href="/agents/new">{{ plus() }} New agent</a>
+  </div>
+{% endcall %}
+<div class="pgrid agrid">
+{% for c in cards %}{% include "partials/agent_card.html" %}{% endfor %}
+</div>
+
+{# People: hidden while the owner works alone; it shows again once a second person exists. #}
+{% if people|length > 1 %}
+<section id="people" class="home-card people-section" aria-labelledby="h-people">
+  <header class="home-card-head">
+    <h2 id="h-people">People on the team</h2>
+  </header>
+  <p class="people-intro">Besides agents, a task can go to a person: a teammate who tests, designs or reviews. No agent runs a person's task: they move it through the statuses themselves, and it shows on the board with their name. Pick a person in a task's <strong>Assignee</strong>.</p>
+  <ul class="people-list">
+    {% for c in people %}
+    <li id="person-{{ c.person.id }}">
+      <form class="people-row" method="post" action="/people/{{ c.person.id }}">
+        <input type="hidden" name="_token" value="{{ token }}">
+        {{ face(c.face, "lg") }}
+        <label class="sr" for="person-name-{{ c.person.id }}">Name</label>
+        <input type="text" id="person-name-{{ c.person.id }}" name="name" value="{{ c.person.name }}" maxlength="60" required>
+        <label class="sr" for="person-contact-{{ c.person.id }}">Contact</label>
+        <input type="text" id="person-contact-{{ c.person.id }}" name="contact" value="{{ c.person.contact or '' }}" maxlength="200" placeholder="Contact (email, Telegram…)">
+        <span class="muted">{{ "Owner · " if c.owner }}{{ c.open }} open task{{ "" if c.open == 1 else "s" }}</span>
+        <button type="submit" class="btn sm">Save</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  <form class="people-row" method="post" action="/people" aria-label="Add a person">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <label class="sr" for="person-new-name">Name</label>
+    <input type="text" id="person-new-name" name="name" maxlength="60" placeholder="Name" required>
+    <label class="sr" for="person-new-contact">Contact</label>
+    <input type="text" id="person-new-contact" name="contact" maxlength="200" placeholder="Contact (optional)">
+    <button type="submit" class="btn primary">{{ plus() }} Add person</button>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

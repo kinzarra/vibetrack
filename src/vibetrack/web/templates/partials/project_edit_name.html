@@ -1,0 +1,50 @@
+{% from "macros.html" import project_mark %}
+<div id="project-edit-name" hx-target="this" hx-swap="outerHTML" hx-sync="this:drop">
+  <section class="project-panel" aria-labelledby="project-general-title">
+    <h2 id="project-general-title">General</h2>
+    <form method="post" action="/projects/{{ p.id }}" hx-post="/projects/{{ p.id }}" hx-disabled-elt="find button" class="project-name-form">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+      <label for="project-name">Project name</label>
+      <div class="project-field-row">
+        <input id="project-name" name="name" value="{{ p.name }}" required maxlength="100">
+        <button class="btn primary" type="submit">Save name</button>
+      </div>
+    </form>
+    <div id="project-name-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+
+    {% set has_logo = p.logo is defined and p.logo %}
+    <div class="project-logo" role="group" aria-labelledby="project-logo-label" aria-describedby="project-logo-hint">
+      <span class="project-logo-label" id="project-logo-label">Logo</span>
+      <div class="project-logo-row">
+        {{ project_mark(p, "logo-preview") }}
+        <form class="project-logo-form" method="post" action="/projects/{{ p.id }}/logo" enctype="multipart/form-data"
+              hx-post="/projects/{{ p.id }}/logo" hx-encoding="multipart/form-data">
+          <input type="hidden" name="_token" value="{{ token }}">
+          <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+          <div class="attach project-logo-drop" data-attach data-attach-auto>
+            <input class="attach-input" type="file" name="files" id="project-logo-file" accept="image/png,image/jpeg,image/gif,image/webp">
+            <label class="attach-drop" for="project-logo-file">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8 10.5V2.8M5 5.6 8 2.6l3 3M2.8 10v1.7c0 .9.7 1.6 1.6 1.6h7.2c.9 0 1.6-.7 1.6-1.6V10"/></svg>
+              <span><strong>{{ "Replace the logo" if has_logo else "Upload a logo" }}</strong>: drop an image or <u>browse</u></span>
+            </label>
+            <ul class="attach-list" data-attach-list hidden></ul>
+          </div>
+          <noscript><button class="btn" type="submit">Upload logo</button></noscript>
+        </form>
+      </div>
+      <div class="project-logo-foot">
+        <p class="hint" id="project-logo-hint">PNG, JPG, GIF or WebP, up to 5 MB. Square images with some padding look best. Without a logo the project shows its first letter.</p>
+        {% if has_logo %}
+        <form method="post" action="/projects/{{ p.id }}/logo/delete" hx-post="/projects/{{ p.id }}/logo/delete" hx-disabled-elt="find button">
+          <input type="hidden" name="_token" value="{{ token }}">
+          <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+          <button class="btn ghost sm" type="submit">Remove logo</button>
+        </form>
+        {% endif %}
+      </div>
+      <div id="project-logo-status" aria-live="polite">{% if logo_saved is defined and logo_saved %}<p class="project-saved">{{ logo_saved }}</p>{% endif %}</div>
+    </div>
+  </section>
+</div>
+{% if saved is defined or logo_saved is defined %}{% with oob=True %}{% include "partials/project_edit_head.html" %}{% endwith %}{% endif %}

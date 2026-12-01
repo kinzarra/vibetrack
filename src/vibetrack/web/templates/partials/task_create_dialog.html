@@ -1,0 +1,57 @@
+{% from "partials/task_choice.html" import task_choice %}
+<dialog id="task-create-dialog" aria-labelledby="task-dialog-title">
+  <header class="task-dialog-head">
+    <div>
+      <span class="task-dialog-lane" id="task-dialog-lane"></span>
+      <h2 id="task-dialog-title">New task</h2>
+    </div>
+    <button type="button" class="btn sm ghost task-dialog-close" data-task-dialog-close aria-label="Close dialog">×</button>
+  </header>
+  <form method="post" action="/tasks" enctype="multipart/form-data" hx-post="/tasks" hx-encoding="multipart/form-data" hx-swap="none"
+        hx-sync="#task-board:drop" hx-disabled-elt="find button[type=submit]">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="kind" value="once">
+    <input type="hidden" name="ctx" value="list">
+    <input type="hidden" name="project" value="{{ project.key if project else '' }}">
+    <input type="hidden" name="top" value="{{ '1' if top else '' }}">
+    <input type="hidden" name="start_active" value="0">
+    <input type="hidden" name="column" value="todo">
+    {% set selected = project or (projects[0] if projects|length == 1 else none) %}
+    <div class="field">
+      <label for="task-dialog-project">Project</label>
+      {% call task_choice() %}
+        <select id="task-dialog-project" name="project_id" required>
+          <option value=""{% if not selected %} selected{% endif %} disabled>Choose a project</option>
+          {% for p in projects %}<option value="{{ p.id }}" data-project-key="{{ p.key }}" data-agent-id="{{ agent_actor.get(p.agent_id or default_agent_id) }}"{% if selected and selected.id == p.id %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
+        </select>
+      {% endcall %}
+    </div>
+    <div class="field">
+      <label for="task-dialog-agent">Assignee</label>
+      {% with select_id="task-dialog-agent", selected=agent_actor.get(selected.agent_id if selected and selected.agent_id else default_agent_id), picked=false %}{% include "partials/assignee_select.html" %}{% endwith %}
+    </div>
+    <div class="field">
+      <label for="task-dialog-name">Title</label>
+      <input id="task-dialog-name" name="title" maxlength="200" placeholder="What needs doing?" autofocus required>
+    </div>
+    <div class="field">
+      <label for="task-dialog-prompt">Instructions <span>(optional)</span></label>
+      <textarea id="task-dialog-prompt" name="prompt" rows="3" maxlength="20000" placeholder="Add context or describe what done looks like"></textarea>
+    </div>
+    {% with attach_id="attach-dialog" %}{% include "partials/attach_field.html" %}{% endwith %}
+    <div id="task-dialog-error" aria-live="polite"></div>
+    <footer class="task-dialog-actions">
+      <a class="btn" data-task-full-editor href="/tasks/new?kind=once">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+             stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"
+             aria-hidden="true" focusable="false"><path d="M9 2.5h4.5V7m0-4.5L8 8m5 1.5v3a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h3"/></svg>
+        Full editor
+      </a>
+      <button type="submit" class="btn primary">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+             stroke-width="1.5" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M8 3.5v9m-4.5-4.5h9"/></svg>
+        Create task
+      </button>
+    </footer>
+  </form>
+</dialog>

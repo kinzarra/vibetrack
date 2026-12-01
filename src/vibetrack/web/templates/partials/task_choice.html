@@ -1,0 +1,41 @@
+{% macro chevron() %}
+<svg class="task-choice-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none"
+     stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"
+     aria-hidden="true" focusable="false"><path d="m4 6 4 4 4-4"/></svg>
+{% endmacro %}
+
+{% macro task_choice(icon="project") %}
+<div class="task-choice">
+  {{ caller() }}
+  <span class="task-choice-icon" aria-hidden="true">
+    {% if icon == "project" %}
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+         stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+      <rect x="2.5" y="2.5" width="4" height="4" rx=".8"/><rect x="9.5" y="2.5" width="4" height="4" rx=".8"/>
+      <rect x="2.5" y="9.5" width="4" height="4" rx=".8"/><rect x="9.5" y="9.5" width="4" height="4" rx=".8"/>
+    </svg>
+    {% elif icon == "agent" %}
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+         stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+      <circle cx="8" cy="5.5" r="2.75"/><path d="M2.75 14a5.25 5.25 0 0 1 10.5 0"/>
+    </svg>
+    {% elif icon == "priority" %}
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+         stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+      <path d="M3.5 14V2.5"/><path d="M3.5 3h8l-2 3 2 3h-8"/>
+    </svg>
+    {% elif icon == "date" %}
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+         stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+      <rect x="2.25" y="3.25" width="11.5" height="10.5" rx="1.5"/><path d="M2.25 6.5h11.5M5.5 2v2.5M10.5 2v2.5"/>
+    </svg>
+    {% else %}
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+         stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+      <path d="M1.75 5V4a1 1 0 0 1 1-1h3l1.5 1.5h6a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1V5z"/>
+    </svg>
+    {% endif %}
+  </span>
+  {% if icon != "date" %}{{ chevron() }}{% endif %}
+</div>
+{% endmacro %}

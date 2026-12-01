@@ -1,0 +1,82 @@
+{% from "macros.html" import hidden, copy with context %}
+{# The update banner under the header, on every page (see updates.banner). While an
+   update runs or the daemon restarts it polls; the new daemon answers with a reload. #}
+{% set live = upd and upd.state in ("running", "restarting") %}
+<div id="update-banner"{% if live %} hx-get="/partials/update?v={{ v }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+{% if upd %}
+<section class="update-banner is-{{ upd.state }}" role="status" aria-live="polite" aria-label="VibeTrack update">
+  <div class="update-in">
+  {% if upd.state == "available" %}
+    {% set r = upd.release %}
+    <span class="update-icon" aria-hidden="true"></span>
+    <p class="update-text">
+      <strong>VibeTrack {{ r.version }} is out</strong>
+      <span class="update-muted">You have {{ upd.current }}.</span>
+      {% if upd.blocked %}<span class="update-muted">Can't update from here: {{ upd.blocked }}.</span>{% endif %}
+    </p>
+    <div class="update-actions">
+      {% if r.notes %}
+      <details class="update-notes">
+        <summary class="btn sm ghost">What's new</summary>
+        <div class="update-notes-body">
+          {% if r.name %}<p class="update-notes-title">{{ r.name }}</p>{% endif %}
+          <div class="md">{{ r.notes|markdown }}</div>
+          <a href="{{ r.url }}" target="_blank" rel="noopener noreferrer">Release on GitHub</a>
+        </div>
+      </details>
+      {% else %}
+      <a class="btn sm ghost" href="{{ r.url }}" target="_blank" rel="noopener noreferrer">What's new</a>
+      {% endif %}
+      {% if upd.blocked %}
+      {{ copy(upd.manual, "Copy update command") }}
+      {% else %}
+      <form class="inline" method="post" action="/update" hx-post="/update" hx-target="#update-banner" hx-swap="outerHTML"
+            {% if upd.working %}hx-confirm="{{ upd.working }} agent run{{ 's are' if upd.working != 1 else ' is' }} active. VibeTrack {{ r.version }} installs now and the scheduler restarts with it when they finish; new runs wait until then. Nothing is interrupted."{% endif %}>
+        {{ hidden("update", path) }}
+        <input type="hidden" name="version" value="{{ r.version }}">
+        <button type="submit" class="btn sm primary">Update now</button>
+      </form>
+      {% endif %}
+      <form class="inline" method="post" action="/update/dismiss" hx-post="/update/dismiss" hx-target="#update-banner" hx-swap="outerHTML">
+        {{ hidden("update", path) }}
+        <button type="submit" class="btn sm ghost" title="Hide until the next release">Later</button>
+      </form>
+    </div>
+  {% elif upd.state == "running" %}
+    <span class="update-spin" aria-hidden="true"></span>
+    <p class="update-text"><strong>Updating VibeTrack to {{ upd.to }}</strong> <span class="update-muted">{{ upd.step }}…</span></p>
+  {% elif upd.state == "restarting" %}
+    <span class="update-spin" aria-hidden="true"></span>
+    <p class="update-text">
+      <strong>VibeTrack {{ upd.to }} is installed</strong>
+      {% if upd.working %}
+      <span class="update-muted">The scheduler restarts with it when {{ upd.working }} agent run{{ 's finish' if upd.working != 1 else ' finishes' }}. New runs wait until then.</span>
+      {% else %}
+      <span class="update-muted">Restarting… this page reloads by itself.</span>
+      {% endif %}
+    </p>
+  {% elif upd.state in ("updated", "installed", "failed") %}
+    <span class="update-icon" aria-hidden="true"></span>
+    <p class="update-text">
+      {% if upd.state == "updated" %}
+      <strong>VibeTrack is updated to {{ upd.to }}</strong> <a href="/about/releases?version={{ upd.to }}">What's new</a>
+      {% elif upd.state == "installed" %}
+      <strong>VibeTrack {{ upd.to }} is installed</strong> <span class="update-muted">{{ upd.note|capitalize }}.</span>
+      {% else %}
+      <strong>The update to {{ upd.to }} failed</strong> <span class="update-muted">{{ upd.error }}</span>
+      {% endif %}
+    </p>
+    <div class="update-actions">
+      {% if upd.state == "failed" %}
+      {{ copy(upd.manual, "Copy update command") }}
+      {% endif %}
+      <form class="inline" method="post" action="/update/dismiss" hx-post="/update/dismiss" hx-target="#update-banner" hx-swap="outerHTML">
+        {{ hidden("update", path) }}
+        <button type="submit" class="btn sm ghost" aria-label="Dismiss">Dismiss</button>
+      </form>
+    </div>
+  {% endif %}
+  </div>
+</section>
+{% endif %}
+</div>

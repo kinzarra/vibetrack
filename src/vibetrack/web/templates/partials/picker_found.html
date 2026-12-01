@@ -1,0 +1,19 @@
+{% if not shown %}
+<p class="pick-note">{% if q %}No repository matches “{{ q }}”.{% else %}No git repositories found in your home folder.{% endif %} Try <b>Browse folders</b>, or type the path by hand.</p>
+{% else %}
+<ul class="pick-list" aria-label="Repositories">
+  {% for r in shown %}
+  <li>
+    <button type="button" class="pick-row"{% if t == "new" %} draggable="true"{% endif %}
+            hx-get="/partials/repo-pick?{{ {'target': t, 'path': r.path}|urlencode }}"
+            {% if t == "new" %}hx-target="#repo-inputs" hx-swap="beforeend" hx-include="#f-name, #f-key, #repo-inputs"{% else %}hx-target="#addrepo-{{ t }}" hx-swap="outerHTML" hx-include="#addrepo-label-{{ t }}"{% endif %}
+            title="{{ r.path }}"><span class="leaf">{{ r.name }}</span><span class="parent">{{ r.parent }}</span><span class="pick-add" aria-hidden="true">Add</span></button>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+<p class="pick-meta">
+  {{ total }} repositor{{ "y" if total == 1 else "ies" }}{% if q %}, {{ matched }} matching{% endif %}{% if matched > shown|length %}, first {{ shown|length }} shown: type to narrow{% endif %}.
+  {% if cut == "time" %}<span class="warn-text">The search stopped after {{ budget }} seconds, so some may be missing.</span>{% elif cut == "cap" %}<span class="warn-text">The search stopped at {{ cap }} repositories.</span>{% endif %}
+</p>
+<details class="pick-scope"><summary>About this search</summary><p>Not searched: hidden folders, Library, node_modules, and the folders macOS protects (Documents, Desktop, Downloads, Pictures, Music, Movies); open those with Browse folders.</p></details>

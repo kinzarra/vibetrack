@@ -1,0 +1,65 @@
+{% set run = r.run %}
+<div id="run-log" class="run-body"{% if r.active %} hx-get="/partials/runs/{{ run.id }}/log?v={{ v }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  {% if run.summary or run.error %}
+  <section aria-labelledby="h-result">
+    <h2 id="h-result">{{ "Result" if run.summary else "Error" }}</h2>
+    {% if run.summary %}
+    <div class="result-card{{ ' is-blocked' if (run|run_state) == 'blocked' }}"><div class="out md">{{ run.summary|markdown }}</div></div>
+    {% endif %}
+    {% if run.error %}
+    <div class="result-card is-error"><pre class="result-pre">{{ run.error }}</pre></div>
+    {% endif %}
+  </section>
+  {% elif r.active %}
+  <section aria-labelledby="h-result">
+    <h2 id="h-result">Result</h2>
+    <div class="result-card is-pending"><span class="agent-dot" aria-hidden="true"></span>The agent is still working. The result appears here when it finishes.</div>
+  </section>
+  {% endif %}
+
+  <section class="run-log" aria-labelledby="h-log">
+    <h2 id="h-log">Log{% if log.state not in ("missing", "unavailable") and log.events %} <span class="count">{{ log.events|length }}</span>{% endif %}</h2>
+    {% if log.state == "missing" %}
+    <p class="log-empty">no log</p>
+    {% elif log.state == "unavailable" %}
+    <p class="log-empty">log is unavailable</p>
+    {% else %}
+    {% if log.truncated %}<p class="note">Showing the last {{ log.events|length }} events; the start of the log was cut.</p>{% endif %}
+    <ol class="steps">
+    {% for e in log.events %}
+      {% if e.kind == "text" %}
+      <li class="step step-text">
+        <span class="step-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" focusable="false"><path d="M8 1.2l1.5 4.1a2 2 0 0 0 1.2 1.2L14.8 8l-4.1 1.5a2 2 0 0 0-1.2 1.2L8 14.8l-1.5-4.1a2 2 0 0 0-1.2-1.2L1.2 8l4.1-1.5a2 2 0 0 0 1.2-1.2z"/></svg></span>
+        <div class="step-body md">{{ e.text|without_verdict|markdown }}</div>
+      </li>
+      {% elif e.kind == "tool" %}
+      <li class="step step-tool">
+        <span class="step-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="m3 5 3 3-3 3M8.5 11.5h4.5"/></svg></span>
+        <div class="step-body"><span class="tool-name">{{ e.name }}</span>{% if e.input %}<code class="tool-input">{{ e.input }}</code>{% endif %}</div>
+      </li>
+      {% elif e.kind == "tool_result" %}
+      <li class="step step-out{{ ' err' if e.is_error }}">
+        <span class="step-mark" aria-hidden="true"></span>
+        <details class="step-body"{% if e.is_error %} open{% endif %}>
+          <summary>{{ "Error output" if e.is_error else "Output" }}<span class="muted"> · {{ (((e.text or "")|length) ~ " chars") if e.text else "no text" }}</span></summary>
+          <pre>{{ e.text or "(empty)" }}</pre>
+        </details>
+      </li>
+      {% elif e.kind == "result" %}
+      <li class="step step-end{{ ' err' if e.is_error }}">
+        <span class="step-mark" aria-hidden="true">{% if e.is_error %}<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" focusable="false"><path d="m4 4 8 8M12 4l-8 8"/></svg>{% else %}<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="m3 8.5 3.2 3L13 4.5"/></svg>{% endif %}</span>
+        <div class="step-body">
+          <strong>{{ "Ended with an error" if e.is_error else "Finished" }}{% if e.subtype and e.is_error %} ({{ e.subtype }}){% endif %}</strong>
+          {% if e.turns is not none %}<span class="muted"> · {{ e.turns }} turn{{ "" if e.turns == 1 else "s" }}</span>{% endif %}
+        </div>
+      </li>
+      {% else %}
+      <li class="step step-raw"><span class="step-mark" aria-hidden="true"></span><pre class="step-body">{{ e.text }}</pre></li>
+      {% endif %}
+    {% else %}
+      <li class="log-empty">{{ "Nothing logged yet." if r.active else "The log has no readable events." }}</li>
+    {% endfor %}
+    </ol>
+    {% endif %}
+  </section>
+</div>

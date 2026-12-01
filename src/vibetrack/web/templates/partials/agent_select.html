@@ -1,0 +1,8 @@
+{# The agent picker. `select_id`, `selected` (an agent id) and `picked`
+   (the person chose it, so it no longer follows the project) come from the caller. #}
+{% from "partials/task_choice.html" import task_choice %}
+{% call task_choice("agent") %}
+  <select id="{{ select_id }}" name="agent_id" data-agent-picker{% if picked %} data-touched="1"{% endif %}>
+    {% for a in agents %}<option value="{{ a.id }}"{% if selected|string == a.id|string %} selected{% endif %}>{{ a.name }}{% if a.role %} · {{ a.role }}{% endif %}</option>{% endfor %}
+  </select>
+{% endcall %}

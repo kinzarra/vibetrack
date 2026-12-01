@@ -1,0 +1,49 @@
+{# The tasks this one waits for, and the ones that wait for it (one-off tasks only). #}
+{% from "macros.html" import plus %}
+{% from "partials/about_icons.html" import icon %}
+{% set t = d.task %}
+<section id="task-deps" class="side-card task-deps" aria-labelledby="h-deps">
+  <h2 id="h-deps">Dependencies</h2>
+  {% set waiting = d.deps|selectattr("open")|list %}
+  {% if waiting %}
+  <p class="deps-waits" role="status">Waits for {% for dep in waiting %}<a href="/tasks/{{ dep.task.id }}">{{ dep.ref }}</a>{{ ", " if not loop.last }}{% endfor %}: agents start it once {{ "it is" if waiting|length == 1 else "they are" }} closed.</p>
+  {% endif %}
+  {% if d.deps %}
+  <ul class="plan-list">
+    {% for dep in d.deps %}
+    <li class="plan-item{{ ' is-open' if dep.open }}">
+      <a class="plan-ref" href="/tasks/{{ dep.task.id }}">{{ dep.ref }}</a>
+      <span class="plan-title" title="{{ dep.task.title }}">{{ dep.task.title }}</span>
+      <span class="plan-status s-{{ dep.task.status }}">{{ dep.task.status|status_label }}</span>
+      <form class="inline" method="post" action="/tasks/{{ t.id }}/deps/{{ dep.task.id }}/delete"
+            hx-post="/tasks/{{ t.id }}/deps/{{ dep.task.id }}/delete" hx-target="#task-deps" hx-swap="outerHTML">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <button class="btn sm ghost plan-remove" type="submit" aria-label="Remove the dependency on {{ dep.ref }}" title="Remove">×</button>
+      </form>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="deps-empty">{{ icon("result", 17) }}<span>No dependencies</span></p>
+  {% endif %}
+  <form class="deps-add" method="post" action="/tasks/{{ t.id }}/deps" hx-post="/tasks/{{ t.id }}/deps"
+        hx-target="#task-deps" hx-swap="outerHTML">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <label for="deps-add-ref">Task it waits for</label>
+    <input id="deps-add-ref" name="depends_on" class="mono" placeholder="Type a number or a title" list="deps-choices" autocomplete="off" required>
+    <datalist id="deps-choices">{% for c in d.dep_choices %}<option value="{{ c.ref }}">{{ c.ref }} · {{ c.task.title }}</option>{% endfor %}</datalist>
+    <button class="btn sm" type="submit">{{ plus() }} Add</button>
+  </form>
+  {% if d.dependents %}
+  <p class="side-label">Blocks</p>
+  <ul class="plan-list">
+    {% for dep in d.dependents %}
+    <li class="plan-item">
+      <a class="plan-ref" href="/tasks/{{ dep.task.id }}">{{ dep.ref }}</a>
+      <span class="plan-title" title="{{ dep.task.title }}">{{ dep.task.title }}</span>
+      <span class="plan-status s-{{ dep.task.status }}">{{ dep.task.status|status_label }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>

@@ -1,0 +1,48 @@
+{# Access mode chips and "Always allow" stickers, shared by the task and agent forms. #}
+{% from "macros.html" import globe %}
+{% from "partials/access_icons.html" import access_icon %}
+{% set show_icons = agent_access|default(false) %}
+<fieldset class="access{{ ' bad' if errors.get('permission_mode') }}">
+  <legend>Access</legend>
+  <div class="chips agent-setting-options{{ ' agent-access-options' if show_icons }}" role="radiogroup" aria-label="Access">
+    {% for m in run_access.modes %}
+    <label class="chip" title="{{ m.hint }}"><input type="radio" name="permission_mode" value="{{ m.key }}"{% if m.key == run_access.mode %} checked{% endif %}><span>{% if show_icons %}{{ access_icon(m.key) }}{% endif %}{{ m.label }}</span></label>
+    {% endfor %}
+  </div>
+  <div class="access-hints">
+    {% for m in run_access.modes %}<p class="hint access-hint" data-mode="{{ m.key }}">{{ m.hint }}</p>{% endfor %}
+  </div>
+  {% if errors.get("permission_mode") %}<p class="err" id="e-permission_mode">{{ errors["permission_mode"] }}</p>{% endif %}
+</fieldset>
+<fieldset class="access">
+  <legend>Always allow</legend>
+  <div class="chips{{ ' agent-tool-options' if show_icons }}">
+    {% for s in run_access.stickers if not s.connector %}
+    <label class="chip"><input type="checkbox" name="tool_preset" value="{{ s.key }}"{% if s.checked %} checked{% endif %}><span>{% if show_icons %}{{ access_icon(s.key) }}{% endif %}{{ s.label }}</span></label>
+    {% endfor %}
+    <label class="chip is-browser"><input type="checkbox" name="tool_preset" value="browser" aria-describedby="browser-hint"{% if run_access.browser %} checked{% endif %}><span>{{ globe() }}Browser (Chrome)</span></label>
+  </div>
+  <p class="hint">{{ tools_hint }}</p>
+  {% set connectors = run_access.stickers|selectattr("connector")|list %}
+  {% if connectors %}
+  <details class="mcp-picker" data-mcp-picker>
+    <summary class="tool-disclosure">
+      <span>MCP connectors</span>
+      <span class="tool-disclosure-meta" data-mcp-count aria-live="polite">{{ connectors|selectattr("checked")|list|length }} / {{ connectors|length }} allowed</span>
+    </summary>
+    <div class="mcp-picker-body">
+      <input type="search" data-mcp-search aria-label="Search MCP connectors" placeholder="Search connectors">
+      <div class="mcp-options" role="group" aria-label="Available MCP connectors">
+        {% for s in connectors %}
+        <label class="mcp-option" data-mcp-option>
+          <span>{{ s.label }}</span>
+          <input type="checkbox" name="tool_preset" value="{{ s.key }}"{% if s.checked %} checked{% endif %}>
+        </label>
+        {% endfor %}
+      </div>
+      <p class="hint" data-mcp-empty role="status" hidden>No matching connectors.</p>
+    </div>
+  </details>
+  {% endif %}
+  <p class="hint browser-hint" id="browser-hint">{{ BROWSER_HINT }}</p>
+</fieldset>

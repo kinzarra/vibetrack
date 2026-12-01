@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% from "partials/about_icons.html" import icon %}
+{% block title %}Import an agent{% endblock %}
+{% block kind %}form{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ asset('agents.css') }}">
+{% call page_head("Import an agent", "Choose a Claude Code agent file. You’ll review its settings before creating the agent.", "agents", ("/agents/new", "All roles")) %}{% endcall %}
+<div class="import-screen form-layout">
+  <div class="form-stack form-col-main">
+    <section class="panel import-panel" aria-labelledby="import-local-title">
+      <header class="import-panel-heading">
+        <span class="import-panel-icon">{{ icon("folder", 20) }}</span>
+        <h2 id="import-local-title">Local files</h2>
+      </header>
+      <p class="hint">Agent files in <code>{{ config_shown }}</code> or in a project’s <code>.claude/agents</code> folder.</p>
+      {% if local %}
+      <ul class="import-list">
+        {% for f in local %}
+        <li>
+          <a class="import-item" href="/agents/import/preview?path={{ f.path|urlencode }}">
+            <span class="import-item-name">{{ f.name }}</span>
+            {% if f.description %}<span class="import-item-desc">{{ f.description }}</span>{% endif %}
+            <span class="import-item-where"><span>{{ f.where }}</span> · <span class="mono">{{ f.shown }}</span></span>
+          </a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <div class="import-empty">{{ icon("folder", 22) }}<p>No agent files found.</p></div>
+      {% endif %}
+    </section>
+    <section class="panel import-panel" aria-labelledby="import-link-title">
+      <header class="import-panel-heading">
+        <span class="import-panel-icon">{{ icon("github", 20) }}</span>
+        <h2 id="import-link-title">GitHub</h2>
+      </header>
+      <p class="hint" id="import-url-hint">Preview an agent from a public repository.</p>
+      <form class="import-link-form" method="post" action="/agents/import/link">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <div class="field{{ ' bad' if error }}">
+          <label for="import-url">Link to a .md file or folder</label>
+          <div class="import-url-row">
+            <input id="import-url" name="url" value="{{ url }}" class="mono" inputmode="url" autocomplete="off" spellcheck="false"
+                   placeholder="https://github.com/…" aria-describedby="import-url-hint{{ ' import-error' if error }}"{% if error %} aria-invalid="true"{% endif %}>
+            <button class="btn primary" type="submit">Fetch</button>
+          </div>
+          {% if error %}<p class="err" id="import-error" role="alert">{{ error }}</p>{% endif %}
+        </div>
+      </form>
+      {% if folder %}
+      <h3 class="import-folder-title">Agent files in <span class="mono">{{ folder.source[8:] }}</span></h3>
+      {% if folder.files %}
+      <ul class="import-list">
+        {% for f in folder.files %}
+        <li>
+          <form class="import-item is-form" method="post" action="/agents/import/link">
+            <span class="import-item-name">{{ f.name }}</span>
+            {% if f.too_big %}
+            <span class="import-item-desc">Larger than 200 KB; it cannot be imported.</span>
+            {% else %}
+            <input type="hidden" name="_token" value="{{ token }}">
+            <input type="hidden" name="url" value="{{ f.url }}">
+            <button class="btn sm" type="submit">Preview</button>
+            {% endif %}
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+      {% if folder.cut %}<p class="hint">{{ folder.cut }} more files are not listed.</p>{% endif %}
+      {% else %}
+      <p class="pempty">No .md files in this folder.</p>
+      {% endif %}
+      {% endif %}
+    </section>
+  </div>
+  <aside class="form-stack form-col-aside" aria-label="About importing">
+    <section class="panel panel-side import-panel">
+      <h2>Before you import</h2>
+      <p class="import-access-note" role="note">{{ icon("plan", 18) }}<span>Imported agents start with <strong>Edits only</strong>. Review the rules before giving more access.</span></p>
+      <p class="hint">You see a preview of the file first. Nothing is saved until you press Create agent on the filled-in form.</p>
+    </section>
+  </aside>
+</div>
+{% endblock %}

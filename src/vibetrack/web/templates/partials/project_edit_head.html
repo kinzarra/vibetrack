@@ -1,0 +1,8 @@
+{% from "macros.html" import page_head, project_mark %}
+{% set mark %}{{ project_mark(p, "page-mark") }}{% endset %}
+{% set meta %}<span class="key">{{ p.key }}</span>{% endset %}
+<div id="project-edit-head"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %}>
+{% call page_head(p.name, none, "projects", ("/projects#project-" ~ p.id, "Projects"), meta, mark) %}
+  <a class="btn" href="/projects#project-{{ p.id }}">Done</a>
+{% endcall %}
+</div>

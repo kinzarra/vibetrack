@@ -1,0 +1,15 @@
+{# A reviewer picker: agents and people, and an empty choice for the default (the project's reviewer, else the owner). Values are actor ids. #}
+{% from "partials/task_choice.html" import task_choice %}
+{% call task_choice("agent") %}
+  <select id="{{ select_id }}" name="reviewer_id">
+    <option value="">{{ default_label }}</option>
+    <optgroup label="Agents">
+      {% for a in agents %}{% set value = agent_actor.get(a.id) %}<option value="{{ value }}"{% if selected|string == value|string %} selected{% endif %}>{{ a.name }}{% if a.role %} · {{ a.role }}{% endif %}</option>{% endfor %}
+    </optgroup>
+    {% if people %}
+    <optgroup label="People">
+      {% for p in people %}<option value="{{ p.id }}"{% if selected|string == p.id|string %} selected{% endif %}>{{ p.name }}</option>{% endfor %}
+    </optgroup>
+    {% endif %}
+  </select>
+{% endcall %}

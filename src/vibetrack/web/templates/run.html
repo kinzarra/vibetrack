@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head, badge, tag with context %}
+{% block title %}Run {{ r.run.id }} · {{ r.ref }}{% endblock %}
+{% block kind %}detail{% endblock %}
+{% block content %}
+{% set run = r.run %}
+{% set t = r.task %}
+{% set back = ("/tasks/" ~ t.id, r.ref ~ " · " ~ t.title) %}
+{% set meta %}<span class="ref">{{ r.ref }}</span><span class="kind">{{ "Recurring task" if t.kind == "recurring" else "One-off task" }} · {{ run|trigger_label }}</span>{{ tag(r.repo.label if r.repo else none) }}{% endset %}
+{% set title %}Run {{ run.id }} <span id="run-badge" class="run-badge">{{ badge(run|run_state) }}</span>{% endset %}
+{% call page_head(title, none, "run", back, meta) %}
+  <a class="btn" href="/tasks/{{ t.id }}">Open task</a>
+{% endcall %}
+<div class="task-view run-view">
+<div class="panel detail-card">
+  <div class="detail-main">
+    {% with v=v_log %}{% include "partials/run_log.html" %}{% endwith %}
+  </div>
+  {% with v=v_head, oob=False %}{% include "partials/run_head.html" %}{% endwith %}
+</div>
+</div>
+{% endblock %}

@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% block title %}Release notes{% endblock %}
+
+{% macro item_text(parts) -%}
+{% for part in parts %}{% if part.code %}<code>{{ part.text }}</code>{% else %}{{ part.text }}{% endif %}{% endfor %}
+{%- endmacro %}
+
+{% block kind %}prose{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ asset('about.css') }}">
+{% if selected and selected.version == installed %}
+<div hx-post="/about/seen" hx-trigger="load" hx-swap="none" hidden></div>
+{% endif %}
+<div class="release-page">
+  {% call page_head("Release notes", "What changed in each version of VibeTrack.", "notes", ("/about", "About")) %}{% endcall %}
+  {% if selected %}
+  <div class="release-layout">
+    <nav class="release-index" aria-label="Release versions">
+      <ul>
+        {% for release in releases %}
+        <li><a href="/about/releases?version={{ release.version }}"{% if release.version == selected.version %} aria-current="page"{% endif %}>
+          <strong>v{{ release.version }}</strong>
+          {% if release.date %}<time datetime="{{ release.date }}">{{ release.date }}</time>{% endif %}
+        </a></li>
+        {% endfor %}
+      </ul>
+    </nav>
+    <article class="release-content" aria-labelledby="release-title">
+      <header class="release-header">
+        <div class="release-meta">
+          <span class="about-version">v{{ selected.version }}</span>
+          {% if selected.date %}<time datetime="{{ selected.date }}">{{ selected.date }}</time>{% endif %}
+          {% if selected.version == installed %}<span class="about-tl-here">Installed</span>{% endif %}
+        </div>
+        <h2 id="release-title">{{ selected.title or ("Version " ~ selected.version) }}</h2>
+      </header>
+      {% for group in selected.groups %}
+      <section class="about-group g-{{ group.name|lower }}" aria-labelledby="release-group-{{ loop.index }}">
+        <h3 id="release-group-{{ loop.index }}">{{ group.name }}</h3>
+        <ul>{% for parts in group["items"] %}<li>{{ item_text(parts) }}</li>{% endfor %}</ul>
+      </section>
+      {% endfor %}
+    </article>
+  </div>
+  {% else %}
+  <p class="empty">The changelog is not available in this installation.</p>
+  {% endif %}
+</div>
+{% endblock %}

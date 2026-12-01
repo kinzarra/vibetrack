@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head, badge, switch, copy, tag, time, ptab_mark with context %}
+{% block title %}{{ d.ref }} {{ d.task.title }}{% endblock %}
+{% block kind %}detail{% endblock %}
+{% block content %}
+{% set t = d.task %}
+{% set recurring = t.kind == "recurring" %}
+{% set back = ("/" ~ ("recurring" if recurring else "tasks") ~ "?project=" ~ t.key, ("Recurring tasks" if recurring else "Agent tasks") ~ " · " ~ t.project_name) %}
+{% set meta %}<span class="ref">{{ d.ref }}</span><span class="kind">{{ "Recurring task" if recurring else "One-off task" }}</span>{{ tag(d.run_repo.label if d.run_repo else none) }}{% if not recurring %}<span class="prio prio-{{ t.priority }}" title="Priority">{{ t.priority|priority_label }}</span>{% endif %}{% if d.parent %}<span class="task-parent">Subtask of <a href="/tasks/{{ d.parent.task.id }}">{{ d.parent.ref }}</a></span>{% endif %}{% endset %}
+{% call page_head(t.title, none, "recurring" if recurring else "tasks", back, meta) %}
+  <a class="btn" href="/tasks/{{ t.id }}/edit">Edit</a>
+  <form class="inline" method="post" action="/tasks/{{ t.id }}/delete" hx-post="/tasks/{{ t.id }}/delete"
+        hx-confirm="Delete {{ d.ref }} with its run history and comments?">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <button class="btn danger" type="submit">Delete</button>
+  </form>
+{% endcall %}
+<div class="task-view">
+<div class="panel detail-card">
+  <div class="detail-main">
+    {% if d.limit_until %}
+    <section class="limit-wait" role="status" aria-labelledby="h-limit-wait">
+      <div>
+        <h2 id="h-limit-wait">Waits for the usage limit to reset until {{ d.limit_until|clock_time }}</h2>
+        <p>The agent ran into the Claude subscription's usage limit. Its work stays in the worktree, and the scheduler continues this task by itself after the reset. <a href="/runs/{{ d.last.id }}">The run that stopped</a></p>
+      </div>
+      <form class="inline" method="post" action="/limit/continue">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <input type="hidden" name="ctx" value="task">
+        <input type="hidden" name="next" value="/tasks/{{ t.id }}">
+        <button class="btn sm" type="submit" title="The limit reset earlier, or you switched account">Continue now</button>
+      </form>
+    </section>
+    {% endif %}
+    {% if d.review %}{% include "partials/review_panel.html" %}{% elif d.blocked %}{% include "partials/blocked_panel.html" %}{% endif %}
+    {% if d.epic %}{% include "partials/epic_panel.html" %}{% endif %}
+    <section aria-labelledby="h-prompt">
+      <h2 id="h-prompt">Prompt</h2>
+      {% if d.prompt_long %}
+      <div class="fold">
+        <pre class="prompt">{{ t.prompt }}</pre>
+        <details><summary><span class="more">Show the whole prompt</span><span class="less">Show less</span></summary></details>
+      </div>
+      {% else %}
+      <pre class="prompt">{{ t.prompt }}</pre>
+      {% endif %}
+      {% if not recurring and not d.epic and not t.parent_id %}
+      <form method="post" action="/tasks/{{ t.id }}/epic" class="epic-offer">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <input type="hidden" name="on" value="1">
+        <span class="epic-offer-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="3.5" cy="3.5" r="1.7"/><circle cx="12.5" cy="8" r="1.7"/><circle cx="3.5" cy="12.5" r="1.7"/><path d="M5.2 3.5h2.3a2 2 0 0 1 2 2v.9M5.2 12.5h2.3a2 2 0 0 0 2-2v-.9"/></svg>
+        </span>
+        <span class="epic-offer-text">
+          <strong>Big task?</strong>
+          <span>A Product Owner agent splits it into subtasks for the team. You approve the plan before anything is built.</span>
+        </span>
+        <button class="btn primary" type="submit">Turn into an epic</button>
+      </form>
+      {% endif %}
+    </section>
+
+    {% if not recurring %}
+    {% with v=v_subtasks %}{% include "partials/task_subtasks.html" %}{% endwith %}
+    {% endif %}
+
+    {% include "partials/task_attachments.html" %}
+
+    <section class="activity" aria-labelledby="h-activity">
+      <h2 id="h-activity">Activity</h2>
+      {% if not d.review and not d.blocked %}{% with oob=False, v=v_composer %}{% include "partials/comment_form.html" %}{% endwith %}{% endif %}
+      {% with v=v_feed, oob=False %}{% include "partials/feed.html" %}{% endwith %}
+    </section>
+  </div>
+
+  <aside class="detail-side" aria-label="Properties and actions">
+    {% with v=v_runbox %}{% include "partials/runbox.html" %}{% endwith %}
+
+    {% if recurring %}
+    <section class="side-card" aria-labelledby="h-schedule">
+      <h2 id="h-schedule">Schedule</h2>
+      <div class="sched-row">
+        <code class="sched-code">{{ t.schedule }}</code>
+        <span class="sched-switch"><span id="lbl-enabled" class="sr">Enabled</span>{% include "partials/enabled_form.html" %}</span>
+      </div>
+    </section>
+    {% else %}
+    <section class="side-card" aria-labelledby="h-status">
+      <h2 id="h-status">Status</h2>
+      {% include "partials/status_form.html" %}
+    </section>
+    {% endif %}
+
+    {% include "partials/task_agent.html" %}
+    {% if t.kind == "once" %}{% include "partials/task_reviewer.html" %}{% endif %}
+
+    {% if not recurring %}{% include "partials/task_deps.html" %}{% endif %}
+
+    <section class="side-card" aria-labelledby="h-details">
+      <h2 id="h-details">Details</h2>
+      <dl class="facts-list">
+        <div>
+          <dt>Project</dt>
+          <dd><a class="fact-project" href="/{{ 'recurring' if recurring else 'tasks' }}?project={{ t.key }}">{{ ptab_mark(t.project_name, t.project_logo) }}{{ t.project_name }}</a></dd>
+        </div>
+        <div>
+          <dt>Repository</dt>
+          <dd>{% if d.run_repo %}{{ tag(d.run_repo.label) }} <code class="path" title="{{ d.run_repo.path }}">{{ d.run_repo.path|tilde }}</code>{% else %}<span class="warn">no repository</span>{% endif %}</dd>
+        </div>
+        {% if not recurring %}
+        <div><dt>Priority</dt><dd><span class="prio prio-{{ t.priority }}">{{ t.priority|priority_label }}</span></dd></div>
+        <div><dt>Due</dt><dd>{% if t.due_at %}<span class="due{{ ' overdue' if d.overdue }}">{{ t.due_at|due_label }}{{ " · overdue" if d.overdue }}</span>{% else %}<span class="muted">no due date</span>{% endif %}</dd></div>
+        {% endif %}
+        <div><dt>Created</dt><dd>{{ time(t.created_at) }}</dd></div>
+        <div><dt>Updated</dt><dd>{{ time(t.updated_at) }}</dd></div>
+      </dl>
+    </section>
+
+    {% if t.kind == "once" and d.copy_command %}
+    <section class="side-card hand" aria-labelledby="h-hand">
+      <h2 id="h-hand">Hand it to Claude</h2>
+      <p class="side-label">Paste this into a terminal. The session takes the task and hands it in for your review.</p>
+      <div class="term" title="{{ d.claude_command }}"><span class="term-prompt" aria-hidden="true"></span><code>{{ d.claude_command }}</code></div>
+      {{ copy(d.claude_command, "Copy for Claude", "primary") }}
+      <details class="hand-alt">
+        <summary>Paste the whole prompt instead</summary>
+        <div class="term" title="{{ d.copy_command }}"><span class="term-prompt" aria-hidden="true"></span><code>{{ d.copy_command }}</code></div>
+        {{ copy(d.copy_command, "Copy command") }}
+      </details>
+    </section>
+    {% endif %}
+
+    <details class="adv side-adv">
+      <summary>Overrides for this task</summary>
+      <dl class="facts-list">
+        {% if t.model %}<div><dt>Model</dt><dd>{{ t.model }}</dd></div>{% endif %}
+        {% if t.permission_mode and t.permission_mode != "auto" %}<div><dt>Access</dt><dd>{{ t.permission_mode|task_mode_label }}</dd></div>{% endif %}
+        {% if t.use_browser %}<div><dt>Browser</dt><dd>on (Chrome)</dd></div>{% endif %}
+        {% if t.allowed_tools %}<div><dt>Adds tools to the agent's</dt><dd><code>{{ t.allowed_tools }}</code></dd></div>{% endif %}
+        <div><dt>Timeout</dt><dd>{{ t.timeout_sec|duration }}</dd></div>
+      </dl>
+      {% if not (t.model or (t.permission_mode and t.permission_mode != "auto") or t.use_browser or t.allowed_tools) %}<p class="hint overrides-none">None: this task runs exactly as its agent.</p>{% endif %}
+    </details>
+  </aside>
+</div>
+</div>
+{% endblock %}

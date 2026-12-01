@@ -1,0 +1,3 @@
+{% from "macros.html" import plus %}
+<a id="task-new" class="btn primary" href="/tasks/new?kind=once{% if project %}&amp;project={{ project.key }}{% endif %}"
+   data-task-create="todo"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %}>{{ plus() }} New task</a>

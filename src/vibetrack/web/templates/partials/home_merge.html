@@ -1,0 +1,53 @@
+{# The merge queue on Home: what is merging, what waits, what failed and why. Polled like "Working now". #}
+{% from "macros.html" import time with context %}
+<section id="merge-queue" class="home-card merge-queue" aria-labelledby="merge-queue-h"
+         hx-get="/partials/home/merge?v={{ v }}" hx-trigger="every 4s" hx-swap="outerHTML" hx-sync="this:abort">
+  <header class="home-card-head">
+    <h2 id="merge-queue-h">Merge queue</h2>
+    {% if mq.active %}<span class="live-pill"><span class="agent-dot" aria-hidden="true"></span>{{ mq.active|length }} in line</span>{% endif %}
+  </header>
+  {% if mq.empty %}
+  <p class="pempty">Nothing is waiting to be merged. Accepted work is merged here, one branch at a time; you never merge by hand.</p>
+  {% endif %}
+  {% if mq.failed %}
+  <ul class="mq-list mq-failed">
+    {% for i in mq.failed %}
+    <li class="mq-item is-failed">
+      <div class="mq-head"><a class="mq-title" href="/tasks/{{ i.task_id }}" title="{{ i.ref }} {{ i.title }}"><span class="ref">{{ i.ref }}</span> {{ i.title }}</a>
+        <span class="mq-state">{{ i.text }}</span></div>
+      <p class="mq-reason">{{ i.reason }}</p>
+      {% if i.detail %}<details class="mq-detail"><summary>Technical details</summary><pre class="diff" tabindex="0">{{ i.detail }}</pre></details>{% endif %}
+      <div class="mq-actions">
+        <form class="inline" method="post" action="/merge/{{ i.id }}/retry" hx-post="/merge/{{ i.id }}/retry">
+          <input type="hidden" name="_token" value="{{ token }}"><input type="hidden" name="next" value="/">
+          <button class="btn sm primary" type="submit">Retry</button></form>
+        {% if i.kind == "merge" %}
+        <form class="inline" method="post" action="/merge/{{ i.id }}/return" hx-post="/merge/{{ i.id }}/return">
+          <input type="hidden" name="_token" value="{{ token }}"><input type="hidden" name="next" value="/">
+          <button class="btn sm" type="submit">Return to agent</button></form>
+        {% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if mq.active %}
+  <ol class="mq-list">
+    {% for i in mq.active %}
+    <li class="mq-item is-{{ i.status }}">
+      <div class="mq-head"><a class="mq-title" href="/tasks/{{ i.task_id }}" title="{{ i.ref }} {{ i.title }}"><span class="ref">{{ i.ref }}</span> {{ i.title }}</a>
+        <span class="mq-state">{{ i.text }}</span></div>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if mq.recent %}
+  <p class="next-sub">Merged recently</p>
+  <ul class="mq-list mq-recent">
+    {% for i in mq.recent %}
+    <li class="mq-item"><a class="mq-title" href="/tasks/{{ i.task_id }}" title="{{ i.ref }} {{ i.title }}"><span class="ref">{{ i.ref }}</span> {{ i.title }}</a>
+      <span class="mq-state" title="{{ i.text }}">{{ i.text }}</span><span class="mq-when">{{ time(i.at) }}</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>

@@ -1,0 +1,146 @@
+"""A small, safe Markdown renderer for run results and comments.
+
+The text is model output or free user input, so it is never trusted: every
+character is HTML-escaped first, and only a fixed set of tags is added on top
+(paragraphs, lists, headings, bold, italic, code, http(s) links and bare
+http(s) addresses). Nothing from the input can become a tag or an attribute
+other than a checked link target.
+
+Every pattern runs in linear time (no part of a match can scan past the
+character that would start the next attempt), and very long text is shown as
+plain escaped text: a run's output must never be able to hang the page.
+"""
+
+import html
+import re
+
+from markupsafe import Markup
+
+FENCE = re.compile(r"^\s*```")
+HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
+BULLET = re.compile(r"^\s*[-*+]\s+(.*)$")
+NUMBERED = re.compile(r"^\s*\d{1,3}[.)]\s+(.*)$")
+RULE = re.compile(r"^\s*([-*_])\s*(\1\s*){2,}$")
+
+# Above this many characters the text is shown as is, without formatting.
+PLAIN_LIMIT = 40000
+
+CODE = re.compile(r"`([^`\n]+)`")
+# Neither the label nor the address may contain `[`, so an unclosed `[` or an
+# unclosed address stops at the next `[` instead of scanning to the line end.
+LINK = re.compile(r"\[([^\[\]\n]+)\]\((https?://[^\s()<>\[\]]+)\)")
+# A bare http(s) address. It runs on already-escaped text, so a quote or angle
+# bracket shows up as an entity and ends the address there.
+BARE_URL = re.compile(r"https?://(?:(?!&quot;|&#x27;|&lt;|&gt;)[^\s\x00*])+")
+ENTITY_END = re.compile(r"&(?:#x?\w+|\w+);$")
+ENTITY_MAX = 12  # the longest entity `html.escape` writes is `&quot;`
+BOLD = re.compile(r"\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*")
+ITALIC = re.compile(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])")
+STASH = re.compile("\x00(\\d+)\x00")
+
+
+def autolink(match: re.Match[str]) -> str:
+    """Link a bare address, leaving the punctuation that ends a sentence (or
+    closes a bracket the address was not opened in) outside the link."""
+    url, tail = match.group(0), ""
+    opened, closed = url.count("("), url.count(")")
+    while url:
+        last = url[-1]
+        if last == ")" and opened >= closed:
+            break
+        if last == ";" and ENTITY_END.search(url[-ENTITY_MAX:]):
+            break
+        if last not in ".,:;!?)":
+            break
+        if last == ")":
+            closed -= 1
+        url, tail = url[:-1], last + tail
+    if not re.fullmatch(r"https?://[^/?#\s]+.*", url):
+        return match.group(0)
+    return f'<a href="{url}" rel="noopener noreferrer" target="_blank">{url}</a>{tail}'
+
+
+def inline(text: str) -> str:
+    """Escape, then add inline markup. Code spans and links are set aside
+    first so nothing inside them is formatted twice."""
+    kept: list[str] = []
+
+    def keep(markup: str) -> str:
+        kept.append(markup)
+        return f"\x00{len(kept) - 1}\x00"
+
+    text = html.escape(text.replace("\x00", ""), quote=True)
+    text = CODE.sub(lambda m: keep(f"<code>{m.group(1)}</code>"), text)
+    text = LINK.sub(
+        lambda m: keep(
+            f'<a href="{m.group(2)}" rel="noopener noreferrer" target="_blank">{m.group(1)}</a>'
+        ),
+        text,
+    )
+    text = BARE_URL.sub(lambda m: keep(autolink(m)), text)
+    text = BOLD.sub(r"<strong>\1</strong>", text)
+    text = ITALIC.sub(r"<em>\1</em>", text)
+    return STASH.sub(lambda m: kept[int(m.group(1))], text)
+
+
+def render(text: str | None) -> Markup:
+    if text and len(text) > PLAIN_LIMIT:
+        return Markup("<pre><code>" + html.escape(text, quote=True) + "</code></pre>")
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n")
+    out: list[str] = []
+    paragraph: list[str] = []
+    items: list[str] = []
+    list_tag = ""
+
+    def flush() -> None:
+        nonlocal list_tag
+        if paragraph:
+            out.append("<p>" + "<br>".join(inline(line) for line in paragraph) + "</p>")
+            paragraph.clear()
+        if items:
+            out.append(f"<{list_tag}>" + "".join(f"<li>{item}</li>" for item in items) + f"</{list_tag}>")
+            items.clear()
+        list_tag = ""
+
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if FENCE.match(line):
+            flush()
+            block = []
+            while index < len(lines) and not FENCE.match(lines[index]):
+                block.append(lines[index])
+                index += 1
+            index += 1  # the closing fence, if any
+            out.append("<pre><code>" + html.escape("\n".join(block), quote=True) + "</code></pre>")
+            continue
+        if not line.strip():
+            flush()
+            continue
+        if RULE.match(line):
+            flush()
+            out.append("<hr>")
+            continue
+        heading = HEADING.match(line)
+        if heading:
+            flush()
+            level = min(len(heading.group(1)) + 2, 5)  # never larger than the page's own h2
+            out.append(f"<h{level}>{inline(heading.group(2).strip())}</h{level}>")
+            continue
+        bullet, numbered = BULLET.match(line), NUMBERED.match(line)
+        if bullet or numbered:
+            tag = "ul" if bullet else "ol"
+            if paragraph or (items and list_tag != tag):
+                flush()
+            list_tag = tag
+            items.append(inline((bullet or numbered).group(1)))
+            continue
+        if items and line.startswith((" ", "\t")):
+            items[-1] += "<br>" + inline(line.strip())  # a wrapped list item
+            continue
+        if items:
+            flush()
+        paragraph.append(line.strip())
+    flush()
+    return Markup("".join(out))

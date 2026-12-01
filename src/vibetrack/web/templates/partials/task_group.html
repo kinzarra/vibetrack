@@ -1,0 +1,168 @@
+{% from "macros.html" import badge, face, hidden, tag, time with context %}
+<div id="grp-{{ group.status }}" class="task-lane-cards">
+  {% for item in group.tasks %}
+  {% set t = item.task %}
+  {% set run = item.active or item.last %}
+  <article class="task-card{{ ' is-overdue' if item.overdue }}" id="ot-{{ t.id }}" aria-labelledby="task-title-{{ t.id }}"{% if not item.active %} draggable="true"{% endif %}>
+    {% set who = none %}
+    {% set activity_url = none %}
+    {% set activity_at = none %}
+    {% set activity_hint = none %}
+    {% set activity_state = "" %}
+    {% set activity_name = none %}
+    {% if item.active %}
+      {% set who = item.active|run_agent %}
+      {% set activity_at = item.active.started_at %}
+      {% set activity_url = "/runs/" ~ item.active.id %}
+      {% set activity_hint = ("Working session " ~ who.short) if who and who.short else none %}
+      {% set activity_state = item.active.status %}
+      {% set activity_name = (who.name if who else "An agent") if activity_state == "running" else (who.name if who else none) %}
+      {% if activity_state == "running" %}
+        {% set activity_summary = "Continuing" if who and who.continued else "Working" %}
+        {% set activity = (who.name if who else "An agent") ~ (" continues" if who and who.continued else " is working") %}
+      {% else %}
+        {% set activity = (who.name ~ " is up next") if who else "Waiting for a free agent" %}
+        {% set activity_summary = "Up next" %}
+      {% endif %}
+      {% if item.get("merge") %}
+        {# the agent works for the merge queue: say so, with the attempt #}
+        {% set activity = item.merge.text %}
+        {% set activity_summary = "Merging" %}
+      {% endif %}
+    {% elif item.get("merge") %}
+      {% set activity_url = "/tasks/" ~ t.id %}
+      {% set activity_state = "merge" %}
+      {% set activity = item.merge.text %}
+      {% set activity_summary = "Merging" %}
+      {% set activity_hint = "On its way into main through the merge queue" %}
+    {% elif item.limit_until %}
+      {# The usage limit stopped the agent; the scheduler continues the task after the reset. #}
+      {% set who = item.last|run_agent %}
+      {% set activity_at = item.last|run_time %}
+      {% set activity_url = "/tasks/" ~ t.id %}
+      {% set activity_state = "limit" %}
+      {% set activity_name = who.name if who else none %}
+      {% set activity = "Waits for the usage limit to reset until " ~ (item.limit_until|clock_time) %}
+      {% set activity_summary = "Limit until " ~ (item.limit_until|clock_time) %}
+      {% set activity_hint = "The agent continues this task by itself after the reset" %}
+    {% elif t.status == "blocked" %}
+      {# The agent (or a session) said it cannot go on: the reason and who it goes to are shown under the title. #}
+      {% set who = (item.last|run_agent) if item.last else item.worker %}
+      {% set activity_at = t.updated_at %}
+      {% set activity_url = "/tasks/" ~ t.id %}
+      {% set activity_state = "blocked" %}
+      {% set activity_name = who.name if who else "Claude" %}
+      {% set activity = activity_name ~ " is blocked · needs an answer" %}
+      {% set activity_summary = "Needs you" %}
+    {% elif t.status == "review" and item.last and not (t.claimed_at and t.claimed_at > (item.last|run_time)) %}
+      {% set who = item.last|run_agent %}
+      {% set activity_at = item.last|run_time %}
+      {% set activity_url = "/tasks/" ~ t.id %}
+      {% set state = item.last|run_state %}
+      {% set activity_name = who.name %}
+      {% set activity_state = state if state in ("blocked", "failed", "timeout") else "review" %}
+      {% set activity = who.name ~ " " ~ {"blocked": "is blocked", "failed": "failed", "timeout": "timed out"}.get(state, "finished")
+                        ~ (" · needs you" if activity_state != "review" else " · check it") %}
+      {% set activity_summary = "Needs you" if activity_state != "review" else "Check it" %}
+    {% elif t.claimed_at and t.status in ("in_progress", "review", "done") %}
+      {% set who = item.worker %}
+      {% set activity_at = t.claimed_at if t.status == "in_progress" else t.updated_at %}
+      {% set activity_hint = ("Claude Code session " ~ who.short) if who and who.short else "A Claude Code session" %}
+      {% set activity_name = who.name if who else "Claude" %}
+      {% set activity_summary = {"in_progress": "In progress", "review": "Check it", "done": "Finished"}[t.status] %}
+      {% set activity = activity_name ~ " " ~
+                        ("took it" if t.status == "in_progress" else ("finished · check it" if t.status == "review" else "finished it")) %}
+    {% elif t.status == "todo" and item.queue %}
+      {% set activity = item.queue.text %}
+      {% set activity_state = "queue-" ~ (item.queue.reason or "ready") %}
+      {% set activity_hint = "Its place in the queue: agents take To do in order" if item.queue.position else none %}
+    {% elif t.status == "in_progress" and t.assignee_kind == "human" %}
+      {% set activity = none %}
+    {% elif t.status == "in_progress" %}
+      {% set activity = "No agent on it yet" %}
+      {% set activity_hint = "Hand the task to Claude or run it from its page" %}
+    {% else %}
+      {% set activity = none %}
+    {% endif %}
+
+    <div class="task-card-meta">
+      <span class="task-card-ref">{{ item.ref }}</span>
+      {% if t.priority != 2 %}<span class="prio prio-{{ t.priority }}" title="Priority">{{ t.priority|priority_label }}</span>{% endif %}
+      {% if t.due_at %}<span class="due{{ ' overdue' if item.overdue }}" title="{{ 'Overdue: was due ' if item.overdue else 'Due ' }}{{ t.due_at|due_label }}">{{ "Overdue · " if item.overdue }}{{ t.due_at|due_label }}</span>{% endif %}
+      {% if t.sub_total %}<span class="card-subtasks" title="{{ t.sub_done }} of {{ t.sub_total }} subtasks done">{{ t.sub_done }}/{{ t.sub_total }}<span class="sr"> subtasks done</span></span>{% endif %}
+      {% if t.files %}<span class="card-files" title="{{ t.files }} attached"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13.2 7.4 8 12.6a3.2 3.2 0 0 1-4.5-4.5l5.4-5.4a2.1 2.1 0 0 1 3 3L6.6 11a1 1 0 0 1-1.5-1.5l4.8-4.8"/></svg><span class="sr">Attachments: </span>{{ t.files }}</span>{% endif %}
+      {% if not item.active %}<span class="task-drag-handle" aria-hidden="true" title="Drag to move"></span>{% endif %}
+    </div>
+    {% if t.parent_id %}<p class="card-parent">Subtask of <a href="/tasks/{{ t.parent_id }}">{{ t.key }}-{{ t.parent_number }}</a></p>{% endif %}
+    <h3 id="task-title-{{ t.id }}"><a href="/tasks/{{ t.id }}">{{ t.title }}</a></h3>
+    {% if item.waits and t.status != "todo" %}<p class="card-waits">Waits for {% for w in item.waits %}{{ w }}{{ ", " if not loop.last }}{% endfor %}</p>{% endif %}
+    {% set human = t.assignee_kind == "human" %}
+    {% set assigned = human or (t.eff_agent_id and not t.eff_agent_default and (not who or who.name != t.eff_agent_name)) %}
+    {% set reviewing = t.reviewer_name and t.status in ("in_progress", "review") %}
+    {% if not project or t.repo_label or assigned or reviewing %}
+    <div class="task-card-context">
+      {% if not project %}<span class="task-card-project">{{ t.project_name }}</span>{% endif %}
+      {{ tag(t.repo_label) }}
+      {% if human %}<span class="card-agent is-human" title="Person: {{ t.assignee_name }}{{ (' · ' ~ t.assignee_contact) if t.assignee_contact }}. Moves by hand; no agent runs it.">{{ face(t|assignee_face, "sm") }}<span class="sr">Person: </span><span class="card-agent-name">{{ t.assignee_name }}</span></span>
+      {% elif assigned %}<span class="card-agent" title="Agent: {{ t.eff_agent_name }}{{ (' · ' ~ t.eff_agent_role) if t.eff_agent_role }}">{{ face(t.eff_agent_name|avatar(t.eff_agent_color, t.eff_agent_icon), "sm") }}<span class="sr">Agent: </span><span class="card-agent-name">{{ t.eff_agent_name }}</span></span>{% endif %}
+      {% if reviewing %}<span class="card-reviewer" title="Reviewer: {{ t.reviewer_name }}{{ ' (agent)' if t.reviewer_kind == 'agent' }}">Review: {{ t.reviewer_name }}</span>{% endif %}
+    </div>
+    {% endif %}
+
+    {% if item.get("blocked") %}
+    {% set b = item.blocked %}
+    <div class="card-blocked">
+      <p class="card-blocked-reason" title="{{ b.reason or '' }}"><span class="card-blocked-label">Blocked:</span> {{ (b.reason or "The agent gave no reason. Open the task to see what it did.")|truncate(160) }}</p>
+      {% if b.to %}<p class="card-blocked-to" title="Escalated to {{ b.to.name }}">Escalated to {% if b.face %}{{ face(b.face, "sm") }}{% endif %}<strong class="card-escalate-name">{{ b.to.name }}</strong></p>{% endif %}
+    </div>
+    {% endif %}
+    {% if item.overlaps %}
+    <p class="card-overlap" title="{% for o in item.overlaps %}{{ o.ref }}: {{ o.files|join(', ') }}{{ ' and ' ~ o.more ~ ' more' if o.more }}{{ '; ' if not loop.last }}{% endfor %}">Overlaps with {% for o in item.overlaps %}<a href="/tasks/{{ o.task_id }}">{{ o.ref }}</a>{{ ", " if not loop.last }}{% endfor %}</p>
+    {% endif %}
+    {% if activity or (run and not item.active) %}
+    <div class="task-card-bottom">
+      {% if activity %}
+      {% set activity_tag = "a" if activity_url else "span" %}
+      <{{ activity_tag }} class="card-activity{{ ' is-' ~ activity_state if activity_state }}"{% if activity_url %} href="{{ activity_url }}" aria-label="{{ activity }}"{% endif %} title="{{ activity }}{{ (' · ' ~ activity_hint) if activity_hint else '' }}">
+        {% if who %}{{ face(who, "sm") }}{% elif activity_state %}<span class="card-activity-dot" aria-hidden="true"></span>{% endif %}
+        {% if activity_name %}
+        <span class="card-activity-text" aria-hidden="true">
+          <strong>{{ activity_name }}</strong>
+          <span>{{ activity_summary }}</span>
+        </span>
+        {% if not activity_url %}<span class="sr">{{ activity }}</span>{% endif %}
+        {% else %}
+        <span class="card-activity-text">{{ activity }}</span>
+        {% endif %}
+      </{{ activity_tag }}>
+      {% endif %}
+      {% if activity_at or (run and not item.active) %}
+      <div class="card-activity-meta">
+        {% if activity_at %}<span class="card-activity-time">{{ time(activity_at) }}</span>{% endif %}
+        {% if run and not item.active %}
+        <a class="plain card-result" href="/runs/{{ run.id }}" aria-label="Run {{ run.id }}: {{ run|run_state|run_label }}">{{ badge(run|run_state) }}</a>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
+    {% if not item.active %}
+    {# Posted by app.js when the card is dropped on a column; the status pills on the task page do the same without a mouse. #}
+    <form class="task-move" hidden method="post" action="/tasks/{{ t.id }}/status"
+          hx-post="/tasks/{{ t.id }}/status" hx-trigger="submit" hx-swap="none" hx-sync="#task-board:drop">
+      {{ hidden("list", "/tasks" ~ filter_qs) }}
+      <input type="hidden" name="project" value="{{ project.key if project else '' }}">
+      <input type="hidden" name="top" value="{{ '1' if top else '' }}">
+      <input type="hidden" name="from_status" value="{{ t.status }}">
+      <input type="hidden" name="status" value="">
+    </form>
+    {% endif %}
+  </article>
+  {% else %}
+  <p class="task-lane-empty">{{ {"backlog": "No drafts", "todo": "Nothing queued", "in_progress": "No active tasks", "blocked": "Nothing is blocked", "review": "Nothing to review", "done": "No completed tasks", "canceled": "No canceled tasks"}[group.status] }}</p>
+  {% endfor %}
+  {% if group.count > group.tasks|length %}
+  <p class="more">Showing the latest {{ group.tasks|length }} of {{ group.count }}.
+    <a class="more-link" href="/closed/{{ group.status }}{{ filter_qs }}">See all {{ group.count }} {{ group.label|lower }}<span class="sr"> tasks</span></a></p>
+  {% endif %}
+</div>

@@ -1,0 +1,34 @@
+{% from "macros.html" import badge, face, run_button, stop_button, time with context %}
+{% set t = d.task %}
+<div id="runbox" class="runbox" hx-get="/partials/tasks/{{ t.id }}/runbox?v={{ v }}" hx-trigger="every 3s" hx-swap="outerHTML">
+  {% if d.active %}
+  <p class="runbox-state">{{ badge(d.active.status) }} <a href="/runs/{{ d.active.id }}">Open run {{ d.active.id }}</a></p>
+  {% elif d.last %}
+  <p class="runbox-state">Last run {{ badge(d.last|run_state) }} <a href="/runs/{{ d.last.id }}">{{ time(d.last|run_time) }}</a></p>
+  {% else %}
+  <p class="runbox-state muted">Not run yet</p>
+  {% endif %}
+  {% set who = (d.active|run_agent) if d.active else d.worker %}
+  {% if who and (d.active or (t.claimed_at and t.status in ("in_progress", "review", "done"))) %}
+  <div class="agent-card">
+    {{ face(who, "lg") }}
+    <div class="agent-card-text">
+      <strong>{{ who.name }}</strong>
+      <span>{% if d.active %}{{ "working now" if d.active.status == "running" else "up next" }}{% elif t.status == "in_progress" %}took it {{ time(t.claimed_at) }}{% else %}finished it {{ time(t.updated_at) }}{% endif %}</span>
+    </div>
+    {% if who.short %}<code class="agent-session" title="Working session {{ who.session }}: the agent's notes on this task. Continue it in a terminal to talk to the agent.">session {{ who.short }}</code>{% endif %}
+  </div>
+  {% elif not d.active and t.claimed_at and t.status in ("in_progress", "review", "done") %}
+  <p class="agent-chip is-claude"><svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 1.2l1.5 4.1a2 2 0 0 0 1.2 1.2L14.8 8l-4.1 1.5a2 2 0 0 0-1.2 1.2L8 14.8l-1.5-4.1a2 2 0 0 0-1.2-1.2L1.2 8l4.1-1.5a2 2 0 0 0 1.2-1.2z"/></svg> Claude {{ "took it" if t.status == "in_progress" else "finished it" }}<span class="agent-when">{{ time(t.claimed_at if t.status == "in_progress" else t.updated_at) }}</span></p>
+  {% endif %}
+  {% if t.kind == "recurring" %}
+  <p class="runbox-next">Next run:
+    {% if not t.enabled %}<span class="muted">off</span>
+    {% elif t.retry_at %}{{ time(t.retry_at, "retry ", True) }}
+    {% else %}{{ time(t.next_run_at, "", True) }}{% endif %}</p>
+  {% endif %}
+  {{ run_button(d, "runbox", "/tasks/" ~ t.id, "#runbox") }}
+  {% if d.active %}
+  {{ stop_button(d.active, "runbox", "/tasks/" ~ t.id, "#runbox", True) }}
+  {% endif %}
+</div>

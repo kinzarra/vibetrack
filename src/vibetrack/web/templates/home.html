@@ -1,0 +1,248 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head, plus, badge, tag, time, face, project_mark, hidden with context %}
+{% block title %}Home{% endblock %}
+{% block content %}
+{% set k = h.kpi %}
+<div class="home-dashboard">
+{% call page_head("Home", h.summary, "home") %}
+  <a class="btn" href="/tasks">
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+         stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+      <rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M6 3v10m4-10v10"/>
+    </svg>
+    Open board
+  </a>
+  {% if h.projects %}<a class="btn primary" href="/tasks/new?kind=once">{{ plus() }} New task</a>
+  {% else %}<a class="btn primary" href="/projects/new">{{ plus() }} New project</a>{% endif %}
+{% endcall %}
+
+{% macro daily_bars(values, days, label) -%}
+{% set peak = values|max or 1 %}
+<svg class="daily-bars" viewBox="0 0 140 24" preserveAspectRatio="none" role="img" aria-label="{{ label }}" focusable="false">
+  {% for value in values %}
+  {% set height = 2 if not value else [1, (value / peak * 22)|round(1)]|max %}
+  <rect x="{{ loop.index0 * 10 + 1 }}" y="{{ 24 - height }}" width="7" height="{{ height }}" rx="1.5"
+        class="{{ 'is-today ' if loop.last }}{{ 'has-runs' if value else 'is-zero' }}">
+    <title>{{ days[loop.index0].label }}: {{ value }} run{{ '' if value == 1 else 's' }}</title>
+  </rect>
+  {% endfor %}
+</svg>
+{%- endmacro %}
+
+{% macro trend(d) -%}
+{% if d %}<span class="kpi-delta is-{{ d.dir }}">{{ d.text }}</span>{% endif %}
+{%- endmacro %}
+
+<section class="kpis" aria-label="At a glance">
+  <a class="pstat kpi st-attention{{ ' is-alert' if k.attention }}" href="#attention">
+    <span class="kpi-label">Needs attention</span>
+    <strong>{{ k.attention }}</strong>
+    <span class="kpi-foot">{{ "waiting for you" if k.attention else "all clear" }}</span>
+  </a>
+  <div class="pstat kpi st-done">
+    <span class="kpi-label">Done</span>
+    <strong>{{ k.done }}</strong>
+    <span class="kpi-foot">tasks, last 7 days</span>
+    {{ trend(k.done_delta) }}
+  </div>
+  <div class="pstat kpi st-recurring">
+    <span class="kpi-label">Runs today</span>
+    <strong>{{ k.runs_today }}</strong>
+    <span class="kpi-foot">{{ k.runs_week }} in the last 7 days</span>
+    {{ daily_bars(k.runs_daily, h.chart.days, "Runs per day, last " ~ h.chart.days|length ~ " days: " ~ k.runs_daily|join(", ")) }}
+  </div>
+  <div class="pstat kpi st-ok">
+    <span class="kpi-label">Success rate</span>
+    <strong>{% if k.rate is none %}–{% else %}{{ k.rate }}%{% endif %}</strong>
+    <span class="kpi-foot">{% if k.finished %}of {{ k.finished }} finished run{{ "" if k.finished == 1 else "s" }}, 7 days{% else %}no finished runs in 7 days{% endif %}</span>
+    {{ trend(k.rate_delta) }}
+  </div>
+  <div class="pstat kpi st-in_progress">
+    <span class="kpi-label">Agent time</span>
+    <strong>{{ k.time }}</strong>
+    <span class="kpi-foot">working, last 7 days</span>
+    {{ trend(k.time_delta) }}
+  </div>
+</section>
+
+{% if h.queue_hold %}
+<section class="queue-hold" aria-labelledby="queue-hold-h">
+  <p id="queue-hold-h"><strong>{{ h.queue_hold }} task{{ '' if h.queue_hold == 1 else 's' }} in the To do queue.</strong>
+    To do is now a queue: agents take its tasks in order. These were there before, so they wait until you choose.</p>
+  <div class="queue-hold-actions">
+    <form method="post" action="/queue/hold/backlog">{{ hidden("home", "/") }}<button type="submit" class="btn sm primary">Move all to Backlog</button></form>
+    <form method="post" action="/queue/hold/release">{{ hidden("home", "/") }}<button type="submit" class="btn sm">Let agents take them</button></form>
+  </div>
+</section>
+{% endif %}
+{% with attn=h.attention, v=v_attention %}{% include "partials/home_attention.html" %}{% endwith %}
+<div class="home-grid">
+  {% with live=h.working, v=v_working %}{% include "partials/home_working.html" %}{% endwith %}
+  {% with v=v_merge %}{% include "partials/home_merge.html" %}{% endwith %}
+  {% if h.queue_next or h.up_next %}
+  <section class="home-card" aria-labelledby="next-h">
+    <header class="home-card-head">
+      <h2 id="next-h">Up next</h2>
+      <a class="home-card-link" href="/recurring">Recurring</a>
+    </header>
+    {% if h.queue_next %}
+    <p class="next-sub">To do queue</p>
+    <ol class="next-list is-queue">
+      {% for item in h.queue_next %}
+      {% set t = item.task %}
+      <li class="next-item{{ ' is-waiting' if not item.ready }}">
+        <span class="next-mark" aria-hidden="true"></span>
+        <div class="next-body">
+          <a class="next-title" href="/tasks/{{ t.id }}"><span class="ref">{{ item.ref }}</span> {{ t.title }}</a>
+          <span class="next-pos" title="{{ item.text }}">{{ item.text }}</span>
+          <span class="next-meta">
+            {{ tag(t.project_name) }}
+            {% if item.face %}<span class="next-agent">{{ face(item.face, "sm") }}{{ item.face.name }}</span>{% endif %}
+          </span>
+        </div>
+      </li>
+      {% endfor %}
+    </ol>
+    {% if h.up_next %}<p class="next-sub">Scheduled</p>{% endif %}
+    {% endif %}
+    {% if h.up_next %}
+    <ol class="next-list">
+      {% for item in h.up_next %}
+      {% set t = item.task %}
+      <li class="next-item{{ ' is-retry' if item.retry }}">
+        <span class="next-when">{{ time(item.at, upcoming=True) }}</span>
+        <span class="next-mark" aria-hidden="true"></span>
+        <div class="next-body">
+          <a class="next-title" href="/tasks/{{ t.id }}"><span class="ref">{{ item.ref }}</span> {{ t.title }}</a>
+          <span class="next-meta">
+            {{ tag(t.project_name) }}
+            {% if item.face %}<span class="next-agent">{{ face(item.face, "sm") }}{{ item.face.name }}</span>{% endif %}
+            {% if item.retry %}<span class="next-retry">{{ item.retry }}</span>{% endif %}
+          </span>
+        </div>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+  </section>
+  {% endif %}
+  <div class="home-main">
+    {% with c=h.chart %}{% include "partials/home_chart.html" %}{% endwith %}
+
+    <section class="home-card" aria-labelledby="done-h">
+      <header class="home-card-head">
+        <h2 id="done-h">Recently done</h2>
+        <a class="home-card-link" href="/tasks">All tasks</a>
+      </header>
+      {% if h.recent %}
+      <ul class="done-list">
+        {% for item in h.recent %}
+        {% set r = item.run %}
+        {% set who = r|run_agent %}
+        <li class="done-item">
+          {% if who %}{{ face(who, "lg") }}{% else %}<span class="agent-face lg is-anon" aria-hidden="true">{{ (r.agent_name or "C")[:1]|upper }}</span>{% endif %}
+          <div class="done-body">
+            <p class="done-head">
+              <a href="/runs/{{ r.id }}"><span class="ref">{{ item.ref }}</span> {{ r.title }}</a>
+              {{ tag(r.project_name) }}
+            </p>
+            {% if item.summary %}<div class="done-summary">{{ item.summary|markdown }}</div>{% endif %}
+          </div>
+          <p class="done-meta">
+            {% if item.duration %}<span>{{ item.duration }}</span>{% endif %}
+            <span>{{ time(r.finished_at) }}</span>
+          </p>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="pempty">Nothing finished yet.</p>
+      {% endif %}
+    </section>
+  </div>
+
+  <aside class="home-side" aria-label="Projects and agents">
+    <section class="home-card" aria-labelledby="projects-h">
+      <header class="home-card-head">
+        <h2 id="projects-h">Projects</h2>
+        <a class="home-card-link" href="/projects">All projects</a>
+      </header>
+      {% if h.projects %}
+      <ul class="mini-rows">
+        {% for row in h.projects %}
+        {% set p = row.project %}
+        <li>
+          <a class="mini-row" href="/tasks?project={{ p.key }}">
+            {{ project_mark(p, "mini") }}
+            <span class="mini-main">
+              <span class="mini-name">{{ p.name }}</span>
+              <span class="mini-sub mini-stats"><span>{{ row.open }} open</span><span>{{ row.in_progress }} in progress</span><span>{{ row.done_week }} done this week</span></span>
+            </span>
+            <span class="mini-end">
+              {{ daily_bars(row.runs_daily, h.chart.days, "Runs per day, last " ~ h.chart.days|length ~ " days: " ~ row.runs ~ " in total") }}
+              {% if row.last %}
+              <span class="mini-last">{{ badge(row.last|run_state) }}{{ time(row.last.finished_at or row.last.started_at or row.last.queued_at) }}</span>
+              {% else %}<span class="mini-last muted">no runs yet</span>{% endif %}
+            </span>
+          </a>
+        </li>
+        {% endfor %}
+      </ul>
+      {% else %}
+      <p class="pempty">No projects yet. <a href="/projects/new">Create a project</a> to connect a repository.</p>
+      {% endif %}
+    </section>
+
+    <section class="home-card" aria-labelledby="agents-h">
+      <header class="home-card-head">
+        <h2 id="agents-h">Agents</h2>
+        <a class="home-card-link" href="/agents">All agents</a>
+      </header>
+      <ul class="mini-rows">
+        {% for row in h.agents %}
+        {% set a = row.agent %}
+        <li>
+          <a class="mini-row" href="/agents#agent-{{ a.id }}">
+            {{ face(row.face, "lg") }}
+            <span class="mini-main">
+              <span class="mini-name">{{ a.name }}{% if a.role %}<span class="mini-role"> · {{ a.role }}</span>{% endif %}</span>
+              <span class="mini-sub mini-stats"><span>{{ row.runs }} run{{ "" if row.runs == 1 else "s" }} in 7 days</span>{% if row.rate is not none %}<span>{{ row.rate }}% ok</span>{% endif %}{% if row.avg %}<span>avg {{ row.avg }}</span>{% endif %}</span>
+            </span>
+            <span class="mini-end">
+              <span class="tag mini-model{{ ' is-quiet' if not a.model }}">{{ a.model or "default model" }}</span>
+              {% if row.working %}<span class="mini-live"><span class="agent-dot" aria-hidden="true"></span>{{ row.working }} working</span>{% endif %}
+            </span>
+          </a>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    {% if h.storage %}
+    {% set st = h.storage %}
+    <section class="home-card" aria-labelledby="storage-h">
+      <header class="home-card-head">
+        <h2 id="storage-h">Storage</h2>
+      </header>
+      <dl class="storage-rows">
+        <div><dt>Attachments</dt><dd>{{ st.attachments }}{% if st.closed %}, {{ st.closed }} of it in closed tasks{% endif %}</dd></div>
+        <div><dt>Run logs</dt><dd>{{ st.logs }}</dd></div>
+      </dl>
+      <p class="storage-foot">
+        {% if st.attach_days %}Originals of attachments are deleted {{ st.attach_days }} days after a task is Done or Canceled; a small preview stays.{% else %}Attachments are kept forever.{% endif %}
+        {% if st.log_days %}Run logs are kept {{ st.log_days }} days.{% else %}Run logs are kept forever.{% endif %}
+        Change with <code>vibetrack config</code>.
+      </p>
+      {% if st.closed %}
+      <form class="storage-clean" method="post" action="/storage/clean" hx-post="/storage/clean"
+            hx-confirm="Delete the original attachments of every Done or Canceled task now? Small previews stay. Reopening a task does not bring its files back.">
+        {{ hidden("home", "/") }}
+        <button type="submit" class="btn sm">Clean up now</button>
+      </form>
+      {% endif %}
+    </section>
+    {% endif %}
+  </aside>
+</div>
+</div>
+{% endblock %}

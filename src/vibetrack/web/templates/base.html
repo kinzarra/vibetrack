@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="vt-token" content="{{ token }}">
+<meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false, "timeout": 30000, "allowScriptTags": false, "historyEnabled": false, "selfRequestsOnly": true, "responseHandling": [{"code": "204", "swap": false}, {"code": "[23]..", "swap": true}, {"code": "422", "swap": true, "error": false}, {"code": "[45]..", "swap": false, "error": true}, {"code": "...", "swap": false}]}'>
+<title>{% block title %}{% endblock %} · VibeTrack</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{{ asset('app.css') }}">
+<script src="/static/htmx.min.js" defer></script>
+<script src="{{ asset('app.js') }}" defer></script>
+</head>
+<body hx-headers='{"X-VT-Token": "{{ token }}"}'>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="top-in">
+    <a class="brand" href="/" aria-label="VibeTrack home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>vibetrack</a>
+    <nav class="tabs" aria-label="Sections">
+      <a href="/"{% if nav == "home" %} aria-current="page"{% endif %}>Home</a>
+      <a href="/recurring"{% if nav == "recurring" %} aria-current="page"{% endif %}>Recurring</a>
+      <a href="/tasks"{% if nav == "tasks" %} aria-current="page"{% endif %}>Tasks</a>
+      <a href="/projects"{% if nav == "projects" %} aria-current="page"{% endif %}>Projects</a>
+      <a href="/agents"{% if nav == "agents" %} aria-current="page"{% endif %}>Agents</a>
+      <a href="/usage"{% if nav == "usage" %} aria-current="page"{% endif %}>Usage</a>
+      <a href="/about"{% if nav == "about" %} aria-current="page"{% endif %}{% if about_update %} class="has-update" title="New in v{{ VERSION }}"{% endif %}>About{% if about_update %}<span class="nav-dot" aria-hidden="true"></span><span class="sr"> (updated)</span>{% endif %}</a>
+    </nav>
+    {% with v=v_sched, oob=False %}{% include "partials/scheduler.html" %}{% endwith %}
+  </div>
+</header>
+{% with oob=False %}{% include "partials/sched_banner.html" %}{% endwith %}
+{% if upd is defined %}{% with v=v_update %}{% include "partials/update_banner.html" %}{% endwith %}{% endif %}
+<div id="flash" class="flash-slot" role="status" aria-live="polite"></div>
+<main id="main" class="wrap page-{% block kind %}list{% endblock %}">
+{% block content %}{% endblock %}
+</main>
+<footer class="foot wrap"><a href="/about">VibeTrack v{{ VERSION }}</a></footer>
+</body>
+</html>

@@ -1,0 +1,230 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% set heading = ("Edit " ~ agent.name) if agent else "New agent" %}
+{% block title %}{{ heading }}{% endblock %}
+{% block kind %}form{% endblock %}
+{% block content %}
+{% macro field_error(name) -%}
+{% if errors.get(name) %}<p class="err" id="e-{{ name }}">{{ errors[name] }}</p>{% endif %}
+{%- endmacro %}
+{% macro aria(name) -%}
+{% if errors.get(name) %} aria-invalid="true" aria-describedby="e-{{ name }}"{% endif %}
+{%- endmacro %}
+{% set ax = ax if ax is defined else none %}
+<link rel="stylesheet" href="{{ asset('agents.css') }}">
+<script src="{{ asset('agents.js') }}" defer></script>
+{% call page_head(heading, none, "agents", (("/agents#agent-" ~ agent.id) if agent else "/agents/new", "Agents" if agent else "All roles")) %}{% endcall %}
+<div class="task-editor agent-editor">
+<form class="task-editor-form form-layout" method="post" action="{{ '/agents/' ~ agent.id if agent else '/agents' }}" novalidate>
+  <input type="hidden" name="_token" value="{{ token }}">
+  {% if ax %}
+  <input type="hidden" name="skills_shown" value="1">
+  {% if not agent and ax.new_source %}<input type="hidden" name="source" value="{{ ax.new_source }}">{% endif %}
+  {% endif %}
+  {% if errors.get("_") or (ax and (ax.imported or ax.notes)) %}<div class="form-flash form-notes">
+  {% if errors.get("_") %}<p class="flash" role="alert">{{ errors["_"] }}</p>{% endif %}
+  {% if ax and (ax.imported or ax.notes) %}
+  <div class="agent-import-banner" role="note">
+    {% if ax.imported %}<p><strong>{{ ax.imported_note }}</strong></p>{% endif %}
+    {% if ax.source %}<p>Imported from {% if ax.source.href %}<a href="{{ ax.source.href }}" rel="noopener noreferrer" target="_blank">{{ ax.source.label }}</a>{% else %}<span class="mono">{{ ax.source.label }}</span>{% endif %}</p>{% endif %}
+    {% for note in ax.notes %}<p>{{ note }}</p>{% endfor %}
+  </div>
+  {% endif %}
+  </div>{% endif %}
+  <div class="form-contents task-editor-grid">
+    <section class="panel form-main task-editor-panel agent-editor-who" aria-labelledby="agent-who-title">
+      <h2 id="agent-who-title">Who it is</h2>
+      <div class="field{{ ' bad' if errors.get('name') }}">
+        <label for="a-name">Name</label>
+        <input id="a-name" name="name" value="{{ form.name }}" maxlength="40" placeholder="e.g. Backend" required{{ aria("name") }}>
+        {{ field_error("name") }}
+      </div>
+      {% set look_color = form.get("color")|string if form.get("color") not in (none, "") else "0" %}
+      {% set look_icon = form.get("icon") or "" %}
+      {% set look_initial = (form.name or "?")[:1]|upper %}
+      <fieldset class="agent-look{{ ' bad' if errors.get('color') or errors.get('icon') }}" aria-describedby="look-hint">
+        <legend>Look</legend>
+        <div class="agent-look-body">
+          <div class="agent-look-preview" aria-hidden="true">
+            <span class="agent-face xxl tag-{{ look_color }}{{ ' has-icon' if look_icon in AGENT_ICON_KEYS }}" data-look-preview>{% if look_icon in AGENT_ICON_KEYS %}{{ look_icon|icon_svg }}{% else %}{{ look_initial }}{% endif %}</span>
+          </div>
+          <div class="agent-look-pickers">
+            <div class="agent-look-row" role="radiogroup" aria-labelledby="look-color-label">
+              <span class="agent-look-label" id="look-color-label">Color</span>
+              <div class="chips swatches agent-swatches">
+                {% for n in AGENT_COLORS %}
+                <label class="chip swatch"><input type="radio" name="color" value="{{ n }}"{% if look_color == n|string %} checked{% endif %} aria-label="Color {{ n + 1 }}"><span class="tag-{{ n }}"></span></label>
+                {% endfor %}
+              </div>
+            </div>
+            <div class="agent-look-row" role="radiogroup" aria-labelledby="look-icon-label">
+              <span class="agent-look-label" id="look-icon-label">Icon</span>
+              <div class="icon-picks tag-{{ look_color }}" data-icon-picks>
+                <label class="icon-pick" title="Initial letter"><input type="radio" name="icon" value=""{% if look_icon not in AGENT_ICON_KEYS %} checked{% endif %} aria-label="Initial letter"><span class="icon-pick-tile is-letter" data-look-initial>{{ look_initial }}</span></label>
+                {% for key, label, _ in AGENT_ICONS %}
+                <label class="icon-pick" title="{{ label }}"><input type="radio" name="icon" value="{{ key }}"{% if look_icon == key %} checked{% endif %} aria-label="{{ label }}"><span class="icon-pick-tile">{{ key|icon_svg }}</span></label>
+                {% endfor %}
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="hint" id="look-hint">How this agent appears on task cards, runs and the home page.</p>
+        {{ field_error("color") }}
+        {{ field_error("icon") }}
+      </fieldset>
+      <div class="field agent-role-field{{ ' bad' if errors.get('role') }}">
+        <label for="a-role">Role <span>(optional)</span></label>
+        <input id="a-role" name="role" value="{{ form.role }}" maxlength="60" placeholder="Pick one below or type your own"{{ aria("role") }}>
+        {% if ax %}
+        <div class="chips agent-role-chips" role="group" aria-label="Standard roles">
+          {% for c in ax.role_chips %}
+          <button type="button" class="sticker{{ ' is-custom' if c.custom }}" data-role="{{ c.label }}" aria-pressed="{{ 'true' if c.on else 'false' }}">{{ c.label }}</button>
+          {% endfor %}
+        </div>
+        {% endif %}
+        {{ field_error("role") }}
+      </div>
+      <div class="field agent-rules-field{{ ' bad' if errors.get('instructions') }}">
+        <label for="a-instructions">Role and working rules <span>(optional)</span></label>
+        <textarea id="a-instructions" class="agent-rules-input" name="instructions" rows="18" maxlength="8000" placeholder="What this agent is responsible for, how it works, what it must never do."{{ aria("instructions") }}>{{ ax.rules_text if ax else form.instructions }}</textarea>
+        <p class="hint">Added to every run of this agent, after VibeTrack's own note. Up to 8000 characters.</p>
+        {{ field_error("instructions") }}
+      </div>
+      {% if ax %}
+      <div class="agent-rule-stickers" aria-label="Rule snippets">
+        <p class="hint">Click a snippet to add it as a line of the rules. You can edit it afterwards.</p>
+        {% for g in ax.rule_groups %}
+        <div class="agent-rule-group" role="group" aria-labelledby="rules-{{ loop.index }}">
+          <span class="agent-rule-group-name" id="rules-{{ loop.index }}">{{ g.name }}</span>
+          <div class="chips">
+            {% for r in g.rules %}
+            <button type="button" class="sticker" data-rule="{{ r.text }}" aria-pressed="{{ 'true' if r.on else 'false' }}">{{ r.text }}</button>
+            {% endfor %}
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      <fieldset class="access agent-skills">
+        <legend>Skills</legend>
+        {% if ax.skills %}
+        <div class="chips">
+          {% for s in ax.skills %}
+          <label class="chip{{ ' is-missing' if s.missing }}"{% if s.missing %} title="Not installed in your Claude Code"{% endif %}><input type="checkbox" name="skill" value="{{ s.name }}"{% if s.checked %} checked{% endif %}><span>{{ s.name }}</span></label>
+          {% endfor %}
+        </div>
+        <p class="hint">Claude Code skills installed for you. Checked ones are added to the rules as one line: "Use these skills when relevant: …". VibeTrack never installs skills.</p>
+        {% else %}
+        <p class="hint">No Claude Code skills found. Skills you install in Claude Code show up here.</p>
+        {% endif %}
+      </fieldset>
+      {% endif %}
+    </section>
+    <aside class="panel panel-side form-aside task-editor-panel task-editor-context" aria-labelledby="agent-how-title">
+      <h2 id="agent-how-title">How it runs</h2>
+      <div class="agent-settings-group">
+        {% if ax %}
+        <fieldset class="access agent-model{{ ' bad' if errors.get('model') }}">
+          <legend>Model</legend>
+          <div class="chips agent-setting-options" role="radiogroup" aria-label="Model">
+            {% for value, label in ax.model_picks %}
+            <label class="chip"><input type="radio" name="model_pick" value="{{ value }}"{% if ax.model_pick == value %} checked{% endif %}><span>{{ label }}</span></label>
+            {% endfor %}
+            <label class="chip"><input type="radio" name="model_pick" value="other"{% if ax.model_pick == "other" %} checked{% endif %}><span>Other…</span></label>
+          </div>
+          <div class="agent-model-detail">
+            <div class="field agent-model-other">
+              <label for="a-model">Model ID</label>
+              <input id="a-model" name="model" value="{{ form.model or '' }}" class="mono" placeholder="e.g. claude-sonnet-4-5"{{ aria("model") }}>
+            </div>
+            <p class="hint agent-model-hint">Default follows your Claude Code settings. Auto lets VibeTrack pick per task: haiku for text, sonnet for ordinary work, opus for risky work and after repeated failures (see Usage). More capable models use your limits faster.</p>
+          </div>
+          {{ field_error("model") }}
+        </fieldset>
+        {% else %}
+        <div class="field narrow{{ ' bad' if errors.get('model') }}">
+          <label for="a-model">Model</label>
+          <input id="a-model" name="model" value="{{ form.model or '' }}" class="mono" list="model-aliases" placeholder="default"{{ aria("model") }}>
+          <datalist id="model-aliases">{% for m in MODEL_ALIASES %}<option value="{{ m }}"></option>{% endfor %}</datalist>
+          <p class="hint">An alias ({{ MODEL_ALIASES|join(", ") }}) or a full model ID. Empty uses your Claude Code default. Stronger models use your subscription limits faster.</p>
+          {{ field_error("model") }}
+        </div>
+        {% endif %}
+        <fieldset class="access{{ ' bad' if errors.get('effort') }}">
+          <legend>Effort</legend>
+          <div class="chips agent-setting-options" role="radiogroup" aria-label="Effort">
+            <label class="chip"><input type="radio" name="effort" value=""{% if not form.effort %} checked{% endif %}><span>Default</span></label>
+            {% for e in EFFORTS %}
+            <label class="chip"><input type="radio" name="effort" value="{{ e }}"{% if form.effort == e %} checked{% endif %}><span>{{ e }}</span></label>
+            {% endfor %}
+          </div>
+          <p class="hint">Higher effort gives Claude more time to reason and uses more of your limits.</p>
+          {{ field_error("effort") }}
+        </fieldset>
+      </div>
+      <div class="agent-settings-group">
+        {% with agent_access=true, tools_hint="Tools every run of this agent may use; a task can add more." %}{% include "partials/access_fields.html" %}{% endwith %}
+        <details class="custom-tools"{% if run_access.custom or errors.get("allowed_tools") %} open{% endif %}>
+          <summary class="tool-disclosure"><span>Custom tool rules</span><span class="tool-disclosure-meta">Optional</span></summary>
+          <div class="custom-tools-body">
+            <p class="hint" id="a-tools-help">Leave this empty if the options above cover what you need. Add a rule here to allow a specific tool or command on every run of this agent.</p>
+            <div class="field{{ ' bad' if errors.get('allowed_tools') }}">
+              <label for="a-tools">Tool rules</label>
+              <input id="a-tools" name="allowed_tools" value="{{ run_access.custom }}" class="mono"
+                     placeholder="e.g. Bash(git status)" aria-describedby="a-tools-help{% if errors.get('allowed_tools') %} e-allowed_tools{% endif %}"{% if errors.get('allowed_tools') %} aria-invalid="true"{% endif %}>
+              {{ field_error("allowed_tools") }}
+            </div>
+          </div>
+        </details>
+      </div>
+      <div class="agent-settings-group">
+        <div class="field narrow{{ ' bad' if errors.get('max_parallel') }}">
+          <label for="a-parallel">Tasks at once</label>
+          <input id="a-parallel" name="max_parallel" type="number" min="1" max="5" step="1" inputmode="numeric"
+                 value="{{ form.get('max_parallel') or 1 }}" aria-describedby="a-parallel-hint{% if errors.get('max_parallel') %} e-max_parallel{% endif %}"{% if errors.get('max_parallel') %} aria-invalid="true"{% endif %}>
+          <p class="hint" id="a-parallel-hint">How many To do tasks this agent works on at the same time, 1 to 5. Each one is a separate Claude run, so several at once use your subscription limit faster. The daemon's total (<span class="mono">vibetrack config workers</span>) still applies.</p>
+          {{ field_error("max_parallel") }}
+        </div>
+      </div>
+      <fieldset class="access agent-settings-group">
+        <legend>Review</legend>
+        <div class="chips">
+          <label class="chip"><input type="checkbox" name="skip_review" value="1" aria-describedby="skip-review-hint"{% if form.get("skip_review") and form.get("skip_review") not in ("0", 0) %} checked{% endif %}><span>Close tasks without review</span></label>
+        </div>
+        <p class="hint" id="skip-review-hint">Successful tasks can close automatically. Failed runs still go to Review; a blocked agent puts its task in Blocked.</p>
+      </fieldset>
+      <div class="field narrow{{ ' bad' if errors.get('escalate_to') }}">
+        <label for="a-escalate">When blocked, tell</label>
+        <select id="a-escalate" name="escalate_to" aria-describedby="a-escalate-hint{% if errors.get('escalate_to') %} e-escalate_to{% endif %}"{% if errors.get('escalate_to') %} aria-invalid="true"{% endif %}>
+          <option value=""{% if not form.get("escalate_to") %} selected{% endif %}>The project's choice, else the owner ({{ escalate_owner.name if escalate_owner else "you" }})</option>
+          {% for a in escalate_choices %}<option value="{{ a.id }}"{% if form.get("escalate_to")|string == a.id|string %} selected{% endif %}>{{ a.name }} ({{ "person" if a.kind == "human" else "agent" }})</option>{% endfor %}
+        </select>
+        <p class="hint" id="a-escalate-hint">Who sees this agent's blocked tasks on the board and on Home: a person or another agent.</p>
+        {{ field_error("escalate_to") }}
+      </div>
+    </aside>
+  </div>
+  <footer class="form-actions">
+    <a class="btn" href="/agents">Cancel</a>
+    <button class="btn primary" type="submit">{{ "Save changes" if agent else "Create agent" }}</button>
+  </footer>
+</form>
+{% if agent and not agent.is_default %}
+<section class="project-panel project-danger agent-danger" aria-labelledby="agent-delete-title">
+  <div>
+    <h2 id="agent-delete-title">Delete agent</h2>
+    <p>Its tasks and projects go back to their project's agent or the default agent. Run history stays.</p>
+  </div>
+  <details class="project-delete-confirm">
+    <summary class="btn danger">Delete agent…</summary>
+    <form method="post" action="/agents/{{ agent.id }}/delete">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <p>This action can’t be undone.</p>
+      <button class="btn danger" type="submit">Permanently delete {{ agent.name }}</button>
+    </form>
+  </details>
+</section>
+{% elif agent %}
+<p class="hint agent-default-note">This is the default agent: tasks without an agent of their own or of their project use it. It cannot be deleted; make another agent the default first.</p>
+{% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,61 @@
+{# Why the merge queue could not merge (or revert) the task's changes, and what the person can do about it. `m` is views.merge_state of a failed item. Nothing here runs by itself. #}
+{% set item = m.item %}
+<div class="merge-problem is-{{ m.problem }}" role="alert">
+  {% if m.problem == "dirty" %}
+  <h4>Your working copy ({{ m.into or "main" }}) has uncommitted changes</h4>
+  <p>Nothing was merged and nothing was changed: the automatic commit "WIP before merging {{ m.ref }}" failed. Choose what to do with your changes:</p>
+  {% if m.files %}<pre class="mp-files">{% for line in m.files[:20] %}{{ line }}
+{% endfor %}{% if m.total > 20 %}… and {{ m.total - 20 }} more
+{% endif %}</pre>{% endif %}
+  {% if item.detail %}
+  <p class="warn">The commit failed (pre-commit hook?). Output:</p>
+  <pre class="mp-detail">{{ item.detail }}</pre>
+  {% endif %}
+  <div class="rc-actions">
+    <form class="inline" method="post" action="/merge/{{ item.id }}/retry" hx-post="/merge/{{ item.id }}/retry">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="dirty" value="commit">
+      <button class="btn primary" type="submit">Commit my changes and merge</button>
+    </form>
+    <form class="inline" method="post" action="/merge/{{ item.id }}/retry" hx-post="/merge/{{ item.id }}/retry">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="dirty" value="stash">
+      <button class="btn" type="submit">Stash my changes, merge, and bring them back</button>
+    </form>
+  </div>
+  <p class="rc-hint muted">The commit "WIP before merging {{ m.ref }}" is local and runs the pre-commit hook, if there is one; if the hook refuses again, nothing is merged. Stash: your changes are set aside while main moves to the finished merge, then brought back; if that fails, they stay in the stash and the feed says how to get them.</p>
+  {% elif m.problem == "conflict" %}
+  <h4>Merge conflict in {{ m.into or "main" }}</h4>
+  <p>The agent could not settle the conflict in the separate merge worktree. Your working copy is untouched (no merge in progress). These files conflict:</p>
+  <pre class="mp-files">{% for f in m.files[:20] %}{{ f }}
+{% endfor %}{% if m.total > 20 %}… and {{ m.total - 20 }} more
+{% endif %}</pre>
+  <div class="rc-actions">
+    <form class="inline" method="post" action="/merge/{{ item.id }}/return" hx-post="/merge/{{ item.id }}/return">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn primary" type="submit">Return to agent: update the branch from {{ m.into or "main" }} and settle the conflicts</button>
+    </form>
+    <form class="inline" method="post" action="/merge/{{ item.id }}/retry" hx-post="/merge/{{ item.id }}/retry">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn" type="submit">Retry</button>
+    </form>
+  </div>
+  {% else %}
+  <h4>{{ m.text }}</h4>
+  <p>{{ item.reason }}</p>
+  {% if item.detail %}<details class="rc-diff"><summary>Technical details</summary><pre class="mp-detail" tabindex="0">{{ item.detail }}</pre></details>{% endif %}
+  <div class="rc-actions">
+    <form class="inline" method="post" action="/merge/{{ item.id }}/retry" hx-post="/merge/{{ item.id }}/retry">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn primary" type="submit">Retry</button>
+    </form>
+    {% if item.kind == "merge" %}
+    <form class="inline" method="post" action="/merge/{{ item.id }}/return" hx-post="/merge/{{ item.id }}/return"
+          hx-confirm="Give this back to the agent? It continues in its worktree with the reason and the output above.">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn" type="submit">Return to agent</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>

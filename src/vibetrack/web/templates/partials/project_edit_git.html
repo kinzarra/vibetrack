@@ -1,0 +1,15 @@
+<section id="project-edit-git" class="project-panel" aria-labelledby="project-git-title">
+  <h2 id="project-git-title">Runs without git</h2>
+  <p>Each background run works in its own git worktree, on its own branch, so your folder is never changed by an agent. A folder that is not a git repository can't have one: runs on it are refused{% if not p.allow_no_git %} (today){% endif %}.</p>
+  <form method="post" action="/projects/{{ p.id }}/git" hx-post="/projects/{{ p.id }}/git"
+        hx-target="#project-edit-git" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+    <div class="project-field-row">
+      <label class="chip"><input type="checkbox" name="allow_no_git" value="1" aria-describedby="project-git-hint"{% if p.allow_no_git %} checked{% endif %}><span>Allow runs in folders without git</span></label>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+    <p id="project-git-hint" class="muted">When on, an agent edits those folders directly, with no history to undo its changes. Folders that are git repositories still get a worktree.</p>
+  </form>
+  <div id="project-git-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+</section>

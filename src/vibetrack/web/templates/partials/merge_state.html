@@ -1,0 +1,38 @@
+{# Where the task's changes are in the merge queue (views.merge_state as `m`). Polled while the queue works on them; a failure shows the merge problem panel, which app.js brings into view. #}
+<div id="merge-state" class="merge-state"{% if m and m.active %} hx-get="/partials/tasks/{{ t.id }}/merge?v={{ v }}" hx-trigger="every 5s" hx-swap="outerHTML"{% endif %}>
+  {% if m and m.failed %}
+  <div id="merge-problem" class="merge-problem-slot">{% include "partials/merge_problem.html" %}</div>
+  {% if m.item.kind == "merge" %}
+  <div class="rc-actions">
+    <form class="inline" method="post" action="/tasks/{{ t.id }}/discard" hx-post="/tasks/{{ t.id }}/discard"
+          hx-confirm="Discard the agent's changes? The worktree and the branch {{ branch }} are deleted for good. Your working copy is not touched, and the task stays in Review.">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn danger" type="submit">Discard</button>
+    </form>
+  </div>
+  {% endif %}
+  {% elif m %}
+  <div class="rc-merge st-{{ m.item.status }}" role="status">
+    <p class="rc-note"><strong>{{ m.text }}</strong>{% if m.merged and m.item.source == "auto" and m.item.kind == "merge" %} <span class="muted">· merged by itself after the check passed</span>{% endif %}
+      {% if m.item.reason and not m.merged %}<br>{{ m.item.reason }}{% endif %}</p>
+    {% if m.active and not m.queued %}<p class="rc-hint muted">The daemon is working on it in a worktree of its own; your working copy only moves once the merge is ready. This page does not need to stay open.</p>{% endif %}
+    {% if m.queued or m.can_revert %}
+    <div class="rc-actions">
+      {% if m.queued %}
+      <form class="inline" method="post" action="/merge/{{ m.item.id }}/cancel" hx-post="/merge/{{ m.item.id }}/cancel">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <button class="btn" type="submit">Remove from queue</button>
+      </form>
+      {% endif %}
+      {% if m.can_revert %}
+      <form class="inline" method="post" action="/tasks/{{ t.id }}/revert" hx-post="/tasks/{{ t.id }}/revert"
+            hx-confirm="Revert this merge? A revert commit is added to {{ m.into or 'your branch' }} (through the merge queue); nothing is rewritten.">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <button class="btn danger" type="submit">Revert</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+</div>

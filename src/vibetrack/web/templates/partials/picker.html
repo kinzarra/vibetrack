@@ -1,0 +1,30 @@
+{# The folder picker. `t` is "new" (the New project form) or a project id. #}
+<section class="picker" id="picker-{{ t }}" aria-label="Choose a repository folder">
+  {% if t == "new" %}<h2 class="picker-heading" tabindex="-1">Folder browser</h2>{% endif %}
+  <div class="picker-bar">
+    <div class="seg" role="group" aria-label="How to find the folder">
+      <button type="button" class="seg-btn" aria-pressed="{{ 'true' if mode == 'found' else 'false' }}"
+              hx-get="/partials/picker?target={{ t }}&mode=found" hx-target="#picker-{{ t }}" hx-swap="outerHTML">Found on this Mac</button>
+      <button type="button" class="seg-btn" aria-pressed="{{ 'true' if mode == 'browse' else 'false' }}"
+              hx-get="/partials/picker?target={{ t }}&mode=browse" hx-target="#picker-{{ t }}" hx-swap="outerHTML">Browse folders</button>
+    </div>
+    {% if t != "new" %}
+    <button type="button" class="btn sm ghost push" hx-get="/partials/none" hx-target="#picker-slot-{{ t }}" hx-swap="innerHTML">Close</button>
+    {% endif %}
+  </div>
+  {% if mode == "found" %}
+  <div class="picker-filter">
+    <label class="sr" for="pick-q-{{ t }}">Filter repositories</label>
+    <input type="search" id="pick-q-{{ t }}" name="q" placeholder="Filter by name or path" autocomplete="off" class="mono"
+           hx-get="/partials/picker/found?target={{ t }}" hx-trigger="input changed delay:200ms, search"
+           hx-target="#pick-found-{{ t }}" hx-swap="innerHTML">
+  </div>
+  <div id="pick-found-{{ t }}" class="pick-body" hx-get="/partials/picker/found?target={{ t }}" hx-trigger="load" hx-swap="innerHTML" aria-live="polite">
+    <p class="pick-note">Looking for git repositories in your home folder…</p>
+  </div>
+  {% else %}
+  <div id="pick-browse-{{ t }}" class="pick-body" hx-get="/partials/picker/browse?target={{ t }}" hx-trigger="load" hx-swap="innerHTML" aria-live="polite">
+    <p class="pick-note">Opening your home folder…</p>
+  </div>
+  {% endif %}
+</section>

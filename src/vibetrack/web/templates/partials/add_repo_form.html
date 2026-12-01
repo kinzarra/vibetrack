@@ -1,0 +1,17 @@
+<form id="addrepo-{{ p.id }}" class="project-add-form" method="post" action="/projects/{{ p.id }}/repos"
+      hx-post="/projects/{{ p.id }}/repos" hx-target="#project-edit-repos" hx-swap="outerHTML"
+      hx-sync="#project-edit-repos:drop" hx-disabled-elt="find button[type=submit]">
+  <input type="hidden" name="_token" value="{{ token }}">
+  <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+  <label for="addrepo-path-{{ p.id }}">Local folder path</label>
+  <div class="project-field-row">
+    <input id="addrepo-path-{{ p.id }}" name="repo" value="{{ value }}" placeholder="~/code/my-repo" class="mono" required>
+    <button type="button" class="btn" hx-get="/partials/picker?target={{ p.id }}" hx-target="#picker-slot-{{ p.id }}" hx-swap="innerHTML">Browse…</button>
+  </div>
+  <label for="addrepo-label-{{ p.id }}">Repository label <span>(optional)</span></label>
+  <div class="project-field-row">
+    <input id="addrepo-label-{{ p.id }}" name="label" value="{{ label|default('') }}" list="repo-labels" maxlength="30" placeholder="e.g. backend"{% if value %} autofocus{% endif %}>
+    <button class="btn primary" type="submit">Add repository</button>
+  </div>
+</form>
+{% if value %}<div id="picker-slot-{{ p.id }}" hx-swap-oob="innerHTML"></div>{% endif %}

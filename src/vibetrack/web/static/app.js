@@ -1,0 +1,795 @@
+// The only custom script: copy buttons. Everything else is htmx.
+(function () {
+  "use strict";
+
+  function fallbackCopy(text) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.className = "offscreen";
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(area);
+    return ok ? Promise.resolve() : Promise.reject(new Error("copy failed"));
+  }
+
+  function copy(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).catch(function () { return fallbackCopy(text); });
+    }
+    return fallbackCopy(text);
+  }
+
+  document.addEventListener("click", function (event) {
+    var button = event.target.closest("button[data-copy]");
+    if (!button) return;
+    var label = button.dataset.label || button.textContent;
+    button.dataset.label = label;
+    copy(button.dataset.copy).then(function () {
+      button.textContent = "Copied";
+      button.classList.add("copied");
+    }, function () {
+      button.textContent = "Copy failed";
+    }).then(function () {
+      clearTimeout(button._vtTimer);
+      button._vtTimer = setTimeout(function () {
+        button.textContent = button.dataset.label;
+        button.classList.remove("copied");
+      }, 2000);
+    });
+  });
+})();
+
+// A dropped repository follows the same selection flow as its Add button.
+(function () {
+  const drop = document.querySelector(".folder-drop");
+  if (!drop) return;
+  let dragged = null;
+  document.addEventListener("dragstart", function (event) {
+    dragged = event.target.closest("#picker-new .pick-row[draggable=true]");
+    if (dragged) {
+      event.dataTransfer.effectAllowed = "copy";
+      event.dataTransfer.setData("text/plain", dragged.title);
+    }
+  });
+  document.addEventListener("dragend", function () {
+    dragged = null;
+    drop.classList.remove("is-over");
+  });
+  drop.addEventListener("dragover", function (event) {
+    if (!dragged) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+    drop.classList.add("is-over");
+  });
+  drop.addEventListener("dragleave", function (event) {
+    if (!drop.contains(event.relatedTarget)) drop.classList.remove("is-over");
+  });
+  drop.addEventListener("drop", function (event) {
+    if (!dragged) return;
+    event.preventDefault();
+    drop.classList.remove("is-over");
+    dragged.click();
+    dragged = null;
+  });
+  drop.addEventListener("click", function (event) {
+    const target = document.querySelector("#pick-q-new") || document.querySelector("#picker-new .picker-heading");
+    if (target) {
+      event.preventDefault();
+      target.focus();
+    }
+  });
+})();
+
+document.querySelector(".key-generate")?.addEventListener("click", async function () {
+  const name = document.querySelector("#f-name");
+  const key = document.querySelector("#f-key");
+  const projectName = name.value.trim();
+  if (!projectName) {
+    name.focus();
+    name.reportValidity();
+    return;
+  }
+  const previousKey = key.value;
+  try {
+    const response = await fetch("/partials/key-hint?" + new URLSearchParams({ name: projectName }));
+    if (!response.ok) throw new Error("Key suggestion unavailable");
+    const hint = new DOMParser().parseFromString(await response.text(), "text/html");
+    const suggestion = hint.querySelector(".key-preview").textContent;
+    if (name.value.trim() === projectName && key.value === previousKey && key.isConnected) {
+      key.value = suggestion;
+      key.dispatchEvent(new Event("input", { bubbles: true }));
+      key.focus();
+    }
+  } catch {
+    document.querySelector("#flash").textContent = "Could not generate the key. Please try again.";
+  }
+});
+
+(function () {
+  const editor = document.querySelector("#repo-editor");
+  if (!editor) return;
+  const list = document.querySelector("#repo-inputs");
+  const manual = document.querySelector("#repo-manual");
+  const form = editor.querySelector("form");
+  const path = form.elements.path;
+  const role = form.elements.role;
+  const remove = editor.querySelector("[data-remove]");
+  let editing;
+
+  function openEditor(row) {
+    editing = row;
+    path.value = row?.querySelector("[name=repo]").value || "";
+    role.value = row?.querySelector("[name=label]").value || "";
+    path.setCustomValidity("");
+    editor.querySelector("h2").textContent = row ? "Edit repository" : "Add repository";
+    remove.hidden = !row;
+    editor.showModal();
+    (row ? role : path).focus();
+  }
+
+  manual.addEventListener("click", () => openEditor(null));
+  list.addEventListener("click", event => {
+    const chip = event.target.closest(".repo-chip");
+    if (chip) openEditor(chip.closest(".repo-row"));
+  });
+  editor.querySelector("[data-cancel]").addEventListener("click", () => editor.close());
+  remove.addEventListener("click", () => {
+    const next = editing.nextElementSibling || editing.previousElementSibling;
+    editor.close();
+    editing.remove();
+    (next?.querySelector("button") || manual).focus();
+  });
+
+  function matchingRow(value) {
+    const normalized = value.trim().replace(/\/+$/, "");
+    return [...list.children].find(row => row !== editing &&
+      row.querySelector("[name=repo]").value.trim().replace(/\/+$/, "") === normalized);
+  }
+  path.addEventListener("input", () => path.setCustomValidity(""));
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    const value = path.value.trim();
+    if (!value || matchingRow(value)) {
+      path.setCustomValidity(value ? "This folder is already in the project." : "Enter a folder path.");
+      path.reportValidity();
+      return;
+    }
+    const row = editing || document.querySelector("#repo-chip-template").content.firstElementChild.cloneNode(true);
+    row.querySelector("[name=repo]").value = value;
+    row.querySelector("[name=label]").value = role.value.trim();
+    const chip = row.querySelector("button");
+    chip.title = value;
+    chip.querySelector("strong").textContent = value.split("/").filter(Boolean).pop() || value;
+    chip.querySelector(".chip-role").textContent = role.value.trim();
+    if (!editing) list.append(row);
+    editor.close();
+    chip.focus();
+  });
+  editor.addEventListener("close", () => { editing = null; });
+  // Repeated clicks (or drops) on a selected folder open its settings.
+  document.addEventListener("htmx:beforeRequest", event => {
+    const button = event.detail.elt;
+    if (button.getAttribute("hx-target") !== "#repo-inputs") return;
+    const url = new URL(button.getAttribute("hx-get"), location.href);
+    const value = url.searchParams.get("path");
+    const existing = value && matchingRow(value);
+    if (existing) {
+      event.preventDefault();
+      openEditor(existing);
+    }
+  });
+})();
+
+(function () {
+  const input = document.querySelector("#repo-role");
+  if (!input) return;
+  const field = input.closest(".role-field");
+  const list = field.querySelector("[role=listbox]");
+  const options = [...list.children];
+  let active = null;
+
+  function highlight(option) {
+    if (active) active.setAttribute("aria-selected", "false");
+    active = option;
+    if (option) {
+      option.setAttribute("aria-selected", "true");
+      input.setAttribute("aria-activedescendant", option.id);
+      option.scrollIntoView({ block: "nearest" });
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  function close() {
+    highlight(null);
+    list.hidden = true;
+    input.setAttribute("aria-expanded", "false");
+  }
+
+  function open(filter = "") {
+    for (const option of options) option.hidden = !option.textContent.includes(filter.trim().toLowerCase());
+    if (options.every(option => option.hidden)) return close();
+    list.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    highlight(options.find(option => !option.hidden && option.textContent === input.value) || null);
+  }
+
+  function choose(option) {
+    input.value = option.textContent;
+    close();
+    input.focus();
+  }
+
+  input.addEventListener("click", () => open());
+  input.addEventListener("input", () => open(input.value));
+  field.querySelector("button").addEventListener("click", () => {
+    input.focus();
+    if (list.hidden) open(); else close();
+  });
+  list.addEventListener("mousedown", event => event.preventDefault());
+  list.addEventListener("click", event => {
+    const option = event.target.closest("[role=option]");
+    if (option) choose(option);
+  });
+  field.addEventListener("focusout", event => {
+    if (!field.contains(event.relatedTarget)) close();
+  });
+  input.closest("dialog").addEventListener("close", close);
+  input.addEventListener("keydown", event => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (list.hidden) open();
+      const visible = options.filter(option => !option.hidden);
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const start = active ? visible.indexOf(active) : step > 0 ? -1 : visible.length;
+      highlight(visible[Math.max(0, Math.min(visible.length - 1, start + step))]);
+    } else if (!list.hidden && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    } else if (!list.hidden && event.key === "Enter" && active) {
+      event.preventDefault();
+      choose(active);
+    }
+  });
+})();
+
+(function () {
+  const workspace = document.querySelector(".task-workspace");
+  if (!workspace) return;
+
+  let draggedCard;
+  let highlightedLane;
+
+  function highlight(lane) {
+    if (lane === highlightedLane) return;
+    highlightedLane?.classList.remove("is-drop-target");
+    highlightedLane = lane;
+    highlightedLane?.classList.add("is-drop-target");
+  }
+
+  function endDrag() {
+    highlight(null);
+    draggedCard?.classList.remove("is-dragging");
+    draggedCard = null;
+  }
+
+  workspace.addEventListener("dragstart", event => {
+    const card = event.target.closest('.task-card[draggable="true"]');
+    if (!card || event.target.closest("a, button, select")) return;
+    draggedCard = card;
+    card.classList.add("is-dragging");
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/vnd.vibetrack.task", card.id);
+  });
+
+  workspace.addEventListener("dragover", event => {
+    if (!draggedCard) return;
+    const lane = event.target.closest("[data-lane]");
+    if (!lane || lane.contains(draggedCard)) {
+      highlight(null);
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    highlight(lane);
+  });
+
+  workspace.addEventListener("dragleave", event => {
+    if (highlightedLane && !highlightedLane.contains(event.relatedTarget)) highlight(null);
+  });
+
+  workspace.addEventListener("drop", event => {
+    if (!draggedCard) return;
+    const lane = event.target.closest("[data-lane]");
+    if (!lane) return;
+    event.preventDefault();
+    const form = draggedCard.querySelector(".task-move");
+    const destination = lane.dataset.lane;
+    endDrag();
+    if (!form || form.dataset.busy) return;
+    form.elements.status.value = destination;
+    form.dataset.busy = "1";
+    htmx.trigger(form, "submit");
+  });
+
+  document.addEventListener("dragend", endDrag);
+
+  // Keep the drop targets in place until the pointer releases the card.
+  workspace.addEventListener("htmx:beforeRequest", event => {
+    if (draggedCard && event.detail.elt.id === "task-board") event.preventDefault();
+  });
+  workspace.addEventListener("htmx:beforeSwap", event => {
+    if (draggedCard && event.detail.elt.id === "task-board") event.preventDefault();
+  });
+  workspace.addEventListener("htmx:afterRequest", event => {
+    const form = event.detail.elt;
+    if (form.matches(".task-move")) {
+      form.reset();
+      delete form.dataset.busy;
+    }
+  });
+})();
+
+(function () {
+  const draftKey = "vibetrack.task-editor-draft";
+  const editor = document.querySelector('.task-editor-form[action="/tasks"]');
+  if (editor) {
+    document.addEventListener("DOMContentLoaded", () => {
+      let draft;
+      try {
+        draft = JSON.parse(sessionStorage.getItem(draftKey));
+        sessionStorage.removeItem(draftKey);
+      } catch {
+        return;
+      }
+      if (!draft || draft.url !== location.href || editor.elements.title.value) return;
+      editor.elements.title.value = draft.title;
+      editor.elements.prompt.value = draft.prompt;
+      const project = editor.elements.project_id;
+      if (draft.project && project.value !== draft.project && [...project.options].some(option => option.value === draft.project)) {
+        project.value = draft.project;
+        project.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      const agent = editor.elements.assignee_id;
+      if (agent && draft.agent && [...agent.options].some(option => option.value === draft.agent)) {
+        agent.value = draft.agent;
+        agent.dataset.touched = "1";
+      }
+    });
+  }
+
+  const dialog = document.querySelector("#task-create-dialog");
+  if (!dialog || typeof dialog.showModal !== "function") return;
+  // [data-touched] is cleared by a reset, so the agent follows the project again.
+
+  const workspace = dialog.closest(".task-workspace");
+  const form = dialog.querySelector("form");
+  const error = form.querySelector("#task-dialog-error");
+  const fullEditor = dialog.querySelector("[data-task-full-editor]");
+  let opener;
+
+  fullEditor.addEventListener("click", event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    try {
+      sessionStorage.setItem(draftKey, JSON.stringify({
+        url: fullEditor.href,
+        project: form.elements.project_id.value,
+        agent: form.elements.assignee_id.dataset.touched ? form.elements.assignee_id.value : "",
+        title: form.elements.title.value,
+        prompt: form.elements.prompt.value,
+      }));
+    } catch {
+      // The full editor is still available when browser storage is disabled.
+    }
+  });
+
+  workspace.addEventListener("click", event => {
+    const trigger = event.target.closest("[data-task-create]");
+    if (!trigger || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    opener = trigger;
+    const column = trigger.dataset.taskCreate;
+    const active = column === "in_progress";
+    form.reset();
+    delete form.elements.assignee_id.dataset.touched;
+    followProjectAgent(form);
+    error.replaceChildren();
+    form.elements.start_active.value = active ? "1" : "0";
+    form.elements.column.value = column === "backlog" ? "backlog" : "todo";
+    dialog.querySelector("#task-dialog-title").textContent = active ? "New active task" : "New task";
+    dialog.querySelector("#task-dialog-lane").textContent =
+      active ? "In progress" : column === "backlog" ? "Backlog" : "To do · agents take it in order";
+    fullEditor.href = trigger.href;
+    dialog.showModal();
+  });
+
+  dialog.querySelector("[data-task-dialog-close]").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    if (opener.isConnected) {
+      opener.focus();
+    } else {
+      workspace.querySelector(`.task-lane-add[data-task-create="${opener.dataset.taskCreate}"]`)?.focus();
+    }
+  });
+  form.addEventListener("htmx:afterRequest", event => {
+    if (event.detail.xhr.status === 200) dialog.close();
+  });
+})();
+
+// The assignee picker follows the chosen project's agent until the person
+// picks someone themselves (the task editor and the New task dialog). Its
+// values are actor ids; a project option names its agent's actor.
+function followProjectAgent(form) {
+  const project = form.elements.project_id;
+  const agent = form.elements.assignee_id || form.elements.agent_id;
+  if (!project || !agent || agent.dataset.touched || !project.selectedOptions[0]) return;
+  const wanted = project.selectedOptions[0].dataset.agentId;
+  if (wanted && [...agent.options].some(option => option.value === wanted)) agent.value = wanted;
+}
+document.addEventListener("change", event => {
+  const select = event.target;
+  if (select.matches?.("select[data-agent-picker]")) select.dataset.touched = "1";
+  else if (select.matches?.("select[name=project_id]") && select.form) followProjectAgent(select.form);
+});
+
+document.querySelector(".task-editor")?.addEventListener("change", event => {
+  const select = event.target;
+  if (select.id === "f-repo") {
+    document.querySelector("#f-repo-path").textContent = select.selectedOptions[0].dataset.path;
+  }
+});
+
+// Project tabs on Tasks and Recurring: switch in place, keep the URL, the
+// dialog's default project and keyboard focus in step. `[` and `]` step through projects.
+(function () {
+  const slot = document.querySelector("#ptabs");
+  if (!slot) return;
+  const dialogForm = document.querySelector("#task-create-dialog form");
+  let refocus = false;
+
+  const current = () => slot.querySelector(".ptab[aria-current]");
+
+  function sync() {
+    const nav = slot.querySelector(".ptabs");
+    if (!nav) return;
+    const key = nav.dataset.projectKey;
+    const id = nav.dataset.projectId;
+    // `data-keep`: the board's other filters ("top=1"), kept across projects
+    const params = [key ? "project=" + encodeURIComponent(key) : "", nav.dataset.keep || ""].filter(Boolean);
+    history.replaceState(null, "", nav.dataset.page + (params.length ? "?" + params.join("&") : ""));
+    current()?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (dialogForm) {
+      dialogForm.elements.project.value = key;
+      const options = Array.from(dialogForm.elements.project_id.options);
+      const real = options.filter(option => option.value);
+      for (const option of options) {
+        option.defaultSelected = id ? option.value === id : real.length === 1 ? option === real[0] : !option.value;
+      }
+    }
+    if (refocus) current()?.focus();
+    refocus = false;
+  }
+
+  function step(delta) {
+    const tabs = Array.from(slot.querySelectorAll(".ptab"));
+    if (tabs.length < 2) return;
+    const index = Math.max(tabs.indexOf(current()), 0);
+    tabs[(index + delta + tabs.length) % tabs.length].click();
+  }
+
+  slot.addEventListener("htmx:beforeSwap", event => {
+    if (event.detail.target === slot && slot.contains(document.activeElement)) refocus = true;
+  });
+  slot.addEventListener("htmx:afterSwap", event => {
+    if (event.detail.target === slot) sync();
+  });
+  slot.addEventListener("keydown", event => {
+    if (!event.target.closest(".ptab")) return;
+    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+    event.preventDefault();
+    refocus = true;
+    step(event.key === "ArrowRight" ? 1 : -1);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.code !== "BracketLeft" && event.code !== "BracketRight") return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+    if (document.querySelector("dialog[open]")) return;
+    event.preventDefault();
+    step(event.code === "BracketRight" ? 1 : -1);
+  });
+  current()?.scrollIntoView({ block: "nearest", inline: "nearest" });
+})();
+
+
+// Comment composer: Cmd/Ctrl+Enter presses the composer's default button
+// (Back to In Progress in Review, else Just comment). A click, not
+// requestSubmit(), so htmx sends which button it was. Delegated, because the
+// form is replaced after every comment.
+document.addEventListener("keydown", event => {
+  if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+  const form = event.target.closest?.("form.composer");
+  if (!form) return;
+  event.preventDefault();
+  const button = form.querySelector("[data-default-send]");
+  if (button) {
+    if (!button.disabled) button.click();
+  } else {
+    form.requestSubmit();
+  }
+});
+
+// "Send to agent" and "Back to In Progress" need text, and stay off while
+// the agent is working. The buttons are re-rendered by polling, so the state
+// is synced after every swap too.
+function syncComposer(form) {
+  const text = form.querySelector("textarea[name=body]");
+  if (!text) return;
+  const empty = !text.value.trim();
+  form.querySelectorAll("[data-needs-text]").forEach(button => {
+    button.disabled = empty || button.hasAttribute("data-busy");
+  });
+}
+document.addEventListener("input", event => {
+  const form = event.target.closest?.("form.composer");
+  if (form) syncComposer(form);
+});
+document.addEventListener("htmx:load", event => {
+  const root = event.detail.elt;
+  const form = root.matches?.("form.composer") ? root : root.closest?.("form.composer");
+  if (form) syncComposer(form);
+  else root.querySelectorAll?.("form.composer").forEach(syncComposer);
+  // The task changed status under the open page (a run ended in Review, or
+  // started): reload it to show the right panel, unless a draft is typed.
+  const bar = root.id === "composer-bar" ? root : null;
+  if (bar && form && bar.dataset.status !== form.dataset.status && !form.querySelector("textarea").value.trim()) {
+    location.reload();
+  }
+});
+document.querySelectorAll("form.composer").forEach(syncComposer);
+
+// Attachments: paste a screenshot, drop files or browse. Files are kept in
+// the form's own file input, so they travel with a normal submit. A zone
+// marked `data-attach-auto` uploads at once (the task page).
+(function () {
+  const kept = new WeakMap();
+
+  function zoneFor(target) {
+    const own = target.closest?.("form")?.querySelector("[data-attach]");
+    if (own) return own;
+    const open = document.querySelector("dialog[open] [data-attach]");
+    if (open) return open;
+    return Array.from(document.querySelectorAll("[data-attach]")).find(zone => !zone.closest("dialog"));
+  }
+
+  function sizeLabel(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1048576) return Math.round(bytes / 1024) + " KB";
+    return (bytes / 1048576).toFixed(1) + " MB";
+  }
+
+  function named(file) {
+    // The clipboard calls every screenshot "image.png".
+    if (!/^image\.(png|jpe?g|gif|webp)$/i.test(file.name)) return file;
+    const stamp = new Date().toTimeString().slice(0, 8).replaceAll(":", "");
+    return new File([file], "screenshot-" + stamp + file.name.slice(file.name.lastIndexOf(".")), { type: file.type });
+  }
+
+  function render(zone, files) {
+    const list = zone.querySelector("[data-attach-list]");
+    list.querySelectorAll("img").forEach(img => URL.revokeObjectURL(img.src));
+    list.replaceChildren(...files.map((file, index) => {
+      const item = document.createElement("li");
+      item.className = "attach-item";
+      const thumb = document.createElement("span");
+      thumb.className = "attach-thumb";
+      if (file.type.startsWith("image/")) {
+        const img = document.createElement("img");
+        img.alt = "";
+        img.src = URL.createObjectURL(file);
+        thumb.append(img);
+      } else {
+        thumb.textContent = (file.name.includes(".") ? file.name.split(".").pop() : "file").slice(0, 4);
+      }
+      const name = document.createElement("span");
+      name.className = "attach-item-name";
+      name.textContent = file.name;
+      name.title = file.name;
+      const size = document.createElement("span");
+      size.className = "attach-item-size";
+      size.textContent = sizeLabel(file.size);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "×";
+      remove.dataset.attachRemove = index;
+      remove.setAttribute("aria-label", "Remove " + file.name);
+      item.append(thumb, name, size, remove);
+      return item;
+    }));
+    list.hidden = files.length === 0;
+  }
+
+  function set(zone, files) {
+    const input = zone.querySelector("input[type=file]");
+    const transfer = new DataTransfer();
+    files.forEach(file => transfer.items.add(file));
+    input.files = transfer.files;
+    kept.set(input, files);
+    render(zone, files);
+  }
+
+  function add(zone, incoming) {
+    const input = zone.querySelector("input[type=file]");
+    const files = incoming.map(named);
+    if (zone.hasAttribute("data-attach-auto")) {
+      set(zone, files);
+      zone.classList.add("is-busy");
+      input.form.requestSubmit();
+      return;
+    }
+    set(zone, (kept.get(input) || []).concat(files));
+  }
+
+  document.addEventListener("change", event => {
+    const zone = event.target.matches?.("[data-attach] input[type=file]") && event.target.closest("[data-attach]");
+    if (!zone) return;
+    const picked = Array.from(event.target.files);
+    if (zone.hasAttribute("data-attach-auto")) {
+      if (picked.length) add(zone, picked);
+    } else {
+      set(zone, (kept.get(event.target) || []).concat(picked.map(named)));
+    }
+  });
+  document.addEventListener("paste", event => {
+    const files = Array.from(event.clipboardData?.files || []);
+    if (!files.length) return;
+    const zone = zoneFor(event.target);
+    if (!zone) return;
+    event.preventDefault();
+    add(zone, files);
+  });
+  document.addEventListener("dragover", event => {
+    if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+    const zone = zoneFor(event.target);
+    if (!zone) return;
+    event.preventDefault();
+    zone.classList.add("is-over");
+  });
+  document.addEventListener("dragleave", event => {
+    if (!event.relatedTarget) document.querySelectorAll(".attach.is-over").forEach(z => z.classList.remove("is-over"));
+  });
+  document.addEventListener("drop", event => {
+    const files = Array.from(event.dataTransfer?.files || []);
+    document.querySelectorAll(".attach.is-over").forEach(z => z.classList.remove("is-over"));
+    if (!files.length) return;
+    const zone = zoneFor(event.target);
+    if (!zone) return;
+    event.preventDefault();
+    add(zone, files);
+  });
+  document.addEventListener("click", event => {
+    const button = event.target.closest?.("[data-attach-remove]");
+    if (!button) return;
+    const zone = button.closest("[data-attach]");
+    const input = zone.querySelector("input[type=file]");
+    set(zone, (kept.get(input) || []).filter((_, index) => index !== Number(button.dataset.attachRemove)));
+  });
+  document.addEventListener("reset", event => {
+    event.target.querySelectorAll?.("[data-attach]").forEach(zone => set(zone, []));
+  });
+  document.addEventListener("htmx:afterRequest", event => {
+    document.querySelectorAll(".attach.is-busy").forEach(zone => zone.classList.remove("is-busy"));
+  });
+})();
+
+// A hidden tab does not need fresh data: polls (`hx-trigger="every Ns"`) are
+// cancelled while the page is hidden, and htmx keeps its timers, so they
+// resume by themselves when the tab is shown again. Clicks and form posts are
+// never touched.
+(function () {
+  "use strict";
+  document.addEventListener("htmx:beforeRequest", event => {
+    if (!document.hidden) return;
+    const trigger = event.detail.elt && event.detail.elt.getAttribute("hx-trigger");
+    if (trigger && /(^|,)\s*every\s/.test(trigger)) event.preventDefault();
+  });
+})();
+
+document.addEventListener("input", event => {
+  const search = event.target.closest("[data-mcp-search]");
+  if (!search) return;
+  const picker = search.closest("[data-mcp-picker]");
+  const query = search.value.trim().toLowerCase();
+  let matches = 0;
+  for (const option of picker.querySelectorAll("[data-mcp-option]")) {
+    option.hidden = !option.textContent.toLowerCase().includes(query);
+    if (!option.hidden) matches++;
+  }
+  picker.querySelector("[data-mcp-empty]").hidden = matches > 0;
+});
+
+document.addEventListener("change", event => {
+  const picker = event.target.closest("[data-mcp-picker]");
+  if (!picker || !event.target.matches('input[type="checkbox"]')) return;
+  const options = [...picker.querySelectorAll('input[type="checkbox"]')];
+  picker.querySelector("[data-mcp-count]").textContent =
+    `${options.filter(option => option.checked).length} / ${options.length} allowed`;
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Enter" && event.target.matches("[data-mcp-search]")) event.preventDefault();
+});
+
+const aboutAvatar = document.querySelector(".about-avatar img");
+if (aboutAvatar) {
+  aboutAvatar.addEventListener("load", () => aboutAvatar.classList.add("is-loaded"));
+  if (aboutAvatar.complete && aboutAvatar.naturalWidth) aboutAvatar.classList.add("is-loaded");
+}
+
+// A merge the queue could not do shows the merge problem panel in
+// #merge-problem (uncommitted changes the hook would not save, a conflict
+// the agent could not settle, a failing check). When it arrives by polling
+// (partials/merge_state.html), bring it into view and to the keyboard once,
+// so the failure is not missed when the panel lands off screen.
+for (const shown of document.querySelectorAll("#merge-problem .merge-problem")) shown.dataset.shown = "1";
+document.body.addEventListener("htmx:afterSwap", () => {
+  const panel = document.querySelector("#merge-problem .merge-problem:not([data-shown])");
+  if (!panel) return;
+  panel.dataset.shown = "1";
+  panel.setAttribute("tabindex", "-1");
+  panel.scrollIntoView({ behavior: "smooth", block: "center" });
+  panel.focus({ preventScroll: true });
+});
+
+// Delegation keeps the attention dialog working after its polling refresh.
+document.addEventListener("click", event => {
+  const open = event.target.closest("[data-attention-open]");
+  if (open) open.closest("#attention").querySelector("dialog").showModal();
+  const close = event.target.closest("[data-attention-close]");
+  if (close) close.closest("dialog").close();
+});
+document.addEventListener("htmx:beforeSwap", event => {
+  if (event.detail.target?.id === "attention" && event.detail.target.querySelector("dialog[open]")) {
+    event.detail.shouldSwap = false;
+  }
+});
+
+
+// A poll (hx-trigger "every Ns") waits while the tab is hidden: a dashboard
+// left open in a background tab must not keep the Mac busy. The next tick
+// after the tab is shown again brings everything up to date.
+document.body.addEventListener("htmx:beforeRequest", event => {
+  const trigger = event.detail.elt && event.detail.elt.getAttribute("hx-trigger");
+  if (document.hidden && trigger && /\bevery\b/.test(trigger)) event.preventDefault();
+});
+
+// A request that fails says so, instead of a button that seems to do nothing:
+// a server error, the network, or no answer within 30 seconds.
+function failNotice(text) {
+  const slot = document.getElementById("flash");
+  if (!slot) return;
+  slot.replaceChildren();
+  const note = document.createElement("p");
+  note.className = "flash bad";
+  note.setAttribute("role", "alert");
+  note.textContent = text;
+  slot.append(note);
+}
+document.body.addEventListener("htmx:responseError", event => {
+  const status = event.detail.xhr ? event.detail.xhr.status : 0;
+  const trigger = event.detail.elt && event.detail.elt.getAttribute("hx-trigger");
+  if (trigger && /\bevery\b/.test(trigger)) return;  // a poll tries again by itself
+  failNotice(status === 503
+    ? "VibeTrack is restarting. Try again in a few seconds."
+    : `That did not work (error ${status}). Try again; if it keeps failing, run "vibetrack status" in a terminal.`);
+});
+document.body.addEventListener("htmx:sendError", () => {
+  failNotice("VibeTrack does not answer. Is the scheduler running? Run \"vibetrack status\" in a terminal.");
+});
+document.body.addEventListener("htmx:timeout", () => {
+  failNotice("No answer after 30 seconds. Reload the page to see the current state.");
+});

@@ -1,0 +1,2 @@
+<input id="f-key" name="key" value="{{ key_value }}" maxlength="8" class="mono upper" autocomplete="off"
+       aria-describedby="key-hint{{ ' e-key' if errors.get('key') }}"{% if errors.get('key') %} aria-invalid="true"{% endif %}{% if oob %} hx-swap-oob="true"{% endif %}>

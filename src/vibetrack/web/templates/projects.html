@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head, plus %}
+{% block title %}Projects{% endblock %}
+{% block content %}
+{% call page_head("Projects", "Folders on this Mac where Claude runs your tasks.", "projects") %}
+  <a class="btn primary" href="/projects/new">{{ plus() }} New project</a>
+{% endcall %}
+{% if cards %}
+<div class="pgrid">
+{% for c in cards %}{% include "partials/project_card.html" %}{% endfor %}
+</div>
+{% else %}
+<div class="empty">
+  <p>A project is one or more folders on this Mac where Claude runs your tasks. Its key prefixes task IDs, like SITE-12.</p>
+  <a class="btn primary" href="/projects/new">New project</a>
+</div>
+{% endif %}
+{% endblock %}

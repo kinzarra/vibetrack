@@ -1,0 +1,13 @@
+{# A task in Blocked: why the agent stopped, who it is escalated to, and the way forward (a reply). #}
+{% from "macros.html" import face with context %}
+{% set t = d.task %}
+{% set b = d.blocked %}
+<section id="blocked" class="blocked-panel" aria-labelledby="h-blocked">
+  <header class="blocked-head">
+    <h2 id="h-blocked"><span class="blocked-mark" aria-hidden="true"></span>Blocked</h2>
+    {% if b.to %}<span class="blocked-to">Escalated to {% if b.face %}{{ face(b.face, "sm") }}{% endif %}<strong>{{ b.to.name }}</strong></span>{% endif %}
+  </header>
+  <p class="blocked-lead">The agent could not go on and needs an answer. Reply so it can continue (the task goes back to In progress), or close the task.</p>
+  <p class="blocked-reason">{{ b.reason or "The agent gave no reason. Open its last run to see what it did." }}</p>
+  {% with oob=False, v=v_composer %}{% include "partials/comment_form.html" %}{% endwith %}
+</section>

@@ -1,0 +1,104 @@
+{% from "macros.html" import face, hidden, tag, time with context %}
+{% set KIND_LABELS = {"review": "Waiting for your review", "scheduler": "Scheduler", "schema": "Database schema", "restart": "Restart", "limit": "Subscription limit", "repo": "Missing folder", "streak": "Keeps failing", "failed": "Failed",
+                      "blocked": "Blocked", "stale": "Stuck", "paused": "Turned off"} %}
+{% macro icon(kind) -%}
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+{%- if kind == "review" -%}<path d="M1.8 8s2.3-4.3 6.2-4.3S14.2 8 14.2 8s-2.3 4.3-6.2 4.3S1.8 8 1.8 8z"/><circle cx="8" cy="8" r="1.9"/>
+{%- elif kind in ("scheduler", "limit", "restart") -%}<circle cx="8" cy="8" r="5.8"/><path d="M6.3 5.8v4.4M9.7 5.8v4.4"/>
+{%- elif kind == "repo" -%}<path d="M2 5a1.3 1.3 0 0 1 1.3-1.3h2.6l1.4 1.5h5.4A1.3 1.3 0 0 1 14 6.5v5.2A1.3 1.3 0 0 1 12.7 13H3.3A1.3 1.3 0 0 1 2 11.7z"/><path d="M6.5 7.5l3 3m0-3l-3 3"/>
+{%- elif kind in ("failed", "streak", "schema") -%}<circle cx="8" cy="8" r="5.8"/><path d="M8 4.8v3.8"/><circle cx="8" cy="11" r=".4" fill="currentColor"/>
+{%- elif kind == "blocked" -%}<path d="M8 2.3l6 10.4H2z"/><path d="M8 6.4v3"/><circle cx="8" cy="11" r=".4" fill="currentColor"/>
+{%- elif kind == "stale" -%}<circle cx="8" cy="8" r="5.8"/><path d="M8 4.8V8l2.2 1.4"/>
+{%- else -%}<rect x="2.5" y="4.5" width="11" height="7" rx="3.5"/><circle cx="6" cy="8" r="1.6"/>
+{%- endif -%}
+</svg>
+{%- endmacro %}
+{% macro row(i) -%}
+<li class="attn k-{{ i.kind }}{{ (' st-' ~ i.state) if i.get('state') }}">
+  <span class="attn-icon" aria-hidden="true">{{ icon(i.kind) }}</span>
+  <div class="attn-body">
+    <p class="attn-title">
+      <span class="sr">{{ KIND_LABELS[i.kind] }}: </span>
+      {% if i.ref is defined %}<a href="{{ i.task_href }}"><span class="ref">{{ i.ref }}</span> {{ i.title }}</a>{% else %}<span>{{ i.title }}</span>{% endif %}
+      {% if i.project is defined %}{{ tag(i.project) }}{% endif %}
+    </p>
+    <p class="attn-reason">{% if i.get('who') %}<span class="attn-who">{{ face(i.who, "sm") }}{{ i.who.name }}</span>{% endif %}{{ i.reason }}{% if i.get('until') %} {{ time(i.until, upcoming=True) }}.{% endif %}</p>
+    {% if i.get('escalate') %}<p class="attn-escalate">Escalated to <span class="attn-who">{% if i.escalate.face %}{{ face(i.escalate.face, "sm") }}{% endif %}<strong>{{ i.escalate.name }}</strong></span></p>{% endif %}
+    {% if i.get('tasks') %}
+    <ul class="attn-tasks">
+      {% for task in i.tasks %}<li><a href="{{ task.href }}"><span class="ref">{{ task.ref }}</span> {{ task.title }}</a></li>{% endfor %}
+      {% if i.tasks_more %}<li class="muted">and {{ i.tasks_more }} more</li>{% endif %}
+    </ul>
+    {% endif %}
+  </div>
+  <span class="attn-when">{% if i.at %}{{ time(i.at) }}{% endif %}</span>
+  <div class="attn-action">
+    {% if i.action == "answer" %}
+    <a class="btn sm primary" href="{{ i.task_href }}">Answer</a>
+    {% elif i.action == "review" %}
+    <a class="btn sm primary" href="{{ i.task_href }}">Review</a>
+    {% elif i.action == "run" %}
+    <form class="inline" method="post" action="/tasks/{{ i.task_id }}/run"
+          hx-post="/tasks/{{ i.task_id }}/run" hx-target="this" hx-swap="outerHTML">
+      {{ hidden("home", "/") }}
+      <button type="submit" class="btn sm">Run again</button>
+    </form>
+    {% elif i.action == "start" %}
+    <form class="inline" method="post" action="/tasks/{{ i.task_id }}/run"
+          hx-post="/tasks/{{ i.task_id }}/run" hx-target="this" hx-swap="outerHTML">
+      {{ hidden("home", "/") }}
+      <button type="submit" class="btn sm primary">Run</button>
+    </form>
+    {% elif i.action == "limit_continue" %}
+    <form class="inline" method="post" action="/limit/continue">
+      {{ hidden("home", "/") }}
+      <button type="submit" class="btn sm primary" title="The limit reset earlier, or you switched account">Continue now</button>
+    </form>
+    {% elif i.action == "restart" %}
+    <form class="inline" method="post" action="/daemon/restart">
+      {{ hidden("home", "/") }}
+      <button type="submit" class="btn sm primary">Restart when agents finish</button>
+    </form>
+    {% elif i.href %}
+    <a class="btn sm" href="{{ i.href }}">Open</a>
+    {% endif %}
+  </div>
+</li>
+{%- endmacro %}
+{# The rows of a list, the Blocked ones under a heading of their own (they come first). #}
+{% macro rows(items, blocked) -%}
+{% for i in items %}
+{% if loop.first and 'escalate' in i %}<li class="attn-group" role="presentation">Blocked: waiting for an answer <span class="home-count">{{ blocked }}</span></li>
+{% elif 'escalate' not in i and not loop.first and 'escalate' in loop.previtem %}<li class="attn-group" role="presentation">Everything else</li>{% endif %}
+{{ row(i) }}{% endfor %}
+{%- endmacro %}
+<section id="attention" class="home-card attention{{ ' is-clear' if not attn.rows }}" aria-labelledby="attention-h"
+         hx-get="/partials/home/attention?v={{ v }}" hx-trigger="every 10s" hx-swap="outerHTML" hx-sync="this:abort">
+  {% if attn.rows %}
+  <header class="home-card-head">
+    <h2 id="attention-h">Needs your attention</h2>
+    <span class="home-count">{{ attn.count }}</span>
+  </header>
+  <ul class="attn-list">
+    {{ rows(attn.rows[:3], attn.blocked) }}
+  </ul>
+  {% if attn.rows|length > 3 or attn.rows|selectattr("tasks", "defined")|list %}
+  <button class="btn attn-more" type="button" data-attention-open>Show more{% if attn.rows|length > 3 %} · {{ attn.rows|length - 3 }} more{% endif %}</button>
+  {% endif %}
+  <dialog class="attention-dialog" aria-labelledby="attention-dialog-h">
+    <header class="home-card-head">
+      <h2 id="attention-dialog-h">Needs your attention <span class="home-count">{{ attn.count }}</span></h2>
+      <button class="btn sm" type="button" data-attention-close>Close</button>
+    </header>
+    <ul class="attn-list">
+      {{ rows(attn.rows, attn.blocked) }}
+    </ul>
+  </dialog>
+  {% else %}
+  <h2 id="attention-h" class="sr">Needs your attention</h2>
+  <p class="all-clear">
+    <span class="all-clear-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M3.5 8.5l3 3 6-7"/></svg></span>
+    <span><strong>All clear.</strong> Nothing to review, no failed runs, stuck tasks or missing folders.</span>
+  </p>
+  {% endif %}
+</section>

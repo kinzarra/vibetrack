@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% block title %}Preview {{ form.name }}{% endblock %}
+{% block kind %}form{% endblock %}
+{% block content %}
+<link rel="stylesheet" href="{{ asset('agents.css') }}">
+{% call page_head("Preview: " ~ form.name, "Check what this agent will be told before you create it.", "agents", ("/agents/import", "Back to import")) %}{% endcall %}
+<div class="form-layout import-preview-layout">
+<section class="panel form-main import-panel import-preview" aria-labelledby="preview-title">
+  <dl class="import-facts">
+    <dt>Source</dt>
+    <dd>{% if source.href %}<a href="{{ source.href }}" rel="noopener noreferrer" target="_blank">{{ source.label }}</a>{% else %}<span class="mono">{{ source.label }}</span>{% endif %}</dd>
+    <dt>Name</dt><dd>{{ form.name }}</dd>
+    <dt>Role</dt><dd>{{ form.role or "No role" }}</dd>
+    <dt>Model</dt><dd>{{ form.model or "default model" }}</dd>
+    <dt>Access</dt><dd>{{ mode_label[form.permission_mode] }} <span class="hint">({{ imported_note }})</span></dd>
+    <dt>Allowed tools</dt><dd class="mono">{{ form.allowed_tools or "none" }}</dd>
+  </dl>
+  <h2 id="preview-title">Working rules</h2>
+  <pre class="import-rules">{{ form.instructions or "(empty)" }}</pre>
+  <details class="import-source">
+    <summary>Show the source file</summary>
+    <pre class="import-rules mono">{{ raw_text }}</pre>
+  </details>
+</section>
+<aside class="panel panel-side form-aside import-panel" aria-label="Before you create the agent">
+  <p class="import-warning" role="alert">{{ warning }}</p>
+  {% if r.notes %}
+  <ul class="import-notes">{% for n in r.notes %}<li>{{ n }}</li>{% endfor %}</ul>
+  {% endif %}
+  <p class="hint">Create agent opens the form filled in. Nothing is saved until you press Create agent there.</p>
+  <form class="import-use" method="post" action="/agents/import/use">
+    <input type="hidden" name="_token" value="{{ token }}">
+    {% for k in ("name", "role", "model", "allowed_tools", "instructions", "source") %}
+    <input type="hidden" name="{{ k }}" value="{{ form[k] }}">
+    {% endfor %}
+    {% for n in r.notes %}<input type="hidden" name="note" value="{{ n }}">{% endfor %}
+    <a class="btn" href="/agents/import">Cancel</a>
+    <button class="btn primary" type="submit">Create agent</button>
+  </form>
+</aside>
+</div>
+{% endblock %}

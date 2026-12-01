@@ -1,0 +1,2 @@
+{% from "macros.html" import switch with context %}
+{{ switch(d.task, "enabled", "/tasks/" ~ d.task.id) }}

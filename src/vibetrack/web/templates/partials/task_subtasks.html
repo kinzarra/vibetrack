@@ -1,0 +1,28 @@
+{# The subtasks of a task page; polled, so a subtask added elsewhere shows up without a reload. #}
+{% set t = d.task %}
+<section id="subtasks" class="subtasks" aria-labelledby="h-subtasks"
+     hx-get="/partials/tasks/{{ t.id }}/subtasks?v={{ v }}" hx-trigger="every 5s" hx-swap="outerHTML">
+  <div class="subtasks-head">
+    <h2 id="h-subtasks">Subtasks</h2>
+    {% if d.subtasks %}
+    <span class="subtasks-count">{{ d.progress.done }} of {{ d.progress.total }} done</span>
+    <progress class="subtasks-progress" max="{{ d.progress.total }}" value="{{ d.progress.done }}" aria-label="Subtasks done">{{ d.progress.percent }}%</progress>
+    {% endif %}
+    <a class="btn sm" href="/tasks/new?kind=once&amp;parent={{ t.id }}">Add subtask</a>
+  </div>
+  {% if d.subtasks %}
+  <ul class="plan-list subtask-list">
+    {% for sub in d.subtasks %}
+    <li class="plan-item{{ ' is-overdue' if sub.overdue }}">
+      <a class="plan-ref" href="/tasks/{{ sub.task.id }}">{{ sub.ref }}</a>
+      <span class="plan-title" title="{{ sub.task.title }}">{{ sub.task.title }}</span>
+      <span class="prio prio-{{ sub.task.priority }}">{{ sub.task.priority|priority_label }}</span>
+      <span class="due{{ ' overdue' if sub.overdue }}"{% if sub.task.due_at %} title="{{ 'Overdue' if sub.overdue else 'Due' }}"{% endif %}>{% if sub.task.due_at %}{{ sub.task.due_at|due_label }}{% endif %}</span>
+      <span class="plan-status s-{{ sub.task.status }}">{{ sub.task.status|status_label }}</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="hint">No subtasks. Break the work down and hand the parts to different agents.</p>
+  {% endif %}
+</section>

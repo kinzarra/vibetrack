@@ -1,0 +1,35 @@
+{% from "macros.html" import badge, strip, switch, run_button, time with context %}
+<div id="recurring" hx-get="/partials/recurring{{ filter_qs }}{{ '&' if filter_qs else '?' }}v={{ v }}" hx-trigger="every 5s" hx-swap="outerHTML"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %}>
+{% if rows %}
+<table class="grid">
+  <thead>
+    <tr>
+      <th class="c-id" scope="col">ID</th>
+      <th scope="col">Task</th>
+      <th class="c-sched" scope="col">Schedule</th>
+      <th class="c-next" scope="col">Next run</th>
+      <th class="c-last" scope="col">Last run</th>
+      <th class="c-sw" scope="col">Enabled</th>
+      <th class="c-act" scope="col"><span class="sr">Actions</span></th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for row in rows %}{% include "partials/recurring_row.html" %}{% endfor %}
+  </tbody>
+</table>
+{% elif project %}
+<div class="empty">
+  <p>{{ project.key }} has no recurring tasks yet.</p>
+  <a class="btn primary" href="/tasks/new?kind=recurring&project={{ project.key }}">New recurring task</a>
+</div>
+{% else %}
+<div class="empty">
+  <p>A recurring task is a prompt that Claude runs in your repository on a schedule, for example a dependency check every weekday at 09:00.</p>
+  {% if has_projects %}
+  <a class="btn primary" href="/tasks/new?kind=recurring">New recurring task</a>
+  {% else %}
+  <p>Tasks belong to a project, which is one or more folders on this Mac. <a href="/projects/new">Create a project</a> first.</p>
+  {% endif %}
+</div>
+{% endif %}
+</div>
