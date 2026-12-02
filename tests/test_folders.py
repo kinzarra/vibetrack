@@ -247,3 +247,46 @@ def test_pick_prefills_name_and_key_only_when_empty(client, fake_home):
     assert 'id="f-name"' not in second
     card = client.get("/partials/repo-pick", params={"path": str(repo), "target": "3"}).text
     assert 'id="addrepo-3"' in card and f'value="{repo}"' in card
+
+
+def test_vibetrack_own_folder_is_listed_last_and_named(client, fake_home, monkeypatch):
+    own = make_repo(fake_home / "aaa-vibetrack")
+    make_repo(fake_home / "code" / "site")
+    monkeypatch.setattr(folders, "own_folder", lambda: str(own.resolve()))
+    found = client.get("/partials/picker/found").text
+    assert found.index(">site<") < found.index(">aaa-vibetrack<")  # shallowest first would put it on top
+    assert "VibeTrack itself, not your project" in found
+
+
+def test_a_click_on_the_drop_area_asks_the_mac_for_a_folder(client, fake_home, monkeypatch):
+    token = client.app.state.token
+    assert client.post("/folders/choose").status_code == 403  # no token
+    monkeypatch.setattr(folders, "choose", lambda: "/Users/me/site")
+    assert client.post("/folders/choose", headers={"X-VT-Token": token}).json() == {"path": "/Users/me/site"}
+    monkeypatch.setattr(folders, "choose", lambda: None)  # cancelled
+    assert client.post("/folders/choose", headers={"X-VT-Token": token}).json() == {"path": None}
+
+    def none():
+        raise folders.NoDialog
+
+    monkeypatch.setattr(folders, "choose", none)  # not a Mac: the page falls back to the folder browser
+    assert client.post("/folders/choose", headers={"X-VT-Token": token}).json() == {"unavailable": True}
+    assert "Click to choose a folder" in client.get("/projects/new").text
+
+
+def test_the_folder_dialog_reads_the_answer(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(sys, "platform", "darwin")
+    answers = iter([
+        subprocess.CompletedProcess([], 0, "/Users/me/site/\n", ""),
+        subprocess.CompletedProcess([], 1, "", "execution error: User canceled. (-128)"),
+        subprocess.CompletedProcess([], 1, "", "no window server"),
+    ])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: next(answers))
+    assert folders.choose() == "/Users/me/site"
+    assert folders.choose() is None
+    with pytest.raises(folders.NoDialog):
+        folders.choose()
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(folders.NoDialog):
+        folders.choose()

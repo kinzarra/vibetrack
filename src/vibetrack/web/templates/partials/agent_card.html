@@ -4,23 +4,12 @@
   <header class="pcard-head">
     {{ face(a|agent_face, "xl") }}
     <div class="project-identity">
-      <h2 id="aname-{{ a.id }}">{{ a.name }}{% if a.is_default %} <span class="acard-default">Default</span>{% endif %}</h2>
-      <span class="acard-role{{ ' is-empty' if not a.role }}">{{ a.role or "No role" }}</span>
+      <h2 id="aname-{{ a.id }}">{{ a.name }}</h2>
+      <span class="acard-role{{ ' is-empty' if not a.role }}">{{ a.role or "General agent" }}{% if a.is_default %} <span class="acard-default" title="Receives tasks when no other assignee is selected">Default</span>{% endif %}</span>
     </div>
     <a class="btn sm project-edit-toggle" href="/agents/{{ a.id }}/edit" aria-label="Edit agent {{ a.name }}">Edit</a>
   </header>
 
-  <div class="pstats acard-stats">
-    <a class="pstat st-in_progress" href="/tasks"><strong>{{ c.open }}</strong><span>Open task{{ "" if c.open == 1 else "s" }}</span></a>
-    <span class="pstat st-recurring" title="Runs started in the last 7 days"><strong>{{ c.week }}</strong><span>Run{{ "" if c.week == 1 else "s" }} this week</span></span>
-  </div>
-
-  <div class="acard-config" aria-label="Agent settings">
-    <span class="acard-model" title="Model">{{ a.model or "Default model" }}</span>
-    {% if a.effort %}<span title="Reasoning effort">{{ a.effort }} effort</span>{% endif %}
-    <span title="Access mode">{{ a.permission_mode|mode_label }}</span>
-    {% if a.use_browser %}<span>{{ globe() }} Browser</span>{% endif %}
-  </div>
   <div class="acard-availability">
     {% if c.working %}
     <span class="pcard-live" title="{{ c.working|length }} run{{ '' if c.working|length == 1 else 's' }} of this agent now">
@@ -28,26 +17,47 @@
     </span>
     {% endif %}
     {% if not c.working %}<span class="acard-idle">Available</span>{% endif %}
-    <span title="Maximum simultaneous runs">{{ c.working|length }} / {{ a.max_parallel }} slots</span>
+    <span>{{ c.working|length }} of {{ a.max_parallel }} running</span>
   </div>
+
+  <div class="pstats acard-stats">
+    <span class="pstat st-in_progress"><strong>{{ c.open }}</strong><span>Open task{{ "" if c.open == 1 else "s" }}</span></span>
+    <span class="pstat st-recurring" title="Runs started in the last 7 days"><strong>{{ c.week }}</strong><span>Run{{ "" if c.week == 1 else "s" }} this week</span></span>
+  </div>
+
+  <div class="acard-work">
+    {% if c.working %}
+      {% set r = c.working[0] %}
+      <span class="acard-work-label">Working on</span>
+      <a href="/runs/{{ r.id }}">{{ r.title }}</a>
+    {% elif c.recent %}
+      {% set item = c.recent[0] %}
+      <span class="acard-work-label">Last activity · {{ time(item.run.started_at or item.run.queued_at) }}</span>
+      <a href="/runs/{{ item.run.id }}"><span class="acard-work-ref">{{ item.ref }}</span> {{ item.run.title }}</a>
+    {% else %}
+      <span class="acard-work-label">Recent activity</span>
+      <span class="acard-work-empty">Ready for a first task</span>
+    {% endif %}
+  </div>
+
+  <dl class="acard-settings" aria-label="Agent settings">
+    <div><dt>Model</dt><dd{% if a.model == "auto" %} title="VibeTrack chooses a model for each task based on complexity and usage limits"{% endif %}>{{ "Automatic selection" if a.model == "auto" else (a.model or "Claude default") }}</dd></div>
+    <div><dt>Permissions</dt><dd{% if a.permission_mode == "auto" %} title="Works without asking; Claude Code checks risky actions"{% endif %}>{{ "Auto · safety checks" if a.permission_mode == "auto" else a.permission_mode|mode_label }}</dd></div>
+    {% if a.use_browser %}<div><dt>Browser</dt><dd>{{ globe() }} Chrome</dd></div>{% endif %}
+  </dl>
 
   <footer class="pcard-foot">
     <a class="btn primary" href="/tasks/new?kind=once&amp;agent={{ a.id }}" aria-label="New task with {{ a.name }}">{{ plus() }} New task</a>
     <div class="acard-details">
     <button class="acard-details-trigger" type="button" popovertarget="adetails-{{ a.id }}">
       <span>Details</span>
-      {% if c.recent %}
-      <span class="acard-activity">
-        {{ strip(c.recent|map(attribute="run")|list|reverse|list) }}
-      </span>
-      {% endif %}
     </button>
     <div class="acard-detail-body" id="adetails-{{ a.id }}" popover aria-labelledby="adetails-heading-{{ a.id }}">
       <h3 class="acard-panel-heading" id="adetails-heading-{{ a.id }}">{{ a.name }}</h3>
       <ul class="acard-chips" aria-label="Run settings">
-        <li class="tag{{ ' is-quiet' if not a.model }}" title="{{ a.model or 'default model' }}">{{ a.model or "default model" }}</li>
+        <li class="tag{{ ' is-quiet' if not a.model }}">Model: {{ "Automatic selection" if a.model == "auto" else (a.model or "Claude default") }}</li>
         {% if a.effort %}<li class="tag tag-5">effort {{ a.effort }}</li>{% endif %}
-        <li class="tag tag-{{ {'auto': 4, 'acceptEdits': 2, 'default': 3}.get(a.permission_mode, 0) }}">{{ a.permission_mode|mode_label }}</li>
+        <li class="tag tag-{{ {'auto': 4, 'acceptEdits': 2, 'default': 3}.get(a.permission_mode, 0) }}">Permissions: {{ "Auto · safety checks" if a.permission_mode == "auto" else a.permission_mode|mode_label }}</li>
         {% if a.use_browser %}<li class="tag tag-1 acard-browser">{{ globe() }} Browser (Chrome)</li>{% endif %}
         {% for s in c.tools %}<li class="tag is-tool{{ ' is-connector' if s.connector }}">{{ s.label }}</li>{% endfor %}
       </ul>

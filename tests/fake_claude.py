@@ -83,6 +83,14 @@ if os.environ.get("FAKE_CLAUDE_LIMIT"):
     print(json.dumps({"type": "result", "subtype": "success", "is_error": True,
                       "result": os.environ["FAKE_CLAUDE_LIMIT"]}), flush=True)
     sys.exit(1)
+if "[deploy-check]" in prompt and os.environ.get("FAKE_CLAUDE_VERIFIED"):
+    # the look at the live system after a deploy: an account and the verdict line (deploys.py)
+    if os.environ.get("FAKE_CLAUDE_PROMPT"):
+        Path(os.environ["FAKE_CLAUDE_PROMPT"]).write_text(prompt)
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.01,
+                      "result": "I opened the live page and looked at the new section.\n\n"
+                                f"VERIFIED: {os.environ['FAKE_CLAUDE_VERIFIED']}\n\nRESULT: DONE"}), flush=True)
+    sys.exit(0)
 if "FAIL" in prompt:
     print("boom: something went wrong", flush=True)
     sys.exit(1)
@@ -98,4 +106,6 @@ print(json.dumps({
         else f"done: {prompt.strip()}"
     ),
     "total_cost_usd": 0.01,
+    # what the run was refused, as the real `claude` reports it (a JSON list in FAKE_CLAUDE_DENIALS)
+    "permission_denials": json.loads(os.environ.get("FAKE_CLAUDE_DENIALS") or "[]"),
 }), flush=True)

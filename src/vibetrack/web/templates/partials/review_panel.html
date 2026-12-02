@@ -3,6 +3,7 @@
 {% set t = d.task %}
 {% set rv = d.review %}
 {% set needs_you = rv.state in ("blocked", "failed", "timeout") %}
+{% set unmerged = rv.unmerged if rv.unmerged is defined else False %}
 <section id="review" class="review-panel{{ (' st-' ~ rv.state) if rv.state }}" aria-labelledby="h-review">
   <header class="review-head">
     <div class="review-title">
@@ -10,6 +11,7 @@
       {% if rv.state %}{% if rv.run %}<a class="plain" href="/runs/{{ rv.run.id }}" aria-label="Run {{ rv.run.id }}: {{ rv.state|run_label }}">{{ badge(rv.state) }}</a>{% else %}{{ badge(rv.state) }}{% endif %}{% endif %}
       {% if rv.who %}<span class="review-who">{{ face(rv.who, "sm") }}{{ rv.who.name }}{% if rv.at %} <span class="muted">· {{ time(rv.at) }}</span>{% endif %}</span>{% endif %}
     </div>
+    {% if not unmerged %}
     <form class="inline" method="post" action="/tasks/{{ t.id }}/review">
       <input type="hidden" name="_token" value="{{ token }}">
       <input type="hidden" name="next" value="/tasks/{{ t.id }}">
@@ -19,10 +21,12 @@
         Approve
       </button>
     </form>
+    {% endif %}
   </header>
-  {% if d.reviewer %}<p class="review-reviewer muted">Reviewer: <strong>{{ d.reviewer.name }}</strong>{% if d.reviewer.kind == "agent" %} (agent){% if d.active %}: reviewing now{% endif %}{% endif %}</p>{% endif %}
+  {% if d.reviewer and not unmerged %}<p class="review-reviewer muted">Reviewer: <strong>{{ d.reviewer.name }}</strong>{% if d.reviewer.kind == "agent" %} (agent){% if d.active %}: reviewing now{% endif %}{% endif %}</p>{% endif %}
   <p class="review-lead">
-    {%- if rv.state == "blocked" %}The agent could not finish and needs you. Read why, then request changes so it can continue, or close the task.
+    {%- if unmerged %}Closed, but its changes were never merged. Accept puts them in the merge queue (the task stays Done); Discard throws them away.
+    {%- elif rv.state == "blocked" %}The agent could not finish and needs you. Read why, then request changes so it can continue, or close the task.
     {%- elif rv.state in ("failed", "timeout") %}The run {{ "timed out" if rv.state == "timeout" else "failed" }}. Check what happened, then request changes to send the assignee back to work, or close the task.
     {%- else %}The agent finished. Check the result, then approve the task or request changes with a reply.
     {%- endif %}</p>

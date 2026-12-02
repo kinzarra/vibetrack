@@ -10,7 +10,8 @@ pull request itself.
 Both providers have one small interface (`Provider`): who the token belongs
 to, the default branch, find / open / close a pull request, `view` it (state,
 merge sha, checks, review, feedback), whether a feedback author is trusted,
-and the tail of a failed check's log.
+the tail of a failed check's log, and what ran for a merged commit on the
+base branch (`commit_runs`, see deploys.py).
 
 The token: sent only in the `Authorization` header, only to the host it was
 saved for (a redirect is followed without it, as GitHub's log downloads
@@ -42,6 +43,12 @@ KNOWN_HOSTS = {"github.com": "github", "gitlab.com": "gitlab"}
 GITHUB_TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 GITLAB_DEVELOPER = 30  # access level Developer; Maintainer 40, Owner 50
 FAILED_CONCLUSIONS = ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR")
+# After the merge a cancelled workflow run is not a failure: with `concurrency`
+# the host cancels the older run when a newer push starts one (deploys.py).
+RUN_FAILED_CONCLUSIONS = tuple(c for c in FAILED_CONCLUSIONS if c != "CANCELLED")
+# GitLab pipelines after the merge that have not deployed and will not by
+# themselves: a manual job, a delayed start, a resource another pipeline holds.
+GITLAB_HELD = ("manual", "scheduled", "waiting_for_resource")
 HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?")
 SCP_URL = re.compile(r"^(?:[\w.-]+@)?(?P<host>[A-Za-z0-9.-]+):(?!//)(?P<path>.+)$")
 
@@ -76,6 +83,22 @@ class Check:
     name: str
     state: str  # "pending", "passing" or "failing"
     ref: str = ""  # what `failed_log` needs (a job id)
+
+
+@dataclass(frozen=True)
+class Pipeline:
+    """One thing the host ran for a commit on a branch: a GitHub Actions
+    workflow run or a GitLab pipeline. `failed` names its failed jobs (their
+    `ref` opens the log, see `failed_log`); `at` is when it last changed, as
+    the host wrote it; `status` is the host's own word for it."""
+    name: str
+    # "pending", "passing", "failing", "cancelled" (the host stopped it, most
+    # often for a newer run) or "held" (GitLab: waits for a manual step)
+    state: str
+    url: str = ""
+    at: str = ""
+    failed: tuple[Check, ...] = ()
+    status: str = ""
 
 
 @dataclass
@@ -262,6 +285,8 @@ class Provider:
 
     def close(self, slug: str, number: int, comment: str) -> None: ...
 
+    def commit_runs(self, slug: str, sha: str, branch: str) -> list[Pipeline]: ...  # what ran for a pushed commit
+
 
 class GitHub(Provider):
     kind = "github"
@@ -297,13 +322,35 @@ class GitHub(Provider):
             elif conclusion not in FAILED_CONCLUSIONS:
                 found.append(Check(name, "passing"))
             else:
-                jobs = self.client.json("GET", f"/repos/{slug}/actions/runs/{int(run['id'])}/jobs",
-                                        query={"filter": "latest", "per_page": 100}) or {}
-                failed = [job for job in jobs.get("jobs") or []
-                          if (job.get("conclusion") or "").upper() in FAILED_CONCLUSIONS]
-                found.extend(Check(f"{name} / {job.get('name') or 'job'}", "failing", str(job["id"])) for job in failed)
+                failed = self.failed_jobs(slug, run["id"], name)
+                found.extend(failed)
                 if not failed:
                     found.append(Check(name, "failing"))
+        return found
+
+    def failed_jobs(self, slug: str, run_id: int, name: str) -> list[Check]:
+        """The failed jobs of a finished Actions run (one check per job; its id opens the log)."""
+        jobs = self.client.json("GET", f"/repos/{slug}/actions/runs/{int(run_id)}/jobs",
+                                query={"filter": "latest", "per_page": 100}) or {}
+        return [Check(f"{name} / {job.get('name') or 'job'}", "failing", str(job["id"]))
+                for job in jobs.get("jobs") or [] if (job.get("conclusion") or "").upper() in FAILED_CONCLUSIONS]
+
+    def commit_runs(self, slug: str, sha: str, branch: str) -> list[Pipeline]:
+        """Every workflow run GitHub Actions started for a push of `sha` to `branch`."""
+        query = {"head_sha": sha, "event": "push", "per_page": 100, **({"branch": branch} if branch else {})}
+        data = self.client.json("GET", f"/repos/{slug}/actions/runs", query=query) or {}
+        found = []
+        for run in data.get("workflow_runs") or []:
+            if run.get("head_sha") not in (None, sha):
+                continue
+            status, conclusion = (run.get("status") or "").upper(), (run.get("conclusion") or "").upper()
+            name = str(run.get("name") or "workflow")
+            state = ("pending" if status != "COMPLETED" else
+                     "cancelled" if conclusion == "CANCELLED" else
+                     "failing" if conclusion in RUN_FAILED_CONCLUSIONS else "passing")
+            failed = tuple(self.failed_jobs(slug, run["id"], name)) if state == "failing" and run.get("id") else ()
+            found.append(Pipeline(name, state, str(run.get("html_url") or ""), str(run.get("updated_at") or ""),
+                                  failed, (conclusion or status).lower()))
         return found
 
     def view(self, slug: str, number: int) -> View:
@@ -408,23 +455,45 @@ class GitLab(Provider):
                                  "description": body, "remove_source_branch": True})
         return Opened(int(made["iid"]), str(made.get("web_url") or ""))
 
+    def pipeline_failures(self, slug: str, pipeline_id: int) -> list[Check]:
+        """The failed jobs of a pipeline that may not fail (one check per job; its id opens the log)."""
+        jobs = self.client.json("GET", self.project(slug) + f"/pipelines/{int(pipeline_id)}/jobs",
+                                query={"scope[]": "failed", "per_page": 100}) or []
+        return [Check(str(j.get("name") or "job"), "failing", str(j.get("id") or "")) for j in jobs
+                if not j.get("allow_failure")]
+
+    def commit_runs(self, slug: str, sha: str, branch: str) -> list[Pipeline]:
+        """Every pipeline GitLab ran for a push of `sha` to `branch`: not the
+        scheduled, API, trigger or merge request pipelines of the same commit,
+        which are not the deploy of the merge."""
+        found = []
+        query = {"sha": sha, "source": "push", "per_page": 100, **({"ref": branch} if branch else {})}
+        for pipe in self.client.json("GET", self.project(slug) + "/pipelines", query=query) or []:
+            status = (pipe.get("status") or "").lower()
+            state = ("passing" if status in ("success", "skipped") else
+                     "failing" if status == "failed" else
+                     "cancelled" if status == "canceled" else
+                     "held" if status in GITLAB_HELD else "pending")
+            failed = ()
+            if status == "failed" and pipe.get("id"):
+                failed = tuple(self.pipeline_failures(slug, pipe["id"]))
+            found.append(Pipeline(f"pipeline {pipe.get('id') or ''}".strip(), state, str(pipe.get("web_url") or ""),
+                                  str(pipe.get("updated_at") or ""), failed, status))
+        return found
+
     def view(self, slug: str, number: int) -> View:
         where = self.project(slug) + f"/merge_requests/{int(number)}"
         mr = self.client.json("GET", where) or {}
         raw_state = mr.get("state") or ""
         state = "merged" if raw_state == "merged" else "closed" if raw_state in ("closed", "locked") else "open"
         view = View(int(mr.get("iid") or number), str(mr.get("web_url") or ""), state, str(mr.get("sha") or ""),
-                    (mr.get("squash_commit_sha") or mr.get("merge_commit_sha")) if state == "merged" else None)
+                    merged_as(mr) if state == "merged" else None)
         if state != "open":
             return view
         pipeline = mr.get("head_pipeline") or mr.get("pipeline") or {}
         status = (pipeline.get("status") or "").lower()
         if status == "failed" and pipeline.get("id"):
-            jobs = self.client.json("GET", self.project(slug) + f"/pipelines/{int(pipeline['id'])}/jobs",
-                                    query={"scope[]": "failed", "per_page": 100}) or []
-            view.checks = [Check(str(j.get("name") or "job"), "failing", str(j.get("id") or "")) for j in jobs
-                           if not j.get("allow_failure")]
-            view.checks = view.checks or [Check("pipeline", "failing")]
+            view.checks = self.pipeline_failures(slug, pipeline["id"]) or [Check("pipeline", "failing")]
         elif status:
             word = "passing" if status in ("success", "skipped", "manual") else (
                 "failing" if status == "canceled" else "pending")
@@ -473,6 +542,14 @@ class GitLab(Provider):
         where = self.project(slug) + f"/merge_requests/{int(number)}"
         self.client.json("POST", where + "/notes", {"body": comment})
         self.client.json("PUT", where, {"state_event": "close"})
+
+
+def merged_as(mr: dict) -> str | None:
+    """The commit a merged GitLab merge request put on the target branch, the
+    one the push pipeline runs for: the merge commit; without one (a
+    fast-forward merge) the squash commit; without that either (a plain
+    fast-forward) the merge request's own head."""
+    return mr.get("merge_commit_sha") or mr.get("squash_commit_sha") or mr.get("sha") or None
 
 
 PROVIDERS = {"github": GitHub, "gitlab": GitLab}

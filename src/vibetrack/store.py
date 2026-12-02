@@ -9,7 +9,9 @@ import re
 from datetime import date, datetime, time
 from pathlib import Path
 
-from vibetrack import access, actors, agents, attachments, db, folders, logos, paths, reviews, schedule, worktree
+from vibetrack import (
+    access, actors, agents, attachments, db, folders, logos, paths, reviews, schedule, trust, worktree,
+)
 
 TITLE_MAX = 200
 PROMPT_MAX = 20000
@@ -30,6 +32,9 @@ KEY_RE = re.compile(r"[A-Z0-9]{2,8}")
 STATUSES = ("backlog", "todo", "in_progress", "blocked", "review", "done", "canceled")
 BLOCKED_REASON_MAX = 2000
 BUSY = "The agent is working; send when it finishes."
+# what the agent hears when the owner allows the actions its last run was refused
+ALLOWED_REPLY = ("I allowed the actions your last run was refused: they are in this project's trusted "
+                 "actions now. Try them again and continue the task.")
 TASK_FIELDS = (
     "project_id", "repo_id", "repo_only", "title", "prompt", "schedule",
     "model", "allowed_tools", "timeout_sec", "max_budget_usd", "permission_mode",
@@ -62,6 +67,13 @@ class Invalid(ValueError):
 
 class NotFound(Invalid):
     """The object does not exist."""
+
+
+class Queued(Invalid):
+    """A person closed a task whose changes were never merged, and they went
+    to the merge queue instead (see `runchanges.before_done`): the status did
+    not change to Done. The message says so; a caller that does not know this
+    case shows it like any refusal."""
 
 
 class KeyTaken(Invalid):
@@ -227,6 +239,78 @@ def set_project_brief(conn, project_id: int, brief: str | None) -> None:
     conn.execute("UPDATE projects SET brief = ? WHERE id = ?", (clean_brief(brief), project_id))
 
 
+def set_project_trust(conn, project_id: int, text: str | None) -> None:
+    """What the project's agents may do without asking, in the owner's words
+    (see trust.py). Empty clears it."""
+    get_project(conn, project_id)
+    try:
+        text = trust.clean(text)
+    except ValueError as exc:
+        raise Invalid(str(exc), "trust") from None
+    conn.execute("UPDATE projects SET trust = ? WHERE id = ?", (text, project_id))
+
+
+def refusal_limit(conn, task, run) -> dict | None:
+    """Why trusted actions cannot let through what `run` was refused: `why`,
+    a sentence for a person, and `settings`, true when the agent's or the
+    task's access settings are the place to change it; None when they can. They are a rule of the
+    safety check of the Auto mode: a run in Edits only or Locked was refused by
+    its access settings, and a planning run or the check after a deploy only
+    reads, whatever the project trusts. The mode is worked out as the run
+    got it: the run's agent and the task, then its purpose (runs keep no mode)."""
+    from vibetrack import deploys, plans  # both build on store
+
+    purpose = agents.field(run, "purpose")
+    if purpose == plans.PURPOSE:
+        return {"settings": False, "why": "This was the epic's planning run: the Product Owner only reads and runs "
+                "Locked, whatever the project trusts. Do these actions in a subtask instead."}
+    if purpose == deploys.PURPOSE:
+        return {"settings": False, "why": "This was the look at the live system after a deploy: it only reads "
+                "and runs Locked, whatever the project trusts."}
+    mode = agents.resolve(conn, task, agents.field(run, "agent_id"))["permission_mode"]
+    if mode == "auto":
+        return None
+    label = dict((key, name) for key, name, _ in access.MODES).get(mode, "Locked")
+    return {"settings": True, "why": f"The agent's access settings refused this, not the safety check: the run "
+            f"worked in {label}, where only the tools allowed for the agent or the task may run, and trusted "
+            "actions apply only in Auto. To let it, allow the tool or choose Auto on the agent's page (Agents) "
+            "or in Edit task."}
+
+
+def allow_refused(conn, run_id: int, actor_id: int | None = None) -> int | None:
+    """A person read what a run was refused and allows it for the project: the
+    actions are added to the project's trusted text (secrets hidden, see
+    trust.mask). A task waiting in Blocked also goes back to its agent with a
+    note to try again; returns that run. A run that trusted actions cannot
+    help (`refusal_limit`) is refused: the text would change nothing for it."""
+    with db.tx(conn):
+        run = conn.execute("SELECT id, task_id, refused, purpose, agent_id FROM runs WHERE id = ?",
+                           (run_id,)).fetchone()
+        if run is None:
+            raise NotFound(f"no run {run_id}")
+        lines = trust.loads(run["refused"])
+        if not lines:
+            raise Invalid("This run was refused nothing.")
+        task = get_task(conn, run["task_id"])
+        limit = refusal_limit(conn, task, run)
+        if limit is not None:
+            raise Invalid(limit["why"])
+        project = get_project(conn, task["project_id"])
+        text = trust.rule_for(project["trust"], lines)
+        if len(text) > trust.TRUST_MAX:
+            raise Invalid("The project's trusted actions would get too long. Shorten the text in the "
+                          "project's settings, then allow again.", "trust")
+        try:
+            text = trust.clean(text)
+        except ValueError as exc:
+            raise Invalid(f"The project's trusted actions cannot be saved: {exc}. Fix the text in the "
+                          "project's settings, then allow again.", "trust") from None
+        conn.execute("UPDATE projects SET trust = ? WHERE id = ?", (text, project["id"]))
+        if task["kind"] == "once" and task["status"] == "blocked":
+            return reply_to_agent(conn, task, ALLOWED_REPLY, actor_id)
+    return None
+
+
 def update_project(conn, project_id: int, name: str) -> None:
     get_project(conn, project_id)
     conn.execute("UPDATE projects SET name = ? WHERE id = ?", (clean_name(name), project_id))
@@ -284,6 +368,7 @@ def set_project_merge(conn, project_id: int, check_command: str | None, auto_mer
 
 
 DELIVERIES = ("local", "pr")
+VERIFY_HOW_MAX = 2000  # the owner's "How to check" after a deploy (deploys.py)
 SUBTASK_DELIVERY = "a subtask has no delivery of its own: it goes the way of its epic"
 BRANCH_MAX = 200
 BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]+")
@@ -300,16 +385,29 @@ def clean_branch(value) -> str | None:
     return name
 
 
-def set_project_delivery(conn, project_id: int, delivery: str, pr_base=None) -> None:
+def set_project_delivery(conn, project_id: int, delivery: str, pr_base=None, verify=None,
+                         verify_how: str | None = None) -> None:
     """How the project's finished work leaves VibeTrack (see delivery.py):
     `local` merges it into the person's working copy through the merge queue,
     `pr` pushes the run's branch and opens a pull request. `pr_base` is the
-    branch pull requests go to; empty means the remote's default branch."""
+    branch pull requests go to; empty means the remote's default branch.
+    `verify` (None: as it is) asks for one look at the live system after a
+    merged pull request is deployed, with `verify_how`, the owner's words on
+    how to check (see deploys.py)."""
     get_project(conn, project_id)
     if delivery not in DELIVERIES:
         raise Invalid("delivery is 'local' (merge here) or 'pr' (open a pull request)", "delivery")
-    conn.execute("UPDATE projects SET delivery = ?, pr_base = ? WHERE id = ?",
-                 (delivery, clean_branch(pr_base), project_id))
+    base = clean_branch(pr_base)
+    how = None
+    if verify is not None:
+        how = (verify_how or "").replace("\r\n", "\n").replace("\r", "\n").strip() or None
+        if how is not None and len(how) > VERIFY_HOW_MAX:
+            raise Invalid(f"\"How to check\" is longer than {VERIFY_HOW_MAX} characters ({len(how)})", "verify_how")
+    with db.tx(conn):
+        conn.execute("UPDATE projects SET delivery = ?, pr_base = ? WHERE id = ?", (delivery, base, project_id))
+        if verify is not None:
+            on = 1 if str(verify).lower() in ("1", "on", "true", "yes") else 0
+            conn.execute("UPDATE projects SET verify_deploy = ?, verify_how = ? WHERE id = ?", (on, how, project_id))
 
 
 def add_repo(conn, project_id: int, path: str, label: str | None = None) -> int:
@@ -861,9 +959,23 @@ def block_task(conn, task_id: int, session_id: str | None, reason: str, actor_id
         add_comment(conn, task_id, reason, actor_id, session_id)
 
 
+def guard_done(conn, task_id: int, status: str) -> None:
+    """A person closes a task: work its run left on a branch must not be
+    stranded without a word (`runchanges.before_done`: queued as Accept for a
+    subtask of a pull request epic, refused otherwise). Git is read, so call
+    it before the transaction. Raises Queued or Invalid."""
+    if status != "done":
+        return
+    from vibetrack import runchanges  # runchanges builds on this module
+    said = runchanges.before_done(conn, task_id)
+    if said:
+        raise Queued(said)
+
+
 def move_task(conn, task_id: int, from_status: str, status: str) -> int | None:
     """A person drags a card. Into In progress it also starts the task's
     agent at once (see `start_work`). Returns the run started, if any."""
+    guard_done(conn, task_id, status)
     with db.tx(conn):
         task = get_task(conn, task_id)
         # Out of the queue (To do -> Backlog) is always allowed: a run that
@@ -886,6 +998,7 @@ def change_status(conn, task_id: int, status: str) -> int | None:
     """A person picks a status on the task page: like `move_task`, without
     the board's check that the card is still where it was seen. Returns the
     run started, if any."""
+    guard_done(conn, task_id, status)
     with db.tx(conn):
         task = get_task(conn, task_id)
         if status == "in_progress" and task["kind"] == "once" and task["status"] != "in_progress":
@@ -1188,16 +1301,20 @@ def send_to_agent(conn, task_id: int, body: str, actor_id: int | None = None) ->
     `actor_id` is who wrote the reply. Returns the run."""
     body = clean_comment(body)
     with db.tx(conn):
-        task = get_task(conn, task_id)
-        # who wrote the reply: the logged-in user's person, else the board's owner
-        writer = actors.get(conn, actor_id) if actor_id is not None else None
-        writer = writer or actors.get(conn, actors.owner_id(conn))
-        run_id = queue_reply(conn, task, body)
-        conn.execute(
-            "INSERT INTO comments (task_id, actor_id, author, body, created_at, sent_run_id) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (task_id, writer["id"], writer["name"], body, db.now(), run_id),
-        )
+        return reply_to_agent(conn, get_task(conn, task_id), body, actor_id)
+
+
+def reply_to_agent(conn, task, body: str, actor_id: int | None) -> int:
+    """`send_to_agent` for a caller that is in a transaction already."""
+    # who wrote the reply: the logged-in user's person, else the board's owner
+    writer = actors.get(conn, actor_id) if actor_id is not None else None
+    writer = writer or actors.get(conn, actors.owner_id(conn))
+    run_id = queue_reply(conn, task, body)
+    conn.execute(
+        "INSERT INTO comments (task_id, actor_id, author, body, created_at, sent_run_id) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (task["id"], writer["id"], writer["name"], body, db.now(), run_id),
+    )
     return run_id
 
 
@@ -1245,22 +1362,36 @@ def review_message(conn, row) -> str:
     return row["body"][:MESSAGE_MAX]
 
 
+def write_review(conn, task, verdict: str, text: str, actor, run_id: int | None = None) -> int:
+    """The `reviews` row of a verdict, and nothing else. Returns its id."""
+    return conn.execute(
+        "INSERT INTO reviews (task_id, run_id, reviewer_id, reviewer_name, verdict, body, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (task["id"], run_id, actor["id"] if actor is not None else None,
+         actor["name"] if actor is not None else None, verdict, text or None, db.now()),
+    ).lastrowid
+
+
 def record_review(conn, task, verdict: str, text: str, actor, run_id: int | None = None) -> int:
     """Write the verdict and apply it; the one place both a person's and an
     agent's verdict go through. Approve closes the task (Done); request
     changes sends the text back to the assignee: an agent gets a run that
     carries it (when the verdict comes from the reviewer's own run, once
     that run ends: see `settle_review_run`), a person gets the task back In
-    progress. Call it inside a transaction."""
+    progress. An agent reviewer's approve of a subtask of a pull request
+    epic whose work is not in the epic's branch yet puts that work in the
+    merge queue instead, and the task closes once it lands
+    (`mergequeue.land_in_epic`; its review run is still active, and the queue
+    waits for it to end). Call it inside a transaction."""
+    from vibetrack import mergequeue  # mergequeue builds on this module
     task_id = task["id"]
-    review_id = conn.execute(
-        "INSERT INTO reviews (task_id, run_id, reviewer_id, reviewer_name, verdict, body, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (task_id, run_id, actor["id"] if actor is not None else None,
-         actor["name"] if actor is not None else None, verdict, text or None, db.now()),
-    ).lastrowid
+    review_id = write_review(conn, task, verdict, text, actor, run_id)
     if verdict == reviews.APPROVE:
-        set_status(conn, task_id, "done")
+        landing = mergequeue.epic_landing(conn, get_task(conn, task_id)) if run_id else None
+        if landing is not None:
+            mergequeue.land_in_epic(conn, task, landing)
+        else:
+            set_status(conn, task_id, "done")
         return review_id
     if actors.task_human(conn, task) is not None or has_active_run(conn, task_id):
         # a person works by hand; an agent's reply waits for the review run to end
@@ -1279,6 +1410,13 @@ def submit_review(conn, task_id: int, verdict: str, body: str | None = None, *,
     `reviews` row. `run_id` is the review run the agent gave it in. Returns
     the review's id."""
     verdict, text = check_verdict(verdict, body)
+    if verdict == reviews.APPROVE and not run_id:
+        person = review_actor(conn, get_task(conn, task_id), reviewer_id)  # checked before anything is queued
+        try:
+            guard_done(conn, task_id, "done")  # a person approves: the task would close
+        except Queued:
+            approved_into_queue(conn, task_id, text, person)
+            raise
     with db.tx(conn):
         task = get_task(conn, task_id)
         if task["kind"] != "once" or task["status"] != "review":
@@ -1292,6 +1430,19 @@ def submit_review(conn, task_id: int, verdict: str, body: str | None = None, *,
         if has_active_run(conn, task_id) and own is None:
             raise Invalid("An agent is working on this task. Wait for the run to finish or stop it.")
         return record_review(conn, task, verdict, text, actor, run_id)
+
+
+def approved_into_queue(conn, task_id: int, text: str, actor) -> None:
+    """A person approved, and the changes went to the merge queue instead of
+    the task closing (`guard_done` raised Queued): the approval is still
+    written as their verdict, without closing the task (it closes when the
+    work lands), and the note they wrote with it is kept as their comment
+    rather than lost."""
+    with db.tx(conn):
+        task = get_task(conn, task_id)
+        write_review(conn, task, reviews.APPROVE, "", actor)
+        if text:
+            add_comment(conn, task_id, text, actor["id"])
 
 
 def queue_review(conn, task) -> int | None:
@@ -1674,14 +1825,29 @@ def subtasks(conn, task_id: int) -> list:
 
 
 def open_dependencies(conn, task_id: int) -> list[str]:
-    """Refs of the tasks `task_id` waits for that are not closed yet."""
-    marks = ", ".join("?" * len(CLOSED_STATUSES))
+    """Refs of the tasks `task_id` waits for that are not closed yet, and of
+    those closed by hand whose changes never landed when they are subtasks of
+    a pull request epic (`landing_dependencies`)."""
     rows = conn.execute(
-        "SELECT t.id, t.number, p.key FROM task_deps d JOIN tasks t ON t.id = d.depends_on_id "
+        "SELECT t.id, t.number, t.status, p.key FROM task_deps d JOIN tasks t ON t.id = d.depends_on_id "
         "JOIN projects p ON p.id = t.project_id "
-        f"WHERE d.task_id = ? AND t.status NOT IN ({marks}) ORDER BY t.id", (task_id, *CLOSED_STATUSES),
+        "WHERE d.task_id = ? AND t.status != 'canceled' ORDER BY t.id", (task_id,),
     ).fetchall()
-    return [ref_text(r["key"], r["number"]) for r in rows]
+    landing = landing_dependencies(conn, [r["id"] for r in rows if r["status"] == "done"])
+    return [ref_text(r["key"], r["number"]) + (" (closed, not merged)" if r["id"] in landing else "")
+            for r in rows if r["status"] not in CLOSED_STATUSES or r["id"] in landing]
+
+
+def landing_dependencies(conn, done_ids: list[int]) -> set[int]:
+    """Of these Done tasks, the subtasks of a pull request epic whose changes
+    are not in the epic's branch (closed by hand, or accepted since and still
+    in the merge queue): a task that depends on one would start from a branch
+    without its work. A subtask that changed nothing counts as landed."""
+    if not done_ids:
+        return set()
+    from vibetrack import delivery, runchanges  # both build on this module
+    subtasks = [i for i in done_ids if delivery.is_subtask_of_unit(conn, get_task(conn, i))]
+    return set(runchanges.stranded(conn, subtasks))
 
 
 def check_dependencies(conn, task) -> None:
@@ -1690,7 +1856,9 @@ def check_dependencies(conn, task) -> None:
     if waiting:
         raise Invalid(
             f"{ref_of(conn, task['id'])} waits for {', '.join(waiting)}. Close "
-            f"{'it' if len(waiting) == 1 else 'them'} first, or remove the dependency.")
+            f"{'it' if len(waiting) == 1 else 'them'} first, or remove the dependency."
+            + (" A task closed but not merged needs Accept on its page first."
+               if any(w.endswith("(closed, not merged)") for w in waiting) else ""))
 
 
 # ----------------------------------------------------------------- agents
@@ -1896,6 +2064,8 @@ def delete_agent(conn, agent_id: int) -> None:
             "SELECT 1 FROM runs WHERE agent_id = ? AND status IN ('queued', 'running')", (agent_id,)
         ).fetchone():
             raise Invalid("this agent is running a task; wait for the run to finish")
+        # its runs lose `agent_id` with the row: the name stays for the Usage page
+        conn.execute("UPDATE runs SET deleted_agent = ? WHERE agent_id = ?", (agent["name"], agent_id))
         conn.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
         if agents.field(agent, "actor_id") is not None:
             # its tasks' assignee goes back to NULL (follow the project), like their agent_id

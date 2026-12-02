@@ -28,12 +28,26 @@
              autocomplete="off" spellcheck="false" aria-describedby="project-pr-base-hint">
       <p class="hint" id="project-pr-base-hint">The branch a {{ dv.word }} goes to. Leave blank for the repository's default branch.</p>
     </div>
+    <div class="merge-field">
+      <label class="guide-opt">
+        <input type="checkbox" name="verify_deploy" value="1"{% if dv.verify %} checked{% endif %}>
+        <span><strong>Check the result after it is deployed</strong>
+        <small>After a merged {{ dv.word }} is deployed, the task's agent looks at the live system once and says whether it works. It reads and looks (the code, web pages, the browser if the agent has it); it cannot run commands or change files. If it does not work, the task comes back to Review.</small></span>
+      </label>
+    </div>
+    <div class="merge-field">
+      <label for="project-verify-how">How to check <span>(optional)</span></label>
+      <textarea id="project-verify-how" name="verify_how" rows="3" maxlength="{{ dv.verify_max }}" aria-describedby="project-verify-how-hint"
+                placeholder="The live site is https://example.com. Open the page the task changed and see that it shows the change.">{{ dv.verify_how }}</textarea>
+      <p class="hint" id="project-verify-how-hint">In your own words: the address of the live system and what to look at.</p>
+    </div>
     <div class="merge-footer">
       <details class="project-setting-help">
         <summary>How a {{ dv.word }} works</summary>
         <p>When a task finishes, VibeTrack pushes its branch with your own git login and opens one {{ dv.word }} for it.</p>
         <p>An epic gets one {{ dv.word }} for all its subtasks, opened when the last one is in.</p>
         <p>You review and merge it on the host. VibeTrack notices the merge and closes the task.</p>
+        <p>After the merge VibeTrack watches what the host runs for the push of the merged commit (GitHub Actions, GitLab pipelines). When one of those fails (the deploy, or tests or lint: VibeTrack cannot tell), the task comes back to Review with the failed job and its log. A run the host cancelled for a newer one is no alarm.</p>
       </details>
       <button class="btn" type="submit" aria-label="Save delivery settings">Save</button>
     </div>

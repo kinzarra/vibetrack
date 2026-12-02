@@ -220,6 +220,35 @@ def task_scope(conn: sqlite3.Connection) -> None:
     add_column_if_missing(conn, "tasks", "repo_only", "INTEGER NOT NULL DEFAULT 0")
 
 
+def trusted_actions(conn: sqlite3.Connection) -> None:
+    """`projects.trust` and `runs.refused`: see the text of the migration
+    below. A no-op on a database that already has the columns."""
+    add_column_if_missing(conn, "projects", "trust", "TEXT")
+    add_column_if_missing(conn, "runs", "refused", "TEXT")
+
+
+def deploy_tracking(conn: sqlite3.Connection) -> None:
+    """Deploy tracking: see the text of the migration below. Every step is a
+    no-op on a database that already has it."""
+    add_column_if_missing(conn, "projects", "verify_deploy", "INTEGER NOT NULL DEFAULT 0")
+    add_column_if_missing(conn, "projects", "verify_how", "TEXT")
+    add_column_if_missing(conn, "pull_requests", "deploy_state",
+                          "TEXT CHECK (deploy_state IN ('waiting', 'running', 'deployed', 'failed', 'none', 'unknown'))")
+    add_column_if_missing(conn, "pull_requests", "deploy_started_at", "INTEGER")
+    add_column_if_missing(conn, "pull_requests", "deploy_finished_at", "INTEGER")
+    add_column_if_missing(conn, "pull_requests", "deploy_url", "TEXT")
+    add_column_if_missing(conn, "pull_requests", "deploy_error", "TEXT")
+    add_column_if_missing(conn, "pull_requests", "verify_run_id", "INTEGER REFERENCES runs(id) ON DELETE SET NULL")
+    add_column_if_missing(conn, "pull_requests", "verify_state",
+                          "TEXT CHECK (verify_state IN ('queued', 'yes', 'no', 'unsure', 'failed', 'stopped'))")
+
+
+def run_deleted_agent(conn: sqlite3.Connection) -> None:
+    """`runs.deleted_agent`: see the text of the migration below. A no-op on a
+    database that already has it."""
+    add_column_if_missing(conn, "runs", "deleted_agent", "TEXT")
+
+
 BLOCKED_STATUSES = "'backlog', 'todo', 'in_progress', 'blocked', 'review', 'done', 'canceled'"
 
 
@@ -1068,6 +1097,29 @@ MIGRATIONS = [
     # the run, so Review offered to merge a branch that was gone.
     Procedure("""Planning and review runs that ended keep no worktree, branch or base commit: theirs were removed
     with the run.""", read_only_run_branches),
+    # What the owner lets a project's agents do without asking, in their own
+    # words (`projects.trust`): every run gets it as a rule of Claude Code's
+    # safety check and as a note (see trust.py). `runs.refused` is what that
+    # check (or a missing allow rule) refused the run: a JSON list of readable
+    # lines, shown on a Blocked task with a button that adds them to the text.
+    Procedure("""Trusted actions: projects.trust (the owner's text for the safety check of a run) and
+    runs.refused (a JSON list of the actions the run was refused).""", trusted_actions),
+    # After a pull request is merged, what the host ran for the merge commit
+    # on the base branch (GitHub Actions runs, GitLab pipelines) is watched
+    # (see deploys.py): `deploy_state` waiting, running, deployed, failed, none
+    # (nothing ran) or unknown (gave up), with when it started and ended, the
+    # run's address and the failure text. A project may ask for one check of
+    # the live system after the deploy (`verify_deploy`, `verify_how` in the
+    # owner's words); `verify_run_id` and `verify_state` are that check's run
+    # and verdict, at most one per merged row.
+    Procedure("""Deploy tracking: projects.verify_deploy and projects.verify_how; pull_requests.deploy_state (waiting,
+    running, deployed, failed, none, unknown), deploy_started_at, deploy_finished_at, deploy_url, deploy_error,
+    verify_run_id and verify_state (queued, yes, no, unsure, failed, stopped).""", deploy_tracking),
+    # v35: a deleted agent takes `runs.agent_id` with it (ON DELETE SET NULL), and
+    # the Usage page then could not say whose runs they were. `runs.deleted_agent`
+    # keeps the name, written when the agent is deleted.
+    Procedure("""runs.deleted_agent: the name of the agent that ran it, written when that agent is deleted.""",
+              run_deleted_agent),
 ]
 
 

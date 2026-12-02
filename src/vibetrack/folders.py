@@ -9,6 +9,8 @@ home directory (`paths.user_home()`).
 
 import os
 import re
+import subprocess
+import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -116,6 +118,54 @@ def cached_scan() -> dict:
     result = scan(root)
     _cache[root] = (time.monotonic(), result)
     return result
+
+
+def own_folder() -> str | None:
+    """The folder VibeTrack itself was installed in, when it is a repository
+    in the home folder: listed last, because a new user's project is never it."""
+    top = Path(__file__).resolve().parents[2]
+    return str(top) if (top / ".git").exists() else None
+
+
+# ---------------------------------------------------------------- the Mac's own dialog
+
+
+class NoDialog(Exception):
+    """There is no folder dialog to open here (not a Mac, or it cannot be shown)."""
+
+
+CHOOSE_TIMEOUT_SEC = 300
+CHOOSE_SCRIPT = (
+    "activate",
+    'POSIX path of (choose folder with prompt "Choose a repository folder for VibeTrack" '
+    "default location (path to home folder))",
+)
+
+
+def choose() -> str | None:
+    """Ask for a folder in the Mac's own dialog (the daemon runs in the
+    user's session, so it may show one). The path chosen, or None when the
+    dialog was cancelled or nobody answered in time."""
+    if sys.platform != "darwin":
+        raise NoDialog
+    command = ["/usr/bin/osascript"]
+    for line in CHOOSE_SCRIPT:
+        command += ["-e", line]
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=CHOOSE_TIMEOUT_SEC, check=False)
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
+        raise NoDialog from None
+    if done.returncode != 0:
+        if "-128" in done.stderr:  # the user pressed Cancel
+            return None
+        raise NoDialog
+    path = done.stdout.strip()
+    if not path:
+        return None
+    return path.rstrip("/") or "/"
 
 
 # ---------------------------------------------------------------- browse

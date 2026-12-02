@@ -287,41 +287,51 @@ a.import-item:hover { text-decoration: none; border-color: var(--accent); }
 
 /* Compact agent directory. Each card owns its rows at every breakpoint. */
 .pgrid.agrid {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
-  gap: 14px; align-items: stretch;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  gap: 16px; align-items: stretch;
 }
 .acard.pcard {
   --card-h: var(--h, 258);
-  display: flex; flex-direction: column; grid-row: auto; gap: 12px;
-  min-width: 0; padding: 16px; border-radius: 14px; overflow: visible;
+  display: flex; flex-direction: column; grid-row: auto; gap: 14px;
+  min-width: 0; padding: 20px; border-radius: 16px; overflow: visible;
   background: var(--surface); box-shadow: 0 2px 6px rgb(22 27 38 / .04);
 }
 .acard .pcard-head {
-  display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; gap: 10px;
+  display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; gap: 12px;
   align-items: center; min-width: 0;
 }
-.acard .agent-face.xl { width: 36px; height: 36px; border-radius: 10px; font-size: 15px; }
+.acard .agent-face.xl { width: 42px; height: 42px; border-radius: 12px; font-size: 17px; }
 .acard .agent-face.xl svg { width: 20px; height: 20px; }
-.acard .pcard-head h2 { font-size: 16px; line-height: 1.25; letter-spacing: -.025em; }
-.acard .acard-default { padding: 1px 5px; font-size: 9px; margin-left: 2px; }
-.acard .acard-role { font-size: 11.5px; line-height: 1.4; color: var(--ink-3); }
+.acard .pcard-head h2 { font-size: 17px; line-height: 1.3; letter-spacing: -.025em; }
+.acard .acard-default { display: inline-block; vertical-align: middle; padding: 2px 5px; font-size: 9px; margin-left: 4px; letter-spacing: .02em; text-transform: none; }
+.acard .acard-role { font-size: 12px; line-height: 1.5; color: var(--ink-3); }
 .acard .project-edit-toggle { height: 28px; padding-inline: 8px; font-size: 11.5px; border-color: var(--line); }
-.acard .acard-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; padding-block: 10px; background: var(--surface-2); border-radius: 9px; }
-.acard-stats .pstat { display: grid; gap: 2px; padding: 0 12px; border: 0; border-radius: 0; background: transparent; }
+.acard .acard-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0; padding-block: 12px; margin: 0; border-block: 1px solid var(--line); background: transparent; border-radius: 0; }
+.acard-stats .pstat { display: grid; gap: 5px; padding: 0 14px; border: 0; border-radius: 0; background: transparent; }
+.acard-stats .pstat:first-child { padding-left: 0; }
 .acard-stats .pstat + .pstat { border-inline-start: 1px solid var(--line); }
-.acard-stats .pstat strong { font-size: 21px; line-height: 1.1; letter-spacing: -.035em; }
-.acard-stats .pstat span { font-size: 11px; color: var(--ink-3); white-space: normal; }
-.acard-config { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.acard-config > span { display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 5px; background: var(--surface-2); font-size: 10.5px; color: var(--ink-2); overflow-wrap: anywhere; }
-.acard-config .acard-model { font-family: var(--mono); font-size: 10.5px; }
-.acard-availability { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto; color: var(--ink-3); font-size: 11px; }
+.acard-stats .pstat strong { font-size: 24px; line-height: 1.1; letter-spacing: -.035em; }
+.acard-stats .pstat span { font-size: 11.5px; color: var(--ink-3); white-space: normal; }
+.acard-settings { display: grid; gap: 8px; margin: 0; min-height: 72px; align-content: start; font-size: 12px; }
+.acard-settings > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.acard-settings dt { color: var(--ink-3); }
+.acard-settings dd { display: flex; align-items: center; gap: 5px; margin: 0; font-weight: 550; text-align: right; overflow-wrap: anywhere; }
+.acard-settings dd svg { flex: none; color: var(--ink-3); }
+.acard-availability { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; color: var(--ink-3); font-size: 11.5px; }
 .acard-availability .pcard-live { margin: 0; padding: 3px 6px; font-size: 10.5px; }
 .acard-idle { display: inline-flex; align-items: center; gap: 5px; }
 .acard-idle::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: var(--ok); }
-.acard .pcard-foot { display: flex; grid-row: auto; justify-content: space-between; gap: 8px; margin: 0; padding-top: 10px; border-top: 1px solid var(--line); }
-.acard .pcard-foot .btn, .acard .acard-details-trigger { height: 30px; padding-inline: 9px; font-size: 11.5px; border-radius: 7px; }
+.acard-work { display: grid; grid-template-rows: auto 1fr; gap: 5px; height: 78px; padding: 11px 12px; border-radius: 10px; background: color-mix(in srgb, var(--surface-2) 45%, var(--surface)); }
+.acard-work-label { color: var(--ink-3); font-size: 11px; }
+.acard-work a, .acard-work-empty { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--ink-2); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.acard-work a:hover { color: var(--accent); }
+.acard-work-ref { color: var(--accent); font: 600 10.5px var(--mono); }
+.acard-work-empty { color: var(--ink-3); }
+.acard .pcard-foot { display: flex; grid-row: auto; align-self: stretch; justify-content: space-between; gap: 8px; margin: auto 0 0; padding-top: 12px; border-top: 1px solid var(--line); }
+.acard .pcard-foot .btn, .acard .acard-details-trigger { height: 36px; padding-inline: 12px; font-size: 12px; border-radius: 9px; }
 .acard .pcard-foot .btn.primary { box-shadow: none; }
-@media (min-width: 1350px) { .pgrid.agrid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (min-width: 1500px) { .pgrid.agrid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 400px) { .acard.pcard { padding: 16px; } }
 
 /* Agent editor controls share spacing and sizing across the two panels. */
 .agent-editor .agent-editor-who { gap: 14px; }

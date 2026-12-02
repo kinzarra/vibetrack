@@ -14,7 +14,7 @@ from markupsafe import Markup
 from vibetrack import (
     access, actors, agents, attachments, connections, db, delivery, folders, guide, mergequeue, paths, plans, repolock, reviews,
     prhost, runchanges, runner,
-    queries, store, taskqueue, usage,
+    queries, store, taskqueue, trust, usage,
 )
 from vibetrack.web import markdown
 
@@ -404,8 +404,8 @@ def once_group(conn, status: str, project_id: int | None = None, top: bool = Fal
         for item in items:
             row = merging.get(item["task"]["id"])
             item["merge"] = {"status": row["status"], "text": mergequeue.describe(conn, row)} if row else None
-    if status in ("todo", "in_progress", "blocked", "review") and items:
-        # a task with a live or failed pull request gets a small chip (one query for the lane)
+    if status in ("todo", "in_progress", "blocked", "review", "done") and items:
+        # a task with a live or failed pull request, or a merged one's deploy, gets a small chip (one query for the lane)
         chips = delivery.chips(conn, [item["task"]["id"] for item in items])
         for item in items:
             item["pr"] = chips.get(item["task"]["id"])
@@ -443,6 +443,24 @@ def blocked_info(conn, task) -> dict:
         face = {**agents.avatar(who["name"], agent["color"] if agent else 0,
                                 agents.field(agent, "icon")), "human": False}
     return {"reason": agents.field(task, "blocked_reason"), "to": who, "face": face}
+
+
+def refused_info(conn, detail: dict) -> dict | None:
+    """What the task's last run was refused (the safety check of the Auto mode,
+    or a tool nothing allows), for the Blocked panel: the run, the actions as
+    readable lines (secrets hidden), and either the exact text Allow would add
+    to the project's trusted actions or why trusted actions cannot help that
+    run (`store.refusal_limit`). None when it was refused nothing."""
+    last = detail.get("last")
+    lines = trust.loads(agents.field(last, "refused")) if last is not None else []
+    if not lines:
+        return None
+    task = detail["task"]
+    limit = store.refusal_limit(conn, task, last)
+    current = store.get_project(conn, task["project_id"])["trust"] if limit is None else None
+    return {"run_id": last["id"], "agent_id": agents.field(last, "agent_id"),
+            "lines": [trust.mask(line) for line in lines], "limit": limit,
+            "adds": trust.addition(current, lines) if limit is None else ""}
 
 
 def closed_list(conn, status: str, project_id: int | None = None, page: int = 1) -> dict:
@@ -518,12 +536,16 @@ def is_git_repo(path: str) -> bool:
 
 def delivery_view(conn, project_id: int, readiness: dict | None = None) -> dict:
     """The Delivery panel of a project: `delivery.readiness` (local git and the
-    connections file, no network) and what to call the request: "pull
-    request", "merge request", or both when the folders are on different or unknown providers."""
+    connections file, no network), what to call the request: "pull
+    request", "merge request", or both when the folders are on different or
+    unknown providers, and the check after a deploy (`verify`, `verify_how`)."""
     found = readiness or delivery.readiness(conn, project_id)
     kinds = {r["provider"] for r in found["repos"] if r["provider"]}
     word = prhost.WORDS[next(iter(kinds))] if len(kinds) == 1 else "pull or merge request"
-    return {**found, "word": word}
+    project = store.get_project(conn, project_id)
+    # the look at the live system after a deploy (deploys.py)
+    return {**found, "word": word, "verify": bool(project["verify_deploy"]), "verify_how": project["verify_how"] or "",
+            "verify_max": store.VERIFY_HOW_MAX}
 
 
 def project_way(conn, project_id: int) -> str:
@@ -595,6 +617,8 @@ def task_detail(conn, task_id: int) -> dict | None:
     detail["review"] = review(conn, detail)
     detail["epic"] = plans.view(conn, row)
     detail["blocked"] = blocked_info(conn, row) if row["kind"] == "once" and row["status"] == "blocked" else None
+    if detail["blocked"] is not None:
+        detail["blocked"]["refused"] = refused_info(conn, detail)
     detail.update(task_plan(conn, row))
     # the task's pull (or merge) request, see delivery.as_dict; None when it has none
     detail["pull_request"] = delivery.for_task(conn, task_id) if row["kind"] == "once" else None
@@ -710,12 +734,34 @@ def review(conn, detail: dict) -> dict | None:
     session handed in through MCP, whichever came last; and, if the agent
     worked in a git worktree, what it changed there."""
     task = detail["task"]
+    if task["kind"] == "once" and task["status"] == "done" and not detail["active"]:
+        return closed_unmerged(conn, detail)
     if task["kind"] != "once" or task["status"] != "review":
         return None
     found = review_summary(conn, detail)
     # a queued or running run is still at work in its worktree
     found["changes"] = None if detail["active"] else run_changes(conn, task["id"])
     found["merge"] = merge_state(conn, task["id"], found["changes"])
+    return found
+
+
+def closed_unmerged(conn, detail: dict) -> dict | None:
+    """A Done task whose latest run has changes that were never merged (closed
+    by hand before Accept was asked for, see runchanges.before_done): the
+    Review panel's changes with Accept and Discard, the way back. Git is read
+    only when the database cannot tell that nothing is left (`unmerged_run`);
+    once Accept is pressed the panel follows the merge queue until it lands."""
+    task = detail["task"]
+    run = runchanges.unmerged_run(conn, task["id"])
+    if run is None or runchanges.carried_by_pull_request(conn, task):
+        return None
+    changes = run_changes(conn, task["id"])
+    if changes is None or changes["changes"] is None or changes["changes"].empty:
+        return None
+    if runchanges.landed_by_another_way(conn, run):
+        return None
+    found = review_summary(conn, detail)
+    found.update(changes=changes, merge=merge_state(conn, task["id"], changes), unmerged=True)
     return found
 
 

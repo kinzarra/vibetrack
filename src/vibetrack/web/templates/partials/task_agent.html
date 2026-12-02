@@ -21,12 +21,12 @@
       <span>{{ a.role or "No role" }}{% if not t.agent_id %} · {{ "project's agent" if t.eff_agent_default == 0 else "default agent" }}{% endif %}</span>
     </span>
   </a>
-  <p class="agent-props">
-    <span class="agent-prop">{{ a.model or "default model" }}</span>
-    {% if a.effort %}<span class="agent-prop">effort {{ a.effort }}</span>{% endif %}
-    <span class="agent-prop">{{ a.permission_mode|mode_label }}</span>
-    {% if a.use_browser %}<span class="agent-prop browser-on">{{ globe() }} Chrome</span>{% endif %}
-  </p>
+  <dl class="task-agent-settings">
+    <div><dt>Model</dt><dd{% if a.model == "auto" %} title="VibeTrack chooses a model for each task based on complexity and usage limits"{% endif %}>{{ "Automatic selection" if a.model == "auto" else (a.model or "Claude default") }}</dd></div>
+    {% if a.effort %}<div><dt>Effort</dt><dd>{{ a.effort }}</dd></div>{% endif %}
+    <div><dt>Permissions</dt><dd{% if a.permission_mode == "auto" %} title="Works without asking; Claude Code checks risky actions"{% endif %}>{{ "Auto · safety checks" if a.permission_mode == "auto" else a.permission_mode|mode_label }}</dd></div>
+    {% if a.use_browser %}<div><dt>Browser</dt><dd class="browser-on">{{ globe() }} Chrome</dd></div>{% endif %}
+  </dl>
   {% set overrides = [] %}
   {% if t.model %}{% set _ = overrides.append("model " ~ t.model) %}{% endif %}
   {% if t.permission_mode and t.permission_mode != "auto" %}{% set _ = overrides.append(t.permission_mode|task_mode_label) %}{% endif %}

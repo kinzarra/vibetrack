@@ -8,7 +8,10 @@
     <span class="subtasks-count">{{ d.progress.done }} of {{ d.progress.total }} done</span>
     <progress class="subtasks-progress" max="{{ d.progress.total }}" value="{{ d.progress.done }}" aria-label="Subtasks done">{{ d.progress.percent }}%</progress>
     {% endif %}
-    <a class="btn sm" href="/tasks/new?kind=once&amp;parent={{ t.id }}">Add subtask</a>
+    <a class="btn subtask-add" href="/tasks/new?kind=once&amp;parent={{ t.id }}">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+      Add subtask
+    </a>
   </div>
   {% if d.subtasks %}
   <ul class="plan-list subtask-list">

@@ -33,6 +33,9 @@ like the merge queue's; nothing here is git or network in a web request):
   4. A new run of a `pr` project starts from the freshly fetched
      `origin/<base>` (`fresh_start`), so the owner's local main need not be
      current; offline it starts from HEAD as before.
+  5. After the merge, what the host runs for the merge commit on the base
+     branch (the deploy) is watched by the same worker, and the live system
+     may be checked once by the task's agent: see deploys.py.
 
 What one pull request carries, the delivery unit (`unit_of`, the one place
 that decides it): a task without a parent, or a whole epic, the topmost
@@ -69,6 +72,7 @@ from pathlib import Path
 from vibetrack import actors, agents, connections, db, mergequeue, paths, prhost, repolock, runchanges, store, worktree
 
 PURPOSE = "pr_fix"  # runs.purpose of a run that fixes failing checks of a pull request
+VERIFY_PURPOSE = "deploy_check"  # runs.purpose of the look at the live system after a deploy (deploys.py)
 MAX_FIXES = 2  # times the agent is resumed to fix failing checks, per pull request
 POLL_SEC = 60
 MAX_BACKOFF_SEC = 30 * 60
@@ -92,6 +96,10 @@ STAGES = {
     "changes_requested": "Changes requested",
     "waiting_for_merge": "Waiting for your merge",
     "merged": "Merged",
+    "deploying": "Merged, deploying",
+    "deployed": "Deployed",
+    "deploy_failed": "Deploy failed",
+    "deploy_unknown": "Merged, deploy not confirmed",
     "closed": "Closed without merging",
     "failed": "Could not deliver the {word}",
 }
@@ -150,6 +158,19 @@ def is_subtask_of_unit(conn, task) -> bool:
     return task["parent_id"] is not None and is_pr_task(conn, task) and unit_of(conn, task)["id"] != task["id"]
 
 
+def unit_merged(conn, task) -> bool:
+    """A subtask whose epic's latest pull request was merged on the host: what
+    reached the epic's branch has shipped, and the branch is usually deleted
+    since (`merged`), so git can no longer show that the subtask's work was in
+    it. A subtask run after that merge starts a new `collecting` row
+    (`ensure_integration`), so the latest row is merged only for work that
+    came before it."""
+    if not is_subtask_of_unit(conn, task):
+        return False
+    row = latest(conn, unit_of(conn, task)["id"])
+    return row is not None and row["state"] == "merged"
+
+
 def get(conn, pr_id: int):
     row = conn.execute("SELECT * FROM pull_requests WHERE id = ?", (pr_id,)).fetchone()
     if row is None:
@@ -172,8 +193,12 @@ def current(conn, task_id: int):
 def stage(row) -> str:
     """One word for where the pull request is (see STAGES)."""
     state = row["state"]
+    if state == "merged":
+        from vibetrack import deploys  # deploys builds on this module
+
+        return deploys.stage(row) or "merged"  # what the host ran for the merge commit
     if state != "open":
-        return state  # collecting, opening, merged, closed, failed
+        return state  # collecting, opening, closed, failed
     if row["push_wanted"]:
         return "opening"
     if row["checks"] == "failing":
@@ -200,11 +225,19 @@ def as_dict(row, ref: str | None = None, title: str | None = None, counts: tuple
         "provider": row["provider"], "kind": kind, "host": row["host"], "slug": row["repo_slug"],
         "number": row["number"], "url": row["url"], "head": row["head_branch"], "base": row["base_branch"],
         "state": row["state"], "checks": row["checks"], "review": row["review"], "stage": found,
+        # merged on the host, whatever the deploy after it (the stage then says `deployed`, `deploy_failed`, ...)
+        "merged": row["state"] == "merged",
         "label": STAGES[found].format(word=kind, landed=counts[0], total=counts[1]), "error": row["error"], "fixes": row["fixes"],
         "max_fixes": MAX_FIXES, "merge_sha": row["merge_sha"], "base_note": row["base_note"],
         "can_retry": row["state"] == "failed", "created_at": row["created_at"], "updated_at": row["updated_at"],
-        "finished_at": row["finished_at"],
+        "finished_at": row["finished_at"], **deploy_fields(row),
     }
+
+
+def deploy_fields(row) -> dict:
+    from vibetrack import deploys  # deploys builds on this module
+
+    return deploys.fields(row)
 
 
 def subtasks_of(conn, unit_id: int) -> list:
@@ -216,9 +249,12 @@ def subtasks_of(conn, unit_id: int) -> list:
 
 
 def counts(conn, unit_id: int) -> tuple[int, int]:
-    """(subtasks closed, all subtasks) of a unit."""
+    """(subtasks in, all subtasks) of a unit: in means closed with nothing
+    left out of the epic's branch; a subtask closed by hand whose changes
+    never landed is not in (`runchanges.stranded`)."""
     rows = subtasks_of(conn, unit_id)
-    return sum(1 for r in rows if r["status"] in CLOSED), len(rows)
+    closed = [r["id"] for r in rows if r["status"] in CLOSED]
+    return len(closed) - len(runchanges.stranded(conn, closed)), len(rows)
 
 
 def for_task(conn, task_id: int) -> dict | None:
@@ -230,6 +266,10 @@ def for_task(conn, task_id: int) -> dict | None:
         return None
     out = as_dict(row, store.ref_of(conn, unit["id"]), unit["title"], counts(conn, unit["id"]))
     out["unit_task_id"] = unit["id"]
+    # subtasks closed by hand whose changes are not in the branch: the pull request waits for them
+    out["stranded"] = (list(runchanges.stranded(conn, [t["id"] for t in subtasks_of(conn, unit["id"])]).values())
+                       if row["state"] == "collecting" or (row["state"] == "closed" and row["number"] is None)
+                       else [])
     return out
 
 
@@ -237,6 +277,8 @@ CHIP_WORDS = {
     "collecting": "{landed} of {total} in", "opening": "opening", "checks_running": "checks running",
     "checks_failed": "checks failed", "changes_requested": "changes requested",
     "waiting_for_merge": "waiting for you", "failed": "needs attention",
+    "deploying": "deploying", "deployed": "deployed", "deploy_failed": "deploy failed",
+    "deploy_unknown": "deploy not confirmed",
 }
 
 
@@ -244,14 +286,16 @@ def chips(conn, task_ids) -> dict:
     """For the board: task id -> a small chip for the tasks that have a live
     or a failed pull request, in one query for all of them. {"text": "PR #12
     · waiting for you", "tone": "go" | "wait" | "bad", "url", "stage"}. A merged
-    or closed one shows nothing: the task page tells that."""
+    one shows only its deploy (deploying, deployed, deploy failed), and only
+    when something ran; a closed one shows nothing: the task page tells that."""
     ids = list(task_ids)
     if not ids:
         return {}
     marks = ",".join("?" * len(ids))
     rows = conn.execute(
-        f"SELECT pr.* FROM pull_requests pr WHERE pr.task_id IN ({marks}) AND pr.state IN ('collecting', 'opening', "
-        "'open', 'failed') AND pr.id = (SELECT max(x.id) FROM pull_requests x WHERE x.task_id = pr.task_id)",
+        f"SELECT pr.* FROM pull_requests pr WHERE pr.task_id IN ({marks}) AND (pr.state IN ('collecting', 'opening', "
+        "'open', 'failed') OR (pr.state = 'merged' AND pr.deploy_state IN ('running', 'deployed', 'failed', 'unknown'))) "
+        " AND pr.id = (SELECT max(x.id) FROM pull_requests x WHERE x.task_id = pr.task_id)",
         ids).fetchall()
     out = {}
     for row in rows:
@@ -259,8 +303,8 @@ def chips(conn, task_ids) -> dict:
         landed, total = counts(conn, row["task_id"]) if found == "collecting" else (0, 0)
         short = "MR" if word(row) == "merge request" else "PR"
         mark = ("!" if short == "MR" else "#") + str(row["number"]) if row["number"] and found != "collecting" else ""
-        tone = "bad" if found in ("failed", "checks_failed", "changes_requested") else (
-            "go" if found == "waiting_for_merge" else "wait")
+        tone = "bad" if found in ("failed", "checks_failed", "changes_requested", "deploy_failed") else (
+            "go" if found in ("waiting_for_merge", "deployed") else "wait")
         out[row["task_id"]] = {
             "text": f"{short} {mark} · ".replace("  ", " ") + CHIP_WORDS[found].format(landed=landed, total=total),
             "tone": tone, "stage": found, "url": row["url"], "label": STAGES[found].format(
@@ -269,14 +313,19 @@ def chips(conn, task_ids) -> dict:
 
 
 def waiting_for_merge(conn) -> list[dict]:
-    """For Home: every open pull request across projects, the ones that only
-    wait for the owner's merge first."""
+    """For Home: every open pull request across projects, and every merged one
+    whose deploy failed while its task waits in Review: what needs the owner.
+    A failed deploy first, then the ones that only wait for the merge. A
+    deploy that is running needs nobody and is not here."""
+    from vibetrack import deploys  # deploys builds on this module
+
     rows = conn.execute(
         "SELECT pr.*, t.title, t.number AS task_number, p.key FROM pull_requests pr "
         "JOIN tasks t ON t.id = pr.task_id JOIN projects p ON p.id = t.project_id "
         "WHERE pr.state = 'open' ORDER BY pr.updated_at DESC, pr.id DESC").fetchall()
+    rows = deploys.failed_deploys(conn) + rows
     out = [as_dict(r, store.ref_text(r["key"], r["task_number"]), r["title"]) for r in rows]
-    out.sort(key=lambda d: d["stage"] != "waiting_for_merge")
+    out.sort(key=lambda d: (d["stage"] != "deploy_failed", d["stage"] != "waiting_for_merge"))
     return out
 
 
@@ -413,8 +462,9 @@ def continues_branch(conn, run, task) -> bool:
     continued when it can be, else a new one starts in the same worktree."""
     if agents.field(run, "purpose") == PURPOSE:
         return True
-    if agents.field(run, "purpose") == "plan" or task["kind"] != "once" or not is_pr_task(conn, task):
-        return False
+    if (agents.field(run, "purpose") in ("plan", VERIFY_PURPOSE) or task["kind"] != "once"
+            or not is_pr_task(conn, task)):
+        return False  # a check after the deploy reads the fresh base in a throwaway worktree
     if conn.execute("SELECT 1 FROM pull_requests WHERE task_id = ? AND state IN ('opening', 'open')",
                     (task["id"],)).fetchone() is not None:
         return True
@@ -715,7 +765,8 @@ def ready_units(conn, now: int | None = None) -> None:
 def ready_unit(conn, row) -> None:
     below = subtasks_of(conn, row["task_id"])
     if (any(t["status"] not in CLOSED or mergequeue.active_item(conn, t["id"]) for t in below)
-            or store.has_active_run(conn, row["task_id"])):  # the epic's own run (a reply) works on its branch
+            or store.has_active_run(conn, row["task_id"])  # the epic's own run (a reply) works on its branch
+            or runchanges.stranded(conn, [t["id"] for t in below])):  # closed by hand, its work not in the branch
         # not yet; `has_work` sees only direct subtasks, so a deeper open one must not wake the worker every tick
         with db.tx(conn):
             _set(conn, row["id"], next_poll_at=db.now() + POLL_SEC)
@@ -799,6 +850,11 @@ def trouble(conn, row, exc: Exception) -> None:
     print(f"pull request delivery: row {row['id']} (task {row['task_id']}) failed with {name}", flush=True)
     fresh = get(conn, row["id"])
     errors = fresh["poll_errors"] + 1
+    if fresh["state"] == "merged":
+        from vibetrack import deploys  # deploys builds on this module
+
+        deploys.trouble(conn, fresh, errors, name)  # the deploy was watched: the row itself stays merged
+        return
     if errors >= MAX_ERRORS:
         # the same words every time, so the note is written once (`_fail`); a failed row that is still
         # watched (it has a number) is looked at again only after the longest pause, not on every tick
@@ -819,7 +875,7 @@ def after_run(conn, run_id: int) -> int | None:
     Git is read here (outside any transaction); the push is the worker's."""
     run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
     if (run is None or run["status"] != "ok" or run["outcome"] == "blocked" or run["trigger"] == "review"
-            or agents.field(run, "purpose") in ("plan", *mergequeue.IN_MERGE_WORKTREE)):
+            or agents.field(run, "purpose") in ("plan", VERIFY_PURPOSE, *mergequeue.IN_MERGE_WORKTREE)):
         return None
     task = store.get_task(conn, run["task_id"])
     if not is_pr_task(conn, task) or task["status"] not in ("review", "done") or is_subtask_of_unit(conn, task):
@@ -843,7 +899,8 @@ def after_run(conn, run_id: int) -> int | None:
 
 
 def has_work(conn, now: int | None = None) -> bool:
-    """Something to push, or an open pull request due for a look. Cheap: one indexed query."""
+    """Something to push, an open pull request due for a look, or the deploy
+    of a merged one. Cheap: one indexed query."""
     now = db.now() if now is None else now
     return conn.execute(
         "SELECT 1 FROM pull_requests pr WHERE COALESCE(pr.next_poll_at, 0) <= ? AND ("
@@ -851,7 +908,9 @@ def has_work(conn, now: int | None = None) -> bool:
         "(pr.state = 'collecting' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.parent_id = pr.task_id "
         "AND t.status NOT IN ('done', 'canceled'))) "
         "OR (pr.state IN ('opening', 'open') AND pr.push_wanted = 1) "
-        "OR (pr.state IN ('open', 'failed') AND pr.number IS NOT NULL AND pr.push_wanted = 0)) LIMIT 1",
+        "OR (pr.state IN ('open', 'failed') AND pr.number IS NOT NULL AND pr.push_wanted = 0) "
+        # a merged one whose deploy is watched (deploys.py); a final deploy state is never looked at again
+        "OR (pr.state = 'merged' AND pr.deploy_state IN ('waiting', 'running'))) LIMIT 1",
         (now,)).fetchone() is not None
 
 
@@ -869,11 +928,23 @@ def busy(conn, task_id: int) -> bool:
 
 
 def process(conn, stopping: threading.Event, now: int | None = None) -> int:
-    """One pass of the delivery worker: push and open what waits, then look
-    at the open pull requests that are due. Returns how many rows it handled."""
+    """One pass of the delivery worker: look at the deploys of merged pull
+    requests that are due (before the rest, so a pull request merged in this
+    pass is first asked about on the next), push and open what waits, then
+    look at the open pull requests that are due. Returns how many rows it handled."""
+    from vibetrack import deploys  # deploys builds on this module
+
     now = db.now() if now is None else now
     done = 0
     logins: dict[str, str] = {}
+    for row in deploys.due(conn, now):
+        if stopping.is_set():
+            return done
+        try:
+            deploys.look(conn, row, now)
+        except Exception as exc:  # noqa: BLE001 - one bad row must not stall the others
+            trouble(conn, row, exc)
+        done += 1
     ready_units(conn, now)
     for row in conn.execute("SELECT * FROM pull_requests WHERE state IN ('opening', 'open') AND push_wanted = 1 "
                             "AND COALESCE(next_poll_at, 0) <= ? ORDER BY id", (now,)).fetchall():
@@ -1275,9 +1346,12 @@ def merged(ctx: Context, row, view: prhost.View) -> None:
                 with worktree.repo_lock(top):
                     worktree.run_git(top, "branch", "-D", head, check=False)
     sha = view.merge_sha
+    from vibetrack import deploys  # deploys builds on this module
+
     with db.tx(conn):
         _set(conn, row["id"], state="merged", merge_sha=sha, finished_at=db.now(), push_wanted=0,
-             base_note=base_note, checks=view.checks_state if view.checks else row["checks"])
+             base_note=base_note, checks=view.checks_state if view.checks else row["checks"],
+             **deploys.start(sha))  # what the host runs for the merge commit is watched next (deploys.py)
         body = (f"{ctx.word.capitalize()} #{row['number']} was merged on {ctx.remote.host}"
                 + (f" as `{sha[:12]}`." if sha else "."))
         task = store.get_task(conn, row["task_id"])

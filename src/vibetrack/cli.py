@@ -511,9 +511,40 @@ def cmd_mcp_uninstall(args) -> None:
     print("MCP server removed from Claude Code" if removed else "MCP server was not registered")
 
 
+def dashboard_problem() -> str | None:
+    """Why the dashboard would not open, in words the person can act on; None
+    when it answers. `open` used to print the link whatever was behind it."""
+    import socket
+    import urllib.error
+    import urllib.request
+    port = paths.web_port()
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        other = probe.connect_ex(("127.0.0.1", port)) == 0
+    if other:  # something listens there: is it VibeTrack?
+        try:
+            with urllib.request.urlopen(f"{web_url()}/healthz", timeout=3) as reply:
+                if b'"ok"' in reply.read(200):
+                    return None
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+    if other:
+        return (f"another program is using port {port}, so the dashboard cannot start there. See which one with:\n"
+                f"  lsof -nP -iTCP:{port} -sTCP:LISTEN\n"
+                f"Quit it and run: uv run vibetrack restart --now")
+    if not launchd.is_loaded():
+        return "VibeTrack is not started yet. Run: uv run vibetrack install"
+    return (f"VibeTrack is installed but its dashboard does not answer. Run: uv run vibetrack restart --now\n"
+            f"If it still does not open, the reason is at the end of {paths.daemon_log_path()}")
+
+
 def cmd_open(args) -> None:
     """Log this computer's browser in to the dashboard and open it."""
     url = login_url()
+    problem = None if args.no_browser else dashboard_problem()
+    if problem is not None:
+        print(f"The dashboard is not running: {problem}", file=sys.stderr)
+        raise SystemExit(1)
     print(f"dashboard: {url}")
     print("this link logs a browser in to VibeTrack; do not share it")
     if args.no_browser:

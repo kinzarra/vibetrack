@@ -305,7 +305,7 @@ def agent_runs_since(conn, agent_id: int, since: int) -> int:
 
 def agent_working_runs(conn, agent_id: int) -> list:
     return sorted(conn.execute(
-        f"SELECT {RUN_COLUMNS} FROM runs r {RUN_JOIN} "
+        f"SELECT {RUN_COLUMNS}, t.title FROM runs r JOIN tasks t ON t.id = r.task_id {RUN_JOIN} "
         "WHERE r.agent_id = ? AND r.status IN ('queued', 'running')",
         (agent_id,),
     ), key=lambda run: run["id"])  # sorted here: ORDER BY would make SQLite read every run

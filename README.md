@@ -22,10 +22,31 @@ and a short summary you can read later.
 ## Requirements
 
 - macOS
-- [Claude Code](https://code.claude.com) installed and signed in
-- [uv](https://docs.astral.sh/uv/)
+- [Claude Code](https://code.claude.com) installed and signed in (check:
+  `claude auth status`)
+- [uv](https://docs.astral.sh/uv/), a small program that runs VibeTrack with
+  the right Python. Install it with
+  `curl -LsSf https://astral.sh/uv/install.sh | sh`, then open a new Terminal
+  window
+- `git` (on a Mac: `xcode-select --install`)
+
+Never used a terminal, or `uv` says "command not found"? The
+[step-by-step guide](docs/GETTING_STARTED.md) explains every command and what
+to do when one fails.
 
 ## Quick start
+
+One command installs everything (git, uv and Claude Code if they are missing,
+then VibeTrack itself), signs you in to Claude and opens the dashboard. Paste
+it into Terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kinzarra/vibetrack/main/install.sh | bash
+```
+
+It never asks for your password, does not use `sudo`, and is safe to run
+again. [Read the script](install.sh) first if you like, or do the same by
+hand:
 
 ```sh
 git clone https://github.com/kinzarra/vibetrack && cd vibetrack
@@ -319,6 +340,24 @@ local merge.
 - One pull request per task. An epic gets one for all of its subtasks: they
   land in the epic's branch, and the pull request opens when all are in.
 - Recurring tasks and runs that change nothing open no pull request.
+
+After the merge VibeTrack keeps watching what the host runs for the merged
+commit on the base branch: GitHub Actions workflow runs of the push, or GitLab
+pipelines of the push. The task stays Done. When the runs finish its feed says
+"Deployed" with a link; when one fails, the task comes back to Review with the
+failed workflow and job and the end of its log, and Home lists it, so you
+decide whether to reply to the agent for a fix (a new pull request) or close
+it. VibeTrack cannot tell a deploy job from a test or lint job, so any failed
+one counts. A run the host cancelled (usually because a newer merge replaced
+it) is no alarm, and a GitLab pipeline that waits for a manual job is not
+taken for a deploy. A repository that runs nothing on its base branch stays
+quiet, and watching ends after an hour at most. In Delivery, **Check the
+result after it is deployed** (off by default) asks the task's agent to look
+at the live system once after the deploy, with your own **How to check**
+notes (the address, what to look at): it reads and looks (the code, web pages,
+the browser if the agent has it) and cannot run commands or change files, and
+answers yes, no or unsure; anything but yes brings the task back to Review
+with what it saw.
 
 VibeTrack talks to the host itself; nothing else has to be installed. It needs
 an access token: the **Connections** tab says for each host whether it is
@@ -646,6 +685,26 @@ stricter (Edit task, right column):
 "Always allow" stickers add tools on top: file edits, shell, web, and one
 sticker per MCP connector set up in your Claude Code. Tools set on a task add
 to its agent's tools; a task's access mode can only make the agent's stricter.
+
+**Trusted actions.** In Auto a background run has nobody to ask, so the
+safety check stops what it cannot tell is your own wish: a command on a
+server, a read of a production database. Tell it once, in the project's
+settings under **Trusted actions**, in your own words: which hosts and
+services are yours and what agents may do there ("the host shop-prod is my
+server; reading files, logs and SELECT queries is fine; never write or
+deploy without me"). Every run of the project gets the text as a rule of the
+safety check (`autoMode.allow` in the run's settings, Claude Code's own rules
+kept) and as a note to the agent. When a run was refused something anyway,
+the Blocked task lists the refused actions (values that look like passwords
+or tokens hidden). For a run in Auto it shows the exact text that **Allow in
+this project and continue** adds: each command quoted as written, allowed
+exactly and nothing similar; one click adds it to the text and sends the task
+back to its agent. Anything broader you write yourself. A run in Edits only
+or Locked, an epic's planning run and the check after a deploy were refused
+by their access settings, which trusted actions do not change: the panel
+says so instead of offering the button. The check is a model reading your
+text, so it widens what gets through without guaranteeing it, and a rule
+that denies a tool still wins.
 
 A run ends with the agent's own verdict. If it reports that it could not do
 the work (no access, missing information), the run is shown as **blocked**

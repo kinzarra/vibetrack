@@ -23,9 +23,10 @@ def summary(conn, now: int | None = None, days: int = 1) -> dict:
         "SELECT count(*) AS runs, round(coalesce(sum(cost_usd), 0), 2) AS cost FROM runs WHERE queued_at > ?",
         (since,)).fetchone()
     by_agent = _rows(conn, (
-        "SELECT coalesce(a.name, 'No agent') AS name, count(*) AS runs, "
+        # a run without an agent row is one whose agent was deleted since
+        "SELECT coalesce(a.name, r.deleted_agent || ' (deleted)', 'Deleted agent') AS name, count(*) AS runs, "
         "round(coalesce(sum(r.cost_usd), 0), 2) AS cost FROM runs r LEFT JOIN agents a ON a.id = r.agent_id "
-        "WHERE r.queued_at > ? GROUP BY r.agent_id ORDER BY cost DESC, runs DESC"), since)
+        "WHERE r.queued_at > ? GROUP BY 1 ORDER BY cost DESC, runs DESC"), since)
     by_model = _rows(conn, (
         "SELECT coalesce(model, 'default') AS name, count(*) AS runs, "
         "round(coalesce(sum(cost_usd), 0), 2) AS cost FROM runs WHERE queued_at > ? "

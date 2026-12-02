@@ -51,7 +51,7 @@ HOWTO = {
                 "checks goes through GitHub's API, which does not accept that login. One classic token covers every "
                 "repository you can push to, your own and your organizations'. A fine-grained token works too, but "
                 "only for one owner and the repositories listed in it (Pull requests: write; Contents, Actions and "
-                "Commit statuses: read).",
+                "Commit statuses: read). Actions: read also lets VibeTrack follow the deploy after a merge.",
     },
     "gitlab": {
         "title": "GitLab: a personal access token (Legacy) with the api scope",
@@ -64,7 +64,7 @@ HOWTO = {
             "Pick an expiry date, create the token, copy it (GitLab shows it once) and paste it here.",
         ],
         "note": "Why a token: git pushes branches with your own login, but opening a merge request and reading its "
-                "pipelines goes through GitLab's API, which does not accept that login.",
+                "pipelines (also the deploy after a merge) goes through GitLab's API, which does not accept that login.",
     },
 }
 

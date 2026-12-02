@@ -59,6 +59,10 @@ class Stub:
         self.notes: list[dict] = []
         self.members: dict[int, int] = {}
         self.blocking_resolved = True
+        # after a merge (deploys.py): workflow runs of pushes and pipelines, each with its "head_sha" / "sha"
+        self.push_runs: list[dict] = []
+        self.pipelines: list[dict] = []
+        self.actions_denied = False  # the token may not read Actions runs or pipelines: 403
         self.seen: list[tuple[str, str, str | None]] = []  # (method, path, authorization)
         self.blob_auth: list[str | None] = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
@@ -101,6 +105,8 @@ class Stub:
                     return self.send(401, {"message": "Bad credentials"})
                 payload = self.body() if method in ("POST", "PATCH", "PUT") else None
                 answer = (stub.github if path.startswith("/gh/") else stub.gitlab)(method, path[3:], query, payload)
+                if isinstance(answer, tuple) and answer[0] == "status":
+                    return self.send(answer[1], {"message": "Resource not accessible by personal access token"})
                 if isinstance(answer, tuple) and answer[0] == "redirect":
                     self.send_response(302)
                     self.send_header("Location", answer[1])
@@ -154,6 +160,11 @@ class Stub:
                     "merge_commit_sha": pull["merge_sha"], "head": {"sha": self.sha(pull["head"]), "ref": pull["head"]}}
         if path.endswith("/check-runs"):
             return None if self.workflow_runs is not None else {"check_runs": self.check_runs}
+        if path == repo + "/actions/runs" and query.get("event") == ["push"]:
+            if self.actions_denied:
+                return "status", 403
+            sha, branch = query.get("head_sha", [""])[0], query.get("branch", [""])[0]
+            return {"workflow_runs": [r for r in self.push_runs if r["head_sha"] == sha and branch == "main"]}
         if path == repo + "/actions/runs":
             return {"workflow_runs": self.workflow_runs or []}
         if path.startswith(repo + "/actions/runs/") and path.endswith("/jobs"):
@@ -197,13 +208,20 @@ class Stub:
                 if method == "PUT":
                     pull["state"] = "closed"
                 return {"iid": int(rest[0]), "web_url": pull["url"], "state": pull["state"],
-                        "sha": self.sha(pull["head"]), "squash_commit_sha": pull["merge_sha"],
-                        "merge_commit_sha": None, "head_pipeline": self.pipeline,
+                        "sha": pull.get("head_sha") or self.sha(pull["head"]),
+                        "squash_commit_sha": pull.get("squash_sha", pull["merge_sha"]),
+                        "merge_commit_sha": pull.get("merge_commit"), "head_pipeline": self.pipeline,
                         "blocking_discussions_resolved": self.blocking_resolved}
             if rest[1] == "approvals":
                 return {"approved": False, "approved_by": []}
             if rest[1] == "notes":
                 return {"id": 9} if method == "POST" else self.notes
+        if path == project + "/pipelines":
+            if self.actions_denied:
+                return "status", 403
+            sha, ref, source = query.get("sha", [""])[0], query.get("ref", [""])[0], query.get("source", [None])[0]
+            return [p for p in self.pipelines if p["sha"] == sha and ref == "main"
+                    and source in (None, p.get("source", "push"))]
         if path.startswith(project + "/pipelines/") and path.endswith("/jobs"):
             return self.failed_jobs
         if path.startswith(project + "/members/all/"):

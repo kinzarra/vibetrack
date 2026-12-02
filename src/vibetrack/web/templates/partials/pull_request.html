@@ -1,23 +1,26 @@
-{# The task's pull (or merge) request: where it is, what to do next. `pr` is delivery.for_task (None when there is none), `way` delivery.way, `t` the task. The slot polls itself while the request is live, or while one is still to come; app.js and htmx leave it alone when nothing changed. #}
-{% set done = pr and pr.stage in ("merged", "closed") %}
+{# The task's pull (or merge) request: where it is, what to do next, and after the merge its deploy and the check of the live system (deploys.py). `pr` is delivery.for_task (None when there is none), `way` delivery.way, `t` the task. The slot polls itself while the request is live, while its deploy or check is going, or while one is still to come; app.js and htmx leave it alone when nothing changed. #}
+{% set done = pr and (pr.merged or pr.state == "closed") and pr.deploy_state not in ("waiting", "running") and pr.verify_state != "queued" %}
 {% set expected = not pr and way.way == "pr" and t.status in ("todo", "in_progress", "blocked", "review") %}
 <div id="pull-request" class="pr-slot"{% if (pr and not done) or expected %} hx-get="/partials/tasks/{{ t.id }}/pull-request?v={{ v }}" hx-trigger="every 8s" hx-swap="outerHTML" hx-sync="this:abort"{% endif %}>
 {% if pr %}
 {% set mark = "!" if pr.kind == "merge request" else "#" %}
 {% set name = pr.kind ~ ((" " ~ mark ~ pr.number) if pr.number else "") %}
 {% set linked = pr.url and pr.url.startswith(("https://", "http://")) %}
-{% set at = {"opening": 0, "checks_running": 1, "checks_failed": 1, "changes_requested": 2, "waiting_for_merge": 2, "merged": 4}.get(pr.stage, -1) %}
-{% set bad = pr.stage in ("checks_failed", "changes_requested", "failed") %}
+{% set deploy = pr.stage in ("deploying", "deployed", "deploy_failed", "deploy_unknown") %}
+{% set steps = ("Opened", "Checks", "Your merge", "Merged") + (("Deployed",) if deploy else ()) %}
+{% set at = {"opening": 0, "checks_running": 1, "checks_failed": 1, "changes_requested": 2, "waiting_for_merge": 2, "merged": 4,
+             "deploying": 4, "deploy_failed": 4, "deploy_unknown": 4, "deployed": 5}.get(pr.stage, -1) %}
+{% set bad = pr.stage in ("checks_failed", "changes_requested", "failed", "deploy_failed") %}
 <section class="pr-block st-{{ pr.stage }}" aria-labelledby="h-pr">
   <header class="pr-head">
     <h2 id="h-pr"><span class="pr-mark" aria-hidden="true"></span>{{ pr.kind|capitalize }}</h2>
-    <span class="pr-status {{ 'is-bad' if bad else ('is-go' if pr.stage == 'waiting_for_merge' else ('is-done' if pr.stage == 'merged' else ('is-closed' if pr.stage == 'closed' else ''))) }}">{{ pr.label }}</span>
+    <span class="pr-status {{ 'is-bad' if bad else ('is-go' if pr.stage == 'waiting_for_merge' else ('is-done' if pr.stage in ('merged', 'deployed') else ('is-closed' if pr.stage in ('closed', 'deploy_unknown') else ''))) }}">{{ pr.label }}</span>
     {% if linked and pr.stage != "waiting_for_merge" %}<a class="pr-link" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer">{{ name|capitalize }}<span class="sr"> (opens in a new tab)</span></a>{% endif %}
   </header>
   {% if pr.unit_task_id != t.id %}<p class="pr-note muted">This task's work goes into the {{ pr.kind }} of <a href="/tasks/{{ pr.unit_task_id }}">{{ pr.ref }}</a>{% if pr.title %}, {{ pr.title }}{% endif %}.</p>{% endif %}
   {% if at >= 0 %}
   <ol class="pr-steps" aria-label="Where the {{ pr.kind }} is">
-    {% for step in ("Opened", "Checks", "Your merge", "Merged") %}
+    {% for step in steps %}
     <li class="{{ 'is-done' if loop.index0 < at }}{{ 'is-current' if loop.index0 == at }}{{ ' is-bad' if bad and loop.index0 == at }}"{% if loop.index0 == at %} aria-current="step"{% endif %}><span class="pr-step-dot" aria-hidden="true"></span>{{ step }}</li>
     {% endfor %}
   </ol>
@@ -30,15 +33,31 @@
     {%- elif pr.stage == "changes_requested" %}A reviewer asked for changes. The agent gets their comments.
     {%- elif pr.stage == "waiting_for_merge" %}Checks passed. Review it and merge it there; VibeTrack sees the merge and closes this task.
     {%- elif pr.stage == "merged" %}Merged{% if pr.merge_sha %} as <code>{{ pr.merge_sha[:7] }}</code>{% endif %}. The task is closed.
+    {%- elif pr.stage == "deploying" %}Merged{% if pr.merge_sha %} as <code>{{ pr.merge_sha[:7] }}</code>{% endif %}. {% if pr.deploy_state == "running" %}The host is deploying it{% else %}Waiting for the host to start the deploy{% endif %}; the task is closed and there is nothing to do.
+    {%- elif pr.stage == "deployed" %}Merged{% if pr.merge_sha %} as <code>{{ pr.merge_sha[:7] }}</code>{% endif %} and deployed. The task is closed.
+    {%- elif pr.stage == "deploy_failed" %}Merged{% if pr.merge_sha %} as <code>{{ pr.merge_sha[:7] }}</code>{% endif %}, but a workflow the host ran for it failed: the deploy, or another job such as tests or lint (named below). The change is in {{ pr.base or "the base branch" }} already: reply to the agent to have it fixed in a new {{ pr.kind }}, or close the task.
+    {%- elif pr.stage == "deploy_unknown" %}Merged{% if pr.merge_sha %} as <code>{{ pr.merge_sha[:7] }}</code>{% endif %}. VibeTrack stopped watching the deploy before it ended, or while it waited for a manual step; look at it on the host.
     {%- elif pr.stage == "closed" %}Closed on the host without merging. The task stays in Review: reply to the agent, or merge it here.
     {%- elif pr.stage == "failed" %}VibeTrack could not deliver this. Fix what the message says, then try again. Merging here still works.
     {%- endif %}</p>
   {% if pr.stage == "collecting" and pr.total %}
   <p class="pr-progress"><progress class="subtasks-progress" max="{{ pr.total }}" value="{{ pr.landed }}" aria-label="Subtasks in">{{ pr.landed }} of {{ pr.total }}</progress> <span class="muted">{{ pr.landed }} of {{ pr.total }} subtasks in</span></p>
   {% endif %}
+  {% set stranded = pr.stranded if pr.stranded is defined else [] %}
+  {% for s in stranded %}
+  <div class="epic-offer">
+    <span class="epic-offer-text"><strong>{{ s.ref }} is closed, not merged</strong>
+      <span>{{ s.title }}. It was closed without Accept, so its changes are not in the branch. {% if s.queued %}They are in the merge queue now.{% else %}The {{ pr.kind }} waits for them: open it and press Accept, or Discard.{% endif %}</span></span>
+    <a class="btn primary" href="/tasks/{{ s.id }}">Open</a>
+  </div>
+  {% endfor %}
   {% if pr.fixes %}<p class="pr-note muted">Fix attempts: {{ pr.fixes }} of {{ pr.max_fixes }}.</p>{% endif %}
   {% if pr.error %}<p class="pr-error" role="alert">{{ pr.error }}</p>{% endif %}
   {% if pr.base_note %}<p class="pr-note">{{ pr.base_note }}</p>{% endif %}
+  {% if pr.deploy_url and pr.deploy_url.startswith(("https://", "http://")) and deploy %}<p class="pr-note"><a href="{{ pr.deploy_url }}" target="_blank" rel="noopener noreferrer">The deploy on the host<span class="sr"> (opens in a new tab)</span></a></p>{% endif %}
+  {% if pr.stage == "deploy_failed" and pr.deploy_error %}<pre class="mp-detail">{{ pr.deploy_error }}</pre>{% endif %}
+  {% if pr.stage == "deploy_unknown" and pr.deploy_error %}<p class="pr-note">{{ pr.deploy_error }}</p>{% endif %}
+  {% if pr.verify_label %}<p class="pr-note{{ ' muted' if pr.verify_state in ('queued', 'yes', 'stopped') }}">{{ pr.verify_label }}{% if pr.verify_run_id %} (<a href="/runs/{{ pr.verify_run_id }}">run {{ pr.verify_run_id }}</a>){% endif %}.</p>{% endif %}
   {% if pr.can_retry or (pr.stage == "waiting_for_merge" and linked) %}
   <div class="pr-actions">
     {% if pr.stage == "waiting_for_merge" and linked %}

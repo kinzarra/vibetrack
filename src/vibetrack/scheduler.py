@@ -40,7 +40,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from vibetrack import (
-    __version__, agents, db, delivery, housekeeping, mergequeue, paths, plans, repolock, restart, runner, schedule, settings,
+    __version__, agents, claudecheck, db, delivery, housekeeping, mergequeue, paths, plans, repolock, restart, runner, schedule, settings,
     taskqueue,
     updates,
 )
@@ -436,6 +436,7 @@ class Daemon:
                     self.tick(conn)
                 except Exception as exc:  # one bad tick must not kill the daemon
                     print(f"tick failed: {exc!r}", flush=True)
+                claudecheck.maybe_check_async()  # is Claude Code installed and signed in: the dashboard says
                 self.stopping.wait(self.tick_sec)
         finally:
             conn.close()

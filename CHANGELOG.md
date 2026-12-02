@@ -9,6 +9,28 @@ title in italics on the next line, then `### Added`, `### Changed` and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+_One-command install, deploy tracking and trusted actions_
+
+### Added
+- **One-command install**: `curl -fsSL https://raw.githubusercontent.com/kinzarra/vibetrack/main/install.sh | bash` installs what is missing (git, uv, Claude Code), downloads VibeTrack, signs you in to Claude and opens the dashboard. The step-by-step guide now explains every command and what to do when one fails.
+- **Claude Code not installed or not signed in**: the dashboard says so at the top of every page, with the steps to fix it and a Check again button, instead of letting tasks fail. The scheduler asks Claude Code itself now and then; no tokens are spent.
+- **New project**: a click on "Add repository folders" opens the Mac's own folder dialog. Dragging from the folder browser works as before.
+- **Deploy tracking**: after a pull or merge request is merged, VibeTrack watches what the host runs for the merged commit on the base branch (GitHub Actions workflow runs of the push, GitLab pipelines), about once a minute and for an hour at most. The task stays Done; its feed says "Deployed" with the run's link, and the pull request block, the board card and Home show "Merged, deploying", "Deployed" or "Deploy failed". Only runs of the push count; when one fails (the deploy, or a test or lint job: VibeTrack cannot tell), the task goes back to Review with the failed workflow and job and the end of its log, and is listed on Home, so you decide: reply to the agent for a fix in a new pull request, or close. A run the host cancelled for a newer one is no alarm, and a GitLab pipeline waiting for a manual job is not taken for a deploy. A repository that runs nothing for the merge stays quiet. Optional, per project in Delivery: **Check the result after it is deployed** with your own **How to check** text; the task's agent then looks at the live system once (it reads and looks: the code, web pages, the browser if it has it; it cannot run commands or change files) and answers yes, no or unsure. Yes adds a note; anything else brings the task back to Review with what it saw. Agents reading a task through MCP see the deploy as well.
+- **Trusted actions**: tell a project once, in your own words, which servers and services are yours and what agents may do there without asking (its settings, "Trusted actions"). Every run of the project hands the text to Claude Code's safety check, keeping its own rules, and to the agent, so a background run no longer stops at your own server with nobody to ask. When a run in Auto was refused something, the Blocked task lists the refused actions (passwords and tokens hidden) and the exact text **Allow in this project and continue** adds: one click allows exactly those commands, as written, in the project's text and sends the task back to its agent. A run refused by its access settings (Edits only, Locked, an epic's plan, the check after a deploy) lists them with where to change that instead. An agent that was refused now names the action instead of guessing at the cause.
+
+### Changed
+- **Home**: the cards under the main column sit in two columns on a wide screen.
+- **Agents page**: each card shows what the agent is working on or did last, its workload, and its model and permissions in plain words.
+- **Usage page**: clearer limit bars, the working profiles as cards with the active one marked, and the most expensive tasks as a table.
+- **Epic plan**: the agent and model of each planned subtask are labelled, and "Refine the plan" is a field of its own.
+- **Folder browser**: VibeTrack's own folder is listed last and named as such, so it is not the first suggestion for a new project.
+
+### Fixed
+- **`vibetrack open`** checks that the dashboard answers before it opens the browser. When it does not, it says why and what to run: VibeTrack is not started, another program uses its port, or the daemon needs a restart. It used to print the link and open an empty page.
+- **Done by hand no longer strands an agent's work**: moving a task to Done with the status buttons, the board or Approve, without Accept, left its changes on the run's branch, unmerged and with no way back. Now a subtask of an epic that becomes one pull request goes through the merge queue instead (as if you pressed Accept) and is Done once its work is in the epic's branch; any other task with unmerged changes stays where it was and asks you to Accept or Discard them first. A task closed this way earlier shows "Closed, but its changes were never merged" with Accept and Discard on its page; Accept merges them and the task stays Done. The epic page and its pull request block name the subtasks that are closed but not merged, count only the work that is in, and the pull request and the subtasks that depend on them wait until it is. A subtask's Accept button no longer reads "Merge locally instead": it lands in the epic's branch.
+- **Usage**: runs of an agent you deleted keep its name in "By agent" ("Frontend (deleted)"); they used to be listed as "No agent". Runs of an agent deleted before this version show as "Deleted agent".
+
 ## [0.7.0] - 2026-12-02
 _Pull requests, and a guide for every project_
 

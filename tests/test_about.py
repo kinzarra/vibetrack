@@ -241,8 +241,8 @@ def test_changelog_never_raises():
 
 def test_repository_changelog_is_complete():
     releases = about.load_changelog(REPO_CHANGELOG)
-    assert [r["version"] for r in releases] == ["0.7.0", "0.6.0", "0.5.0", "0.4.0", "0.3.0", "0.2.0", "0.1.0"]
-    assert releases[0]["title"] == "Pull requests, and a guide for every project"
+    assert [r["version"] for r in releases] == ["0.8.0", "0.7.0", "0.6.0", "0.5.0", "0.4.0", "0.3.0", "0.2.0", "0.1.0"]
+    assert releases[0]["title"] == "One-command install, deploy tracking and trusted actions"
     assert all(r["date"] and r["groups"] for r in releases)
 
 
@@ -257,7 +257,7 @@ def test_current_version_is_linked_from_about_and_highlighted_in_release_notes(c
     assert response.status_code == 200 and ">Installed<" in response.text
     assert 'href="/about/releases?version=0.3.0" aria-current="page"' in response.text
     newest = client.get("/about/releases").text
-    assert "Pull requests, and a guide for every project" in newest and ">Installed<" not in newest
+    assert "One-command install, deploy tracking and trusted actions" in newest and ">Installed<" not in newest
     assert client.get("/about/releases?version=99.0.0").status_code == 404
 
 
@@ -265,7 +265,7 @@ def test_unknown_version_shows_latest_entry(client, monkeypatch):
     monkeypatch.setattr(vibetrack, "__version__", "0.0.1")
     html = client.get("/about").text
     assert "is-current" not in html
-    assert "What's new in 0.7.0" in html
+    assert "What's new in 0.8.0" in html
     assert "Released <time" not in html
 
 
@@ -341,3 +341,71 @@ def test_about_is_in_the_nav_with_an_update_dot_until_seen(client, token):
     assert 'href="/about"' in page and "nav-dot" in page and f"VibeTrack v{vibetrack.__version__}" in page
     assert client.post("/about/seen", headers={"X-VT-Token": token}).status_code == 204
     assert "nav-dot" not in client.get("/tasks").text
+
+
+def test_the_installer_is_valid_shell_and_never_asks_for_root():
+    import subprocess
+    from pathlib import Path
+    script = Path(__file__).resolve().parents[1] / "install.sh"
+    assert subprocess.run(["bash", "-n", str(script)], capture_output=True).returncode == 0
+    code = [line for line in script.read_text().splitlines() if not line.lstrip().startswith("#")]
+    assert not any("sudo " in line for line in code)
+    assert script.stat().st_mode & 0o111
+
+
+def free_port() -> int:
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_open_says_why_the_dashboard_would_not_open(home, monkeypatch, capsys):
+    import socket
+
+    from vibetrack import cli, launchd
+    port = free_port()
+    monkeypatch.setenv("VIBETRACK_PORT", str(port))
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: pytest.fail("the browser must not be opened"))
+
+    monkeypatch.setattr(launchd, "is_loaded", lambda: False)
+    assert "uv run vibetrack install" in cli.dashboard_problem()
+    monkeypatch.setattr(launchd, "is_loaded", lambda: True)
+    assert "restart --now" in cli.dashboard_problem() and "daemon.log" in cli.dashboard_problem()
+
+    with socket.socket() as other:  # another program holds the port and is not VibeTrack
+        other.bind(("127.0.0.1", port))
+        other.listen(5)
+        assert f"another program is using port {port}" in cli.dashboard_problem()
+        with pytest.raises(SystemExit):
+            cli.main(["open"])
+    assert "The dashboard is not running" in capsys.readouterr().err
+
+
+def test_open_goes_on_when_the_dashboard_answers(home, monkeypatch, capsys):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from vibetrack import cli
+
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok":true}')
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Health)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("VIBETRACK_PORT", str(server.server_address[1]))
+    opened = []
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **k: opened.append(cmd))
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url: opened.append(["open", url]))
+    try:
+        assert cli.dashboard_problem() is None
+        cli.main(["open"])
+    finally:
+        server.shutdown()
+    assert opened and "dashboard: http://127.0.0.1" in capsys.readouterr().out
