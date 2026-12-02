@@ -6,6 +6,8 @@
 <div class="form-layout project-edit-layout">
   <div class="form-stack form-main-stack">
     {% include "partials/project_edit_name.html" %}
+    {% include "partials/project_edit_brief.html" %}
+    {% include "partials/project_edit_guide.html" %}
     {% include "partials/project_edit_agent.html" %}
     {% include "partials/project_edit_reviewer.html" %}
     {% include "partials/project_edit_escalate.html" %}
@@ -14,6 +16,7 @@
   <div class="form-stack form-aside-stack">
     {% include "partials/project_edit_git.html" %}
     {% include "partials/project_edit_merge.html" %}
+    {% include "partials/project_edit_delivery.html" %}
     <section class="project-panel project-danger" aria-labelledby="project-delete-title">
       <div>
         <h2 id="project-delete-title">Delete project</h2>

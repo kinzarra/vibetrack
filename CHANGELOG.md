@@ -9,35 +9,42 @@ title in italics on the next line, then `### Added`, `### Changed` and
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-02
+_Pull requests, and a guide for every project_
+
+### Added
+- **About the project**: describe a project in your own words when you create it or on its page (what the system is, how its folders fit together, what you are working towards, the rules), and say what lives in each folder. Agents get these notes with every task.
+- **Project guide**: Claude reads your notes and the project's folders, read-only, and drafts one document for every agent: what the system is, a map of the folders, how the parts connect, where a change goes and the rules. Nothing is used until you approve it; then every run of the project, the Product Owner's planning and a Claude Code session that takes a task get it. Edit it by hand, ask Claude to update it with a note, or download it as Markdown.
+- **Pull requests**: a project can deliver its work as pull requests (GitHub) or merge requests (GitLab, also self-hosted) instead of merging locally. When a task's run finishes with changes, VibeTrack pushes its branch with your own git login and opens the pull request against the base branch, with no Accept click; later runs push to the same one. It watches it about once a minute: merged on the host closes the task as Done, moves your local main forward when it is clean and removes the worktree and branch; failing checks go back to the agent with the failed log (twice at most); review comments of collaborators go to the agent as a reply, quoted as text from the pull request. New runs start from the freshly fetched base. A task can override its project (merge locally, or open a pull request). An epic is one pull request: its subtasks start from the epic's branch, land in it when accepted (never in your main), and the pull request opens once all of them are in. Tokens are kept per host in a private file agents cannot read (or borrowed from `gh` / `glab` when they are logged in); a problem shows as a readable reason with Retry, and Accept still merges locally. In the dashboard: a Delivery panel on the project's page (merge locally or open a pull or merge request, an optional base branch, and a ready or not ready line per folder with a Check connection button), a Connections tab in the top navigation to connect a host with a token and see how to make one, a pull request block on the task page that follows the request (opened, checks, your merge, merged; failed and closed shown apart) with the link as the main button when it waits for you, a small chip on board cards ("PR #12 · waiting for you"), a "Waiting for your merge" block on Home, and a Result choice on the task form.
+- **Copy buttons in the task feed and the run log**: every run answer, review and note in a task's Activity has a Copy button that copies the text as written (Markdown); on a run page the Result and each step of the log (a message, a tool call, an output) can be copied the same way.
+- **Only this folder**: a task of a project with several folders can be limited to its own one. Tick "Only this folder" under Repository: Claude changes files only there, reads the other folders, and reports a change needed elsewhere instead of making it. Such tasks of one project run side by side.
+- **Connections**: the button on the page opens GitHub's or GitLab's token page with the name and the rights VibeTrack needs already chosen, so only the expiry date is left to pick. One token covers every repository you can push to. Choosing the service fills in its address.
+
+### Changed
+- **Epics**: an approved epic's page counts its closed subtasks and names the one that waits for your review or is blocked, with a button to it, so it is clear why the rest have not started.
+- **Epic plan**: the Product Owner's plan is a list of rows, one per subtask, with the same check boxes and pickers as the rest of the app, instead of a plain table.
+- **Connections** is a tab at the top; the footer keeps only the version.
+- **Guide**: the getting-started guide and the README are in English only.
+- **Projects page**: Agent and Guide sit side by side on one line, so a project card no longer splits into two columns with its content squeezed to the left.
+- **Project settings**: Default agent now looks like Reviewer and Escalation (the title on the left, the picker and Save on the right, the small print behind a disclosure).
+- **Task form**: the Repository picker shows what you wrote about the chosen folder.
+
+### Fixed
+- **SVG logos**: a file nested thousands of levels deep is refused with a message instead of an error page.
+- **`vibetrack run`, `merge` and `runs` with an id like `LAND-12`** now mean task 12 of project LAND. Before, the project key was ignored and the task with the global id 12 was taken, which could be a task of another project.
+- **Epics in Review**: an epic whose plan is ready no longer shows a Changes block with "The changes cannot be read: branch ... no longer exists" and an Accept button that ends in "Merge failed". Planning only reads the repository, so there is nothing to merge: approve the plan instead.
+- **Task feed and run log while a run works**: an answer opened with "Show all", or a log output opened or closed, no longer folds back every few seconds when the page refreshes, so the page stops jumping while you scroll; and while you select text in the feed or the log it is not redrawn, so the selection stays until you copy it.
+- **New task form**: the Priority list opens as the same styled list as Project and Assignee instead of the browser's grey menu, and check boxes (Epic, Only this folder and the rest) are drawn in the app's style.
+- **Parent task** and **Depends on** now suggest tasks of the chosen project as you type a number, an id like LAND-12 or part of a title.
+- **Monorepos**: when several folders of one git repository are registered in a project (`backend`, `web/admin`), a run now gets all of them from its own worktree. Before, only the task's folder was isolated and the others were your real folders, which the agent could change directly.
+- **SVG logos** can be uploaded for a project. The file is rebuilt first (scripts, links and anything but plain drawing are dropped), so it is safe to show.
+
 ## [0.6.0] - 2026-12-02
 _Your team, on a budget_
 
 ### Added
 - **Epics**: tick "Epic" on a big task and a Product Owner agent reads your project, splits the work into subtasks for the right agents (design to the designer, server work to the backend engineer) with a model each, and shows you the plan. Approve it and the subtasks run in a safe order; the epic comes back to you when they are done.
-- **Architect** and **Team Lead** roles in the agent gallery: Opus, high effort, Edits only; they read the code and git history and change only docs and plans.
-- Backups of the database: a copy before every migration and one a day in `~/.vibetrack/backups`, the last seven kept.
-
-### Changed
-- On the agent form, the tick on a selected Model or Effort option sits next to its label instead of at the edge of the box.
-- A dashboard tab in the background stops polling; open tabs poll every 5 seconds instead of 3 (a running run's log still every 3).
-- A request that fails (a server error, no connection, no answer in 30 seconds) says so instead of a button that seems to do nothing.
-- The scheduler's queries on every tick use indexes instead of reading whole tables.
-
-### Fixed
-- Test runs no longer leave daemons running for days: a daemon started by a test stops as soon as the test process is gone, and each test module stops the daemons it started. 18 such daemons were found on the developer's Mac.
-- Spotlight no longer indexes run worktrees (each a full checkout, often with its own `.venv`): they now live in `~/.vibetrack/worktrees.noindex`.
-
-### Changed
-- Fewer merge conflicts, so fewer agent runs to settle them (a quarter of a week's usage went there): `CHANGELOG.md` merges by keeping both sides, and asset URLs carry a hash of the file instead of hand-bumped `?v=` numbers.
-- The database is compacted once a week when a fifth of it is free and no run is working.
-- Agents are told to work economically: read only what the task needs, run only the relevant tests while iterating and the full suite once at the end.
-
-### Added
-- **Usage** page: how much of your subscription the agents use now and this week, a forecast of when the 5-hour window runs out, the runs by agent and by model, the most expensive tasks, and how many runs were wasted (cut off, stopped, done again).
-- Three profiles, **Economy**, **Balance** and **Maximum**, set how hard agents work in one click: how many at once, how much opus, how many tasks wake after the limit resets, and when the queue pauses for the rest of the week. Every value can be fine-tuned.
-- **Auto** model for agents and tasks: VibeTrack picks per run, haiku for text-only work, sonnet for ordinary work, opus for risky work (migrations, schema, security, architecture) or after two failed runs, within an opus limit. The run page shows the model and why.
-- **Epics**: tick "Epic" on a new task (or "Turn into an epic"), and a Product Owner agent reads the project without changing it and proposes subtasks, each with an agent, a model and acceptance criteria. Subtasks that change the same files run one after another. Approve the plan (drop subtasks, change agents or models) or send notes to plan again; approved subtasks go to the queue, and the epic comes back to Review when they are all closed.
-- A **Product Owner** role in the agent gallery.
+- **Product Owner**, **Architect** and **Team Lead** roles in the agent gallery.
 - **Auto** model: VibeTrack picks a model per task, a light one for text, the standard one for ordinary work, the strongest one only for risky work or after two failed tries. The run page says which and why.
 - **Usage** page: how much of your subscription agents use, when the 5-hour window runs out at this pace, spend by agent and by model, the most expensive tasks and the wasted runs. Profiles **Economy**, **Balance** and **Maximum** set how hard agents work in one click.
 - **Blocked** status: a task whose agent is stuck waits in a column of its own with the reason, and the person or agent you named (**When blocked, tell**) hears about it. Answer it and the agent continues.

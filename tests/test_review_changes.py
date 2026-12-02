@@ -601,3 +601,35 @@ def test_a_base_that_main_left_behind_is_shown(client, conn, repo, moved, words)
 def test_a_current_base_shows_no_stale_note(client, conn, repo):
     task, run, root = worked(conn, repo)
     assert "The branch was made from an older version" not in client.get(f"/tasks/{task}").text
+
+
+def test_a_planning_run_leaves_no_branch_to_merge(client, conn, repo):
+    """The Product Owner only reads: its worktree and branch go with the run,
+    and Review of the epic offers no changes to accept."""
+    project = store.create_project(conn, "Site", "SITE", [str(repo)])
+    epic = store.create_task(conn, project, "Big thing", "plan it")
+    store.set_status(conn, epic, "in_progress")
+    run_id = db.queue_run(conn, epic, "manual", purpose="plan")
+    runner.execute(run_id, threading.Event(), runner.Registry())
+    run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    assert (run["worktree"], run["branch"], run["base_commit"]) == (None, None, None)
+    assert "vibetrack/" not in git(repo, "branch", "--list") and "worktrees" not in worktree_list(repo)
+    assert runchanges.latest_run(conn, epic) is None
+    conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (epic,))
+    page = client.get(f"/tasks/{epic}").text
+    assert 'id="review-changes"' not in page and "cannot be read" not in page
+    with pytest.raises(store.Invalid):
+        runchanges.accept(conn, epic)
+
+
+def test_the_cli_takes_a_task_by_its_project_and_number(conn, repo, capsys):
+    """`vibetrack run SHOP-1` is task 1 of SHOP, not the task whose global id is 1."""
+    site = store.create_project(conn, "Site", "SITE", [str(repo)])
+    shop = store.create_project(conn, "Shop", "SHOP", [str(repo)])
+    first = store.create_task(conn, site, "Site work", "do it")
+    other = store.create_task(conn, shop, "Shop work", "do it")
+    assert (first, other) == (1, 2) and store.ref_of(conn, other) == "SHOP-1"
+    cli.main(["run", "SHOP-1"])
+    assert [r["task_id"] for r in conn.execute("SELECT task_id FROM runs")] == [other]
+    with pytest.raises(SystemExit):
+        cli.main(["run", "NOPE-1"])

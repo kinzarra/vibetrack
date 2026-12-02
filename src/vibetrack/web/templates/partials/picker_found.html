@@ -4,7 +4,7 @@
 <ul class="pick-list" aria-label="Repositories">
   {% for r in shown %}
   <li>
-    <button type="button" class="pick-row"{% if t == "new" %} draggable="true"{% endif %}
+    <button type="button" class="pick-row"{% if t == "new" %} draggable="true" data-repo-path="{{ r.path }}"{% endif %}
             hx-get="/partials/repo-pick?{{ {'target': t, 'path': r.path}|urlencode }}"
             {% if t == "new" %}hx-target="#repo-inputs" hx-swap="beforeend" hx-include="#f-name, #f-key, #repo-inputs"{% else %}hx-target="#addrepo-{{ t }}" hx-swap="outerHTML" hx-include="#addrepo-label-{{ t }}"{% endif %}
             title="{{ r.path }}"><span class="leaf">{{ r.name }}</span><span class="parent">{{ r.parent }}</span><span class="pick-add" aria-hidden="true">Add</span></button>

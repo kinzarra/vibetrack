@@ -1,0 +1,488 @@
+"""Where pull requests live: GitHub (pull requests) and GitLab (merge
+requests), over their HTTP APIs with the standard library only. See
+delivery.py for what VibeTrack does with them, connections.py for the tokens.
+
+Why HTTP and not the `gh` / `glab` command lines: neither has to be
+installed, and GitLab works the same way as GitHub. Pushing stays plain
+`git push` with the person's own git credentials; the API is only for the
+pull request itself.
+
+Both providers have one small interface (`Provider`): who the token belongs
+to, the default branch, find / open / close a pull request, `view` it (state,
+merge sha, checks, review, feedback), whether a feedback author is trusted,
+and the tail of a failed check's log.
+
+The token: sent only in the `Authorization` header, only to the host it was
+saved for (a redirect is followed without it, as GitHub's log downloads
+need), never in a URL, an error text, a log or the database.
+Every call has a timeout. A failure is a `HostError` whose message is a
+sentence a person can read.
+
+The API address is `https://api.github.com` for github.com,
+`https://HOST/api/v3` for GitHub Enterprise and `https://HOST/api/v4` for
+GitLab; `VIBETRACK_API_BASE_<HOST>` (the host in capitals, other characters
+as `_`) replaces it, which is how the tests point it at a local stub.
+"""
+
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+
+HTTP_TIMEOUT = 30
+LOG_LIMIT = 200_000  # bytes of a job log read at most (its tail is what matters)
+READ_LIMIT = 5_000_000
+USER_AGENT = "vibetrack"
+KINDS = ("github", "gitlab")
+WORDS = {"github": "pull request", "gitlab": "merge request"}  # what the UI calls one
+KNOWN_HOSTS = {"github.com": "github", "gitlab.com": "gitlab"}
+GITHUB_TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
+GITLAB_DEVELOPER = 30  # access level Developer; Maintainer 40, Owner 50
+FAILED_CONCLUSIONS = ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR")
+HOST_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?")
+SCP_URL = re.compile(r"^(?:[\w.-]+@)?(?P<host>[A-Za-z0-9.-]+):(?!//)(?P<path>.+)$")
+
+
+class HostError(Exception):
+    """The host could not do what was asked; the message says why, for a
+    person. `status` is the HTTP status (0 when there was no answer)."""
+
+    def __init__(self, message: str, detail: str = "", status: int = 0) -> None:
+        super().__init__(message)
+        self.detail, self.status = detail, status
+
+
+@dataclass(frozen=True)
+class Remote:
+    """A repository on a host: `host` ("github.com"), `slug` ("owner/name";
+    GitLab: "group/sub/name") and `kind` ("github", "gitlab"; None when the
+    host is not known yet)."""
+    host: str
+    slug: str
+    kind: str | None
+
+
+@dataclass(frozen=True)
+class Opened:
+    number: int
+    url: str
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    state: str  # "pending", "passing" or "failing"
+    ref: str = ""  # what `failed_log` needs (a job id)
+
+
+@dataclass
+class View:
+    """A pull request as the host sees it now."""
+    number: int
+    url: str
+    state: str  # "open", "merged" or "closed"
+    head_sha: str
+    merge_sha: str | None
+    review: str = "none"  # "none", "approved" or "changes_requested"
+    checks: list[Check] = field(default_factory=list)
+    # reviews and comments, oldest first: {"id", "kind", "author", "author_id",
+    # "association", "state", "body", "at", "path", "line"}
+    feedback: list[dict] = field(default_factory=list)
+
+    @property
+    def checks_state(self) -> str:
+        """One word for all checks: none, pending, passing or failing."""
+        if not self.checks:
+            return "none"
+        states = {c.state for c in self.checks}
+        if "failing" in states:
+            return "failing"
+        return "pending" if "pending" in states else "passing"
+
+
+# ------------------------------------------------------------ remotes
+
+
+def parse_remote(url: str | None, kind_of=None) -> Remote | None:
+    """The host and repository an `origin` URL points at (ssh `git@host:a/b.git`,
+    `ssh://git@host:22/a/b`, `https://[user@]host[:port]/a/b(.git)`); None for a
+    local path or anything else. `kind_of(host)` names the provider of a host
+    that is neither github.com nor gitlab.com (a saved connection)."""
+    url = (url or "").strip()
+    host = path = None
+    parsed = urllib.parse.urlsplit(url) if "://" in url else None
+    if parsed is not None and parsed.scheme in ("https", "http", "ssh", "git+ssh") and parsed.hostname:
+        host = parsed.hostname.lower()
+        if parsed.scheme in ("https", "http") and parsed.port:
+            host = f"{host}:{parsed.port}"
+        path = parsed.path
+    elif parsed is None and (match := SCP_URL.match(url)) and "/" not in match["host"]:
+        host, path = match["host"].lower(), match["path"]
+    if not host or not path:
+        return None
+    slug = path.strip("/")
+    if slug.endswith(".git"):
+        slug = slug[:-4]
+    parts = [p for p in slug.split("/") if p]
+    if len(parts) < 2 or any(p in (".", "..") for p in parts):
+        return None
+    if host.startswith("www."):
+        host = host[4:]
+    kind = KNOWN_HOSTS.get(host) or (kind_of(host) if kind_of else None)
+    if kind == "github" and len(parts) != 2:
+        return None
+    return Remote(host, "/".join(parts), kind)
+
+
+def api_base(kind: str, host: str) -> str:
+    override = os.environ.get("VIBETRACK_API_BASE_" + re.sub(r"[^A-Z0-9]", "_", host.upper()))
+    if override:
+        return override.rstrip("/")
+    if kind == "github":
+        return "https://api.github.com" if host == "github.com" else f"https://{host}/api/v3"
+    return f"https://{host}/api/v4"
+
+
+# ---------------------------------------------------------- transport
+
+
+# The token is an "unredirected" header (`Client.raw`): urllib does not carry it
+# to the address of a redirect, so a redirect to another host (GitHub's log
+# downloads) gets no token.
+_opener = urllib.request.build_opener()
+
+
+def scrub(text: str, token: str | None) -> str:
+    return text.replace(token, "[token]") if token else text
+
+
+class Client:
+    """Calls to one host's API with one token."""
+
+    def __init__(self, kind: str, host: str, token: str | None) -> None:
+        self.kind, self.host, self.token = kind, host, token
+        self.base = api_base(kind, host)
+
+    def headers(self) -> dict:
+        out = {"User-Agent": USER_AGENT}
+        if self.kind == "github":
+            out.update({"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+        else:
+            out["Accept"] = "application/json"
+        return out
+
+    def raw(self, method: str, path: str, body: dict | None = None, query: dict | None = None,
+            limit: int = READ_LIMIT) -> bytes:
+        if not self.token:
+            raise HostError(f"There is no token for {self.host}. Add one on the Connections page.")
+        url = self.base + path + ("?" + urllib.parse.urlencode(query, doseq=True) if query else "")
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(url, data=data, method=method, headers=self.headers())
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        # never sent on to the address of a redirect (see `_opener`)
+        request.add_unredirected_header("Authorization", f"Bearer {self.token}")
+        try:
+            with _opener.open(request, timeout=HTTP_TIMEOUT) as answer:
+                return answer.read(limit)
+        except urllib.error.HTTPError as exc:
+            try:
+                text = exc.read(4000).decode("utf-8", "replace")
+            except OSError:
+                text = ""
+            raise HostError(self.explain(exc.code, text), scrub(text, self.token)[:2000], exc.code) from None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise HostError(f"{self.host} could not be reached ({scrub(str(reason), self.token)[:200]}). "
+                            "It is tried again.") from None
+
+    def json(self, method: str, path: str, body: dict | None = None, query: dict | None = None):
+        raw = self.raw(method, path, body, query)
+        try:
+            return json.loads(raw or b"null")
+        except ValueError:
+            raise HostError(f"{self.host} answered with something that is not JSON.") from None
+
+    def explain(self, status: int, text: str) -> str:
+        """A sentence for a person; never the token."""
+        low = text.lower()
+        if status == 401:
+            return f"{self.host} rejected the token. Save a new one on the Connections page."
+        if status == 403 and "rate limit" in low:
+            return f"{self.host} says the API rate limit is used up. It is tried again later."
+        if status == 403:
+            return f"The token for {self.host} lacks the rights for this. See the how-to on the Connections page."
+        if status == 404:
+            return (f"{self.host} does not know this repository or pull request, or the token cannot see it. A token "
+                    "limited to chosen repositories must include this one: see the Connections page.")
+        if "no commits between" in low:
+            return "The branch has no commits that the base branch lacks, so there is nothing to open a pull request for."
+        if status in (409, 422) and "already exists" in low:
+            return "A pull request for this branch exists already."
+        try:
+            message = json.loads(text).get("message")
+        except (ValueError, AttributeError):
+            message = None
+        message = scrub(str(message), self.token)[:300] if message else f"HTTP {status}"
+        return f"{self.host} refused: {message}."
+
+
+# ---------------------------------------------------------- providers
+
+
+class Provider:
+    """The interface both hosts implement."""
+
+    kind = ""
+
+    def __init__(self, host: str, token: str | None) -> None:
+        self.host = host
+        self.client = Client(self.kind, host, token)
+
+    @property
+    def word(self) -> str:
+        return WORDS[self.kind]
+
+    def whoami(self) -> str: ...  # the login the token belongs to
+
+    def default_branch(self, slug: str) -> str: ...
+
+    def find_open(self, slug: str, head: str) -> Opened | None: ...
+
+    def open(self, slug: str, head: str, base: str, title: str, body: str) -> Opened: ...
+
+    def view(self, slug: str, number: int) -> View: ...
+
+    def trusted(self, slug: str, item: dict, me: str) -> bool: ...
+
+    def failed_log(self, slug: str, check: Check) -> str: ...
+
+    def close(self, slug: str, number: int, comment: str) -> None: ...
+
+
+class GitHub(Provider):
+    kind = "github"
+
+    def whoami(self) -> str:
+        return str((self.client.json("GET", "/user") or {}).get("login") or "")
+
+    def default_branch(self, slug: str) -> str:
+        return str((self.client.json("GET", f"/repos/{slug}") or {}).get("default_branch") or "")
+
+    def find_open(self, slug: str, head: str) -> Opened | None:
+        owner = slug.split("/")[0]
+        found = self.client.json("GET", f"/repos/{slug}/pulls", query={"head": f"{owner}:{head}", "state": "open"})
+        if not found:
+            return None
+        return Opened(int(found[0]["number"]), str(found[0].get("html_url") or ""))
+
+    def open(self, slug: str, head: str, base: str, title: str, body: str) -> Opened:
+        made = self.client.json("POST", f"/repos/{slug}/pulls",
+                                {"title": title, "head": head, "base": base, "body": body})
+        return Opened(int(made["number"]), str(made.get("html_url") or ""))
+
+    def action_checks(self, slug: str, head: str) -> list[Check]:
+        """The checks of a commit read from its GitHub Actions runs: one per
+        run, and for a failed run one per failed job (its id opens the log)."""
+        found: list[Check] = []
+        data = self.client.json("GET", f"/repos/{slug}/actions/runs", query={"head_sha": head, "per_page": 100}) or {}
+        for run in data.get("workflow_runs") or []:
+            status, conclusion = (run.get("status") or "").upper(), (run.get("conclusion") or "").upper()
+            name = str(run.get("name") or "workflow")
+            if status != "COMPLETED":
+                found.append(Check(name, "pending"))
+            elif conclusion not in FAILED_CONCLUSIONS:
+                found.append(Check(name, "passing"))
+            else:
+                jobs = self.client.json("GET", f"/repos/{slug}/actions/runs/{int(run['id'])}/jobs",
+                                        query={"filter": "latest", "per_page": 100}) or {}
+                failed = [job for job in jobs.get("jobs") or []
+                          if (job.get("conclusion") or "").upper() in FAILED_CONCLUSIONS]
+                found.extend(Check(f"{name} / {job.get('name') or 'job'}", "failing", str(job["id"])) for job in failed)
+                if not failed:
+                    found.append(Check(name, "failing"))
+        return found
+
+    def view(self, slug: str, number: int) -> View:
+        pull = self.client.json("GET", f"/repos/{slug}/pulls/{int(number)}") or {}
+        state = "merged" if pull.get("merged") or pull.get("merged_at") else (
+            "closed" if pull.get("state") == "closed" else "open")
+        head = str((pull.get("head") or {}).get("sha") or "")
+        view = View(int(pull.get("number") or number), str(pull.get("html_url") or ""), state, head,
+                    pull.get("merge_commit_sha") if state == "merged" else None)
+        if state != "open":
+            return view
+        if head:
+            try:
+                runs = self.client.json("GET", f"/repos/{slug}/commits/{head}/check-runs", query={"per_page": 100}) or {}
+            except HostError as exc:
+                # A fine-grained token may lack the Checks permission: the
+                # runs of GitHub Actions (permission Actions, read) say the same.
+                if exc.status not in (403, 404):
+                    raise
+                runs = {}
+                view.checks.extend(self.action_checks(slug, head))
+            for item in runs.get("check_runs") or []:
+                status, conclusion = (item.get("status") or "").upper(), (item.get("conclusion") or "").upper()
+                word = ("pending" if status != "COMPLETED" else
+                        "failing" if conclusion in FAILED_CONCLUSIONS else "passing")
+                actions = ((item.get("app") or {}).get("slug") or "") == "github-actions"
+                view.checks.append(Check(str(item.get("name") or "check"), word, str(item["id"]) if actions else ""))
+            status = self.client.json("GET", f"/repos/{slug}/commits/{head}/status") or {}
+            for item in status.get("statuses") or []:
+                state_word = (item.get("state") or "").upper()
+                word = "failing" if state_word in FAILED_CONCLUSIONS else "passing" if state_word == "SUCCESS" else "pending"
+                view.checks.append(Check(str(item.get("context") or "status"), word))
+        latest: dict[str, str] = {}
+        for review in self.client.json("GET", f"/repos/{slug}/pulls/{int(number)}/reviews",
+                                       query={"per_page": 100}) or []:
+            login, state_word = (review.get("user") or {}).get("login") or "", (review.get("state") or "").upper()
+            if state_word in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                latest[login] = state_word
+            view.feedback.append(self._item(review, "review", "submitted_at"))
+        if "CHANGES_REQUESTED" in latest.values():
+            view.review = "changes_requested"
+        elif "APPROVED" in latest.values():
+            view.review = "approved"
+        for comment in self.client.json("GET", f"/repos/{slug}/issues/{int(number)}/comments",
+                                        query={"per_page": 100}) or []:
+            view.feedback.append(self._item(comment, "comment", "created_at"))
+        for comment in self.client.json("GET", f"/repos/{slug}/pulls/{int(number)}/comments",
+                                        query={"per_page": 100}) or []:
+            view.feedback.append(self._item(comment, "line", "created_at"))
+        view.feedback.sort(key=lambda f: f["at"])
+        return view
+
+    @staticmethod
+    def _item(data: dict, kind: str, at: str) -> dict:
+        user = data.get("user") or {}
+        return {"id": f"{kind}-{data.get('id')}", "kind": kind, "author": str(user.get("login") or ""),
+                "author_id": user.get("id"), "association": (data.get("author_association") or "").upper(),
+                "state": (data.get("state") or "").upper(), "body": str(data.get("body") or ""),
+                "at": str(data.get(at) or ""), "path": data.get("path") or "",
+                "line": data.get("line") or data.get("original_line")}
+
+    def trusted(self, slug: str, item: dict, me: str) -> bool:
+        return bool(me) and item["author"] == me or item["association"] in GITHUB_TRUSTED
+
+    def failed_log(self, slug: str, check: Check) -> str:
+        if not check.ref:
+            return ""
+        return tail_bytes(self.client.raw("GET", f"/repos/{slug}/actions/jobs/{check.ref}/logs", limit=READ_LIMIT))
+
+    def close(self, slug: str, number: int, comment: str) -> None:
+        self.client.json("POST", f"/repos/{slug}/issues/{int(number)}/comments", {"body": comment})
+        self.client.json("PATCH", f"/repos/{slug}/pulls/{int(number)}", {"state": "closed"})
+
+
+class GitLab(Provider):
+    kind = "gitlab"
+
+    def __init__(self, host: str, token: str | None) -> None:
+        super().__init__(host, token)
+        self.levels: dict[tuple, int] = {}
+
+    @staticmethod
+    def project(slug: str) -> str:
+        return "/projects/" + urllib.parse.quote(slug, safe="")
+
+    def whoami(self) -> str:
+        return str((self.client.json("GET", "/user") or {}).get("username") or "")
+
+    def default_branch(self, slug: str) -> str:
+        return str((self.client.json("GET", self.project(slug)) or {}).get("default_branch") or "")
+
+    def find_open(self, slug: str, head: str) -> Opened | None:
+        found = self.client.json("GET", self.project(slug) + "/merge_requests",
+                                 query={"state": "opened", "source_branch": head})
+        if not found:
+            return None
+        return Opened(int(found[0]["iid"]), str(found[0].get("web_url") or ""))
+
+    def open(self, slug: str, head: str, base: str, title: str, body: str) -> Opened:
+        made = self.client.json("POST", self.project(slug) + "/merge_requests",
+                                {"source_branch": head, "target_branch": base, "title": title,
+                                 "description": body, "remove_source_branch": True})
+        return Opened(int(made["iid"]), str(made.get("web_url") or ""))
+
+    def view(self, slug: str, number: int) -> View:
+        where = self.project(slug) + f"/merge_requests/{int(number)}"
+        mr = self.client.json("GET", where) or {}
+        raw_state = mr.get("state") or ""
+        state = "merged" if raw_state == "merged" else "closed" if raw_state in ("closed", "locked") else "open"
+        view = View(int(mr.get("iid") or number), str(mr.get("web_url") or ""), state, str(mr.get("sha") or ""),
+                    (mr.get("squash_commit_sha") or mr.get("merge_commit_sha")) if state == "merged" else None)
+        if state != "open":
+            return view
+        pipeline = mr.get("head_pipeline") or mr.get("pipeline") or {}
+        status = (pipeline.get("status") or "").lower()
+        if status == "failed" and pipeline.get("id"):
+            jobs = self.client.json("GET", self.project(slug) + f"/pipelines/{int(pipeline['id'])}/jobs",
+                                    query={"scope[]": "failed", "per_page": 100}) or []
+            view.checks = [Check(str(j.get("name") or "job"), "failing", str(j.get("id") or "")) for j in jobs
+                           if not j.get("allow_failure")]
+            view.checks = view.checks or [Check("pipeline", "failing")]
+        elif status:
+            word = "passing" if status in ("success", "skipped", "manual") else (
+                "failing" if status == "canceled" else "pending")
+            view.checks = [Check("pipeline", word)]
+        if mr.get("blocking_discussions_resolved") is False:
+            view.review = "changes_requested"
+        else:
+            approvals = self.client.json("GET", where + "/approvals") or {}
+            if approvals.get("approved") is True and approvals.get("approved_by"):
+                view.review = "approved"
+        for note in self.client.json("GET", where + "/notes", query={"sort": "asc", "per_page": 100}) or []:
+            if note.get("system"):
+                continue
+            author = note.get("author") or {}
+            position = note.get("position") or {}
+            view.feedback.append({
+                "id": f"note-{note.get('id')}", "kind": "line" if position else "comment",
+                "author": str(author.get("username") or ""), "author_id": author.get("id"), "association": "",
+                "state": "", "body": str(note.get("body") or ""), "at": str(note.get("created_at") or ""),
+                "path": position.get("new_path") or "", "line": position.get("new_line")})
+        view.feedback.sort(key=lambda f: f["at"])
+        return view
+
+    def trusted(self, slug: str, item: dict, me: str) -> bool:
+        if me and item["author"] == me:
+            return True
+        if item.get("author_id") is None:
+            return False
+        key = (slug, item["author_id"])
+        if key not in self.levels:
+            try:
+                member = self.client.json("GET", self.project(slug) + f"/members/all/{int(item['author_id'])}") or {}
+                self.levels[key] = int(member.get("access_level") or 0)
+            except HostError as exc:
+                if exc.status != 404:
+                    raise
+                self.levels[key] = 0
+        return self.levels[key] >= GITLAB_DEVELOPER
+
+    def failed_log(self, slug: str, check: Check) -> str:
+        if not check.ref:
+            return ""
+        return tail_bytes(self.client.raw("GET", self.project(slug) + f"/jobs/{int(check.ref)}/trace"))
+
+    def close(self, slug: str, number: int, comment: str) -> None:
+        where = self.project(slug) + f"/merge_requests/{int(number)}"
+        self.client.json("POST", where + "/notes", {"body": comment})
+        self.client.json("PUT", where, {"state_event": "close"})
+
+
+PROVIDERS = {"github": GitHub, "gitlab": GitLab}
+
+
+def tail_bytes(raw: bytes, limit: int = LOG_LIMIT) -> str:
+    return raw[-limit:].decode("utf-8", "replace")
+
+
+def provider(kind: str, host: str, token: str | None) -> Provider:
+    if kind not in PROVIDERS:
+        raise HostError(f"Connect {host} on the Connections page first: VibeTrack does not know whether it is GitHub or GitLab.")
+    return PROVIDERS[kind](host, token)

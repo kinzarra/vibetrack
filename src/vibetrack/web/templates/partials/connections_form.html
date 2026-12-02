@@ -1,0 +1,37 @@
+{% from "partials/task_choice.html" import task_choice %}
+{# Connect a host. The token is never put back into the page: not after a save, not after an error. #}
+<section id="connect" class="project-panel" aria-labelledby="connect-title"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %}>
+  <h2 id="connect-title">Connect a host</h2>
+  <form method="post" action="/connections" hx-post="/connections" hx-target="#connections-list" hx-swap="outerHTML"
+        hx-disabled-elt="find button" class="merge-settings" autocomplete="off">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <div class="merge-field">
+      <label for="conn-host">Host</label>
+      <input id="conn-host" class="mono" name="host" type="text" maxlength="100" value="{{ form.get('host') or 'github.com' }}"
+             autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="conn-host-hint">
+      <p class="hint" id="conn-host-hint">The address of GitHub or GitLab: github.com, gitlab.com, or your company's own, like gitlab.example.com.</p>
+    </div>
+    <div class="merge-field">
+      <label for="conn-kind">Service</label>
+      {% call task_choice("project") %}
+      <select id="conn-kind" name="kind" hx-get="/partials/connections/howto" hx-include="#conn-host" hx-trigger="change" hx-target="#connections-howto" hx-swap="outerHTML">
+        <option value="github"{% if form.get("kind") != "gitlab" %} selected{% endif %}>GitHub</option>
+        <option value="gitlab"{% if form.get("kind") == "gitlab" %} selected{% endif %}>GitLab</option>
+      </select>
+      {% endcall %}
+    </div>
+    <div class="merge-field">
+      <label for="conn-token">Token</label>
+      <input id="conn-token" class="mono" name="token" type="password" maxlength="500" value="" autocomplete="off"
+             spellcheck="false" autocapitalize="off" aria-describedby="conn-token-hint">
+      <p class="hint" id="conn-token-hint">Paste it here once. VibeTrack tests it right away and never shows it again.</p>
+    </div>
+    {% if error is defined and error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
+    <div id="connections-status" aria-live="polite"></div>
+    <div class="merge-footer">
+      <span class="hint">Logged in with <code>gh</code> or <code>glab</code> already? Nothing to add: VibeTrack borrows that login.</span>
+      <button class="btn" type="submit">Connect</button>
+    </div>
+  </form>
+  {% with kind=(form.get("kind") or "github"), howto=howto %}{% include "partials/connections_howto.html" %}{% endwith %}
+</section>

@@ -94,7 +94,8 @@ def secure_home() -> Path:
     world- or group-readable. Best effort: a file it cannot change is left."""
     root = home()
     chmod_quietly(root, PRIVATE_DIR)
-    for name in ("vibetrack.db", "vibetrack.db-wal", "vibetrack.db-shm", "secret", "daemon.log", "daemon.log.1",
+    for name in ("vibetrack.db", "vibetrack.db-wal", "vibetrack.db-shm", "secret", "connections.json", "daemon.log",
+                 "daemon.log.1",
                  "daemon.lock"):
         chmod_quietly(root / name, PRIVATE_FILE)
     for folder in ("logs", "attachments"):

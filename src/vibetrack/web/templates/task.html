@@ -32,6 +32,7 @@
       </form>
     </section>
     {% endif %}
+    {% if not recurring %}{% with pr=d.pull_request, way=d.delivery_way, v=v_pr %}{% include "partials/pull_request.html" %}{% endwith %}{% endif %}
     {% if d.review %}{% include "partials/review_panel.html" %}{% elif d.blocked %}{% include "partials/blocked_panel.html" %}{% endif %}
     {% if d.epic %}{% include "partials/epic_panel.html" %}{% endif %}
     <section aria-labelledby="h-prompt">
@@ -105,9 +106,10 @@
         </div>
         <div>
           <dt>Repository</dt>
-          <dd>{% if d.run_repo %}{{ tag(d.run_repo.label) }} <code class="path" title="{{ d.run_repo.path }}">{{ d.run_repo.path|tilde }}</code>{% else %}<span class="warn">no repository</span>{% endif %}</dd>
+          <dd>{% if d.run_repo %}{{ tag(d.run_repo.label) }} <code class="path" title="{{ d.run_repo.path }}">{{ d.run_repo.path|tilde }}</code>{% if t.repo_only and d.repo_count > 1 %} <span class="tag tag-1" title="Claude changes files only in this folder; the project's other folders are read">only this folder</span>{% endif %}{% else %}<span class="warn">no repository</span>{% endif %}</dd>
         </div>
         {% if not recurring %}
+        <div><dt>Result</dt><dd>{{ d.delivery_way.text[:1]|upper }}{{ d.delivery_way.text[1:] }}</dd></div>
         <div><dt>Priority</dt><dd><span class="prio prio-{{ t.priority }}">{{ t.priority|priority_label }}</span></dd></div>
         <div><dt>Due</dt><dd>{% if t.due_at %}<span class="due{{ ' overdue' if d.overdue }}">{{ t.due_at|due_label }}{{ " · overdue" if d.overdue }}</span>{% else %}<span class="muted">no due date</span>{% endif %}</dd></div>
         {% endif %}

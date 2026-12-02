@@ -5,11 +5,19 @@ on your Mac: recurring tasks are executed by a small background scheduler,
 one-off tasks are handed to a Claude session, and every run leaves a status
 and a short summary you can read later.
 
+<p align="center">
+  <a href="https://youtube.com/shorts/adng8U3lMTw">
+    <img src="docs/demo.png" alt="Watch the VibeTrack demo on YouTube" width="360">
+  </a>
+  <br>
+  <a href="https://youtube.com/shorts/adng8U3lMTw">Watch the one-minute demo</a>
+</p>
+
 > Early prototype: the run engine, a CLI, a local web dashboard and an MCP
 > server for Claude Code sessions.
 
 **New to the command line?** Follow the step-by-step guide:
-[Getting started](docs/GETTING_STARTED.md) · [Как начать (по-русски)](docs/GETTING_STARTED.ru.md).
+[Getting started](docs/GETTING_STARTED.md).
 
 ## Requirements
 
@@ -178,7 +186,8 @@ Below it:
 - **Accept (merge)** puts the branch in the **merge queue** (below) and
   answers at once, for example "Queued for merge (2nd)". Nothing runs in the
   web request; the daemon merges it in turn. You never merge by hand:
-  conflicts and failing checks go to the agent.
+  conflicts and failing checks go to the agent. (A project set to deliver
+  pull requests works differently: see "Pull requests" below.)
 - **Discard** deletes the worktree and branch; your working copy is not
   touched and the task stays in Review (reply to try again, or mark it done).
 - After the merge the panel says "Merged into main (abc1234)" with
@@ -286,6 +295,46 @@ with your notes, see above). Review, Done and Canceled never start anything.
 To continue the agent's session with a reply, use **Back to In Progress** or
 **Send to agent**. (The Autopilot switch of earlier versions is gone: the To
 do queue and the In progress column replaced it.)
+
+### Pull requests
+
+By default a project merges locally, as described above. A project can deliver
+its work as pull requests (GitHub) or merge requests (GitLab, also a company's
+own host) instead: open the project, find **Delivery** and choose it there.
+Every project has its own setting, and a single task can be switched back to a
+local merge.
+
+- When a run finishes with changes, VibeTrack pushes the task's branch (only
+  branches named `vibetrack/...`, never the base branch, and never forced:
+  the one exception is its own branch that was already merged on the host and
+  is started again from the new base) and
+  opens the pull request. The task's card and Home show its stage with a link:
+  "Checks are running", "Checks failed", "Changes requested", "Waiting for
+  your merge".
+- You review and merge on the host. VibeTrack sees the merge within about a
+  minute, brings your working copy up to date when it is clean, and closes
+  the task. A pull request closed without merging leaves the task in Review.
+- Failing checks go back to the agent (twice at most), and so does feedback
+  you write on the pull request.
+- One pull request per task. An epic gets one for all of its subtasks: they
+  land in the epic's branch, and the pull request opens when all are in.
+- Recurring tasks and runs that change nothing open no pull request.
+
+VibeTrack talks to the host itself; nothing else has to be installed. It needs
+an access token: the **Connections** tab says for each host whether it is
+connected, and its button opens the host's token page with the name and the
+rights already chosen. The token is kept in `connections.json` in VibeTrack's
+folder, readable only by you, is sent only to its own host, and agents may not
+read it. Delivery on the project page shows, per folder, whether everything
+is ready, with **Check connection**.
+
+### Project guide
+
+On a project's page, write what the system is and what each folder is for.
+**Project guide** then has Claude read your notes and the folders (it can only
+read) and draft one document for every agent: a map of the folders, how the
+parts connect, where a change usually goes. Nothing is used until you approve
+the draft; you can edit it or write it yourself.
 
 ## Home
 

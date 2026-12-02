@@ -23,6 +23,9 @@ Reliability rules:
     start (`mergequeue.recover`). A merge is built in a worktree of its own and
     main only moves `--ff-only` to the finished commit; a merge that changed
     VibeTrack's own code asks for a restart (`--wait`);
+  * in a project that delivers pull requests (delivery.py) a single worker
+    of its own pushes finished work, opens the pull or merge request and
+    looks at the open ones about once a minute; it never blocks runs;
   * a pending restart (`vibetrack restart --wait`, see restart.py) stops all
     taking of new work; the daemon exits once the runs that work have ended.
     A stop by a signal (launchd's SIGTERM) still interrupts the runs, which
@@ -37,7 +40,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from vibetrack import (
-    __version__, agents, db, housekeeping, mergequeue, paths, plans, repolock, restart, runner, schedule, settings,
+    __version__, agents, db, delivery, housekeeping, mergequeue, paths, plans, repolock, restart, runner, schedule, settings,
     taskqueue,
     updates,
 )
@@ -138,6 +141,10 @@ class Daemon:
         # The merge queue has its own single worker: strictly one merge at a time.
         self.merge_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="merge")
         self.merging = False
+        # Pull requests (delivery.py) have a single worker of their own too: pushes and host calls
+        # never wait behind a merge, and never block a run.
+        self.delivery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deliver")
+        self.delivering = False
         self.dispatched: set[int] = set()
         self.lock = threading.Lock()
         self.stopped = False
@@ -181,6 +188,7 @@ class Daemon:
         mergequeue.settle(conn)
         if pending is None:
             self.dispatch_merge(conn)
+            self.dispatch_delivery(conn)
         db.set_meta(conn, "daemon_heartbeat", str(db.now()))
         if pending is not None:
             self.drain(conn, pending)
@@ -220,7 +228,8 @@ class Daemon:
         the daemon ends itself and launchd starts it again."""
         with self.lock:
             in_flight = len(self.dispatched)
-        working = max(restart.running_count(conn), in_flight) + (1 if self.merging else 0)
+        working = (max(restart.running_count(conn), in_flight) + (1 if self.merging else 0)
+                   + (1 if self.delivering else 0))
         if working:
             if self.waiting_logged != working:
                 self.waiting_logged = working
@@ -269,6 +278,32 @@ class Daemon:
         except RuntimeError:  # the pool is shut down: the daemon is stopping
             with self.lock:
                 self.merging = False
+
+    def dispatch_delivery(self, conn) -> None:
+        """Hand the delivery worker what is due: pushes, new pull requests, and
+        the looks at open ones (about once a minute each; nothing when there are none)."""
+        with self.lock:
+            if self.delivering or self.stopping.is_set():
+                return
+            if not delivery.has_work(conn):
+                return
+            self.delivering = True
+        try:
+            self.delivery_pool.submit(self.delivery_pass)
+        except RuntimeError:  # the pool is shut down: the daemon is stopping
+            with self.lock:
+                self.delivering = False
+
+    def delivery_pass(self) -> None:
+        conn = db.connect()
+        try:
+            delivery.process(conn, self.stopping)
+        except Exception as exc:  # noqa: BLE001 - a crash must not stop the daemon or leave the flag set
+            print(f"pull request delivery crashed: {exc!r}", flush=True)
+        finally:
+            conn.close()
+            with self.lock:
+                self.delivering = False
 
     def merge_pass(self) -> None:
         """Merge waiting items, one after the other, until none is ready."""
@@ -433,6 +468,7 @@ class Daemon:
         self.pool.shutdown(wait=True, cancel_futures=True)
         # a merge in progress sees `stopping`, takes itself back and goes to the queue again
         self.merge_pool.shutdown(wait=True, cancel_futures=True)
+        self.delivery_pool.shutdown(wait=True, cancel_futures=True)
 
     def run_forever(self) -> int:
         code = self.start()

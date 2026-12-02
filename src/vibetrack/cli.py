@@ -153,11 +153,14 @@ def cmd_agent_list(args) -> None:
 
 
 def task_id_arg(value: str) -> int:
-    """Accepts `12` or `KEY-12`."""
+    """Accepts `12` (the global task id) or `KEY-12` (task 12 of project KEY)."""
+    conn = db.connect()
     try:
-        return int(value.rsplit("-", 1)[-1])
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"bad task id {value!r}") from None
+        return store.resolve_ref(conn, value)[0]
+    except store.Invalid as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+    finally:
+        conn.close()
 
 
 def cmd_run(args) -> None:

@@ -23,7 +23,8 @@
 <ul class="pick-list" aria-label="Folders">
   {% for d in b.dirs %}
   <li>
-    <button type="button" class="pick-row" hx-get="/partials/picker/browse?{{ {'target': t, 'path': d.path}|urlencode }}"
+    <button type="button" class="pick-row"{% if t == "new" %} draggable="true" data-repo-path="{{ d.path }}"{% endif %}
+            hx-get="/partials/picker/browse?{{ {'target': t, 'path': d.path}|urlencode }}"
             hx-target="#pick-browse-{{ t }}" hx-swap="innerHTML" aria-label="Open {{ d.name }}{{ ', a git repository' if d.repo }}">
       <span class="leaf">{{ d.name }}</span>{% if d.repo %}<span class="git">git</span>{% endif %}<span class="pick-add" aria-hidden="true">Open</span>
     </button>

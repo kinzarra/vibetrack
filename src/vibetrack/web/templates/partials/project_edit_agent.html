@@ -1,14 +1,20 @@
-<section id="project-edit-agent" class="project-panel" aria-labelledby="project-agent-title">
-  <h2 id="project-agent-title">Default agent</h2>
+<section id="project-edit-agent" class="project-panel project-recipient" aria-labelledby="project-agent-title">
   <form method="post" action="/projects/{{ p.id }}/agent" hx-post="/projects/{{ p.id }}/agent"
-        hx-target="#project-edit-agent" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
+        hx-target="#project-edit-agent" hx-swap="outerHTML" hx-disabled-elt="find button" class="recipient-form">
     <input type="hidden" name="_token" value="{{ token }}">
     <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
-    <label for="project-agent">Agent for this project's tasks <span>(a task can pick another)</span></label>
-    <div class="project-field-row">
-      {% with select_id="project-agent", agents=c.agents, selected=(c.agent.id if c.agent else ""), picked=false %}{% include "partials/agent_select.html" %}{% endwith %}
-      <button class="btn primary" type="submit">Save agent</button>
+    <div class="recipient-description">
+      <h2 id="project-agent-title">Default agent</h2>
+      <label for="project-agent">Agent for this project's tasks</label>
     </div>
+    <div class="recipient-controls">
+      {% with select_id="project-agent", agents=c.agents, selected=(c.agent.id if c.agent else ""), picked=false %}{% include "partials/agent_select.html" %}{% endwith %}
+      <button class="btn" type="submit" aria-label="Save default agent">Save</button>
+    </div>
+    <details class="project-setting-help">
+      <summary>How agents are chosen</summary>
+      <p>A task can pick another agent. Otherwise it runs with this one, in its role and by its working rules.</p>
+    </details>
   </form>
   <div id="project-agent-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
 </section>

@@ -1,0 +1,77 @@
+{# How the project's finished work leaves VibeTrack, and, for a pull request, whether each folder is ready for it (dv = views.delivery_view, no network). #}
+{% from "macros.html" import time with context %}
+<section id="project-edit-delivery" class="project-panel" aria-labelledby="project-delivery-title">
+  <h2 id="project-delivery-title">Delivery</h2>
+  <form method="post" action="/projects/{{ p.id }}/delivery" hx-post="/projects/{{ p.id }}/delivery"
+        hx-target="#project-edit-delivery" hx-swap="outerHTML" hx-disabled-elt="find button" class="merge-settings">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+    <fieldset class="merge-field delivery-choice">
+      <legend>What happens to finished work</legend>
+      <label class="guide-opt">
+        <input type="radio" name="delivery" value="local"{% if dv.delivery != "pr" %} checked{% endif %}>
+        <span><strong>Merge locally</strong>
+        <small>Accepted work joins your branch on this Mac, one task at a time.</small></span>
+      </label>
+      <label class="guide-opt">
+        <input type="radio" name="delivery" value="pr"{% if dv.delivery == "pr" %} checked{% endif %}>
+        <span><strong>Open a {{ dv.word }}</strong>
+        <small>Finished work is pushed and opened as a {{ dv.word }} for you to review and merge on the host.</small></span>
+      </label>
+    </fieldset>
+    {% set bases = dv.repos|map(attribute="base")|select|list %}
+    {% set default_base = bases[0] if bases and not dv.base else none %}
+    <div class="merge-field">
+      <label for="project-pr-base">Base branch <span>(optional)</span></label>
+      <input id="project-pr-base" class="mono" name="pr_base" type="text" maxlength="100" value="{{ dv.base or '' }}"
+             placeholder="{{ default_base or "The repository's default branch" }}"
+             autocomplete="off" spellcheck="false" aria-describedby="project-pr-base-hint">
+      <p class="hint" id="project-pr-base-hint">The branch a {{ dv.word }} goes to. Leave blank for the repository's default branch.</p>
+    </div>
+    <div class="merge-footer">
+      <details class="project-setting-help">
+        <summary>How a {{ dv.word }} works</summary>
+        <p>When a task finishes, VibeTrack pushes its branch with your own git login and opens one {{ dv.word }} for it.</p>
+        <p>An epic gets one {{ dv.word }} for all its subtasks, opened when the last one is in.</p>
+        <p>You review and merge it on the host. VibeTrack notices the merge and closes the task.</p>
+      </details>
+      <button class="btn" type="submit" aria-label="Save delivery settings">Save</button>
+    </div>
+  </form>
+  {% if dv.delivery == "pr" %}
+  <div class="delivery-ready" aria-labelledby="delivery-ready-title">
+    <div class="delivery-ready-head">
+      <h3 id="delivery-ready-title">{{ "Ready to open pull requests" if dv.ready else "Not ready yet" }}</h3>
+      <form method="post" action="/projects/{{ p.id }}/delivery/check" hx-post="/projects/{{ p.id }}/delivery/check"
+            hx-target="#project-edit-delivery" hx-swap="outerHTML" hx-disabled-elt="find button">
+        <input type="hidden" name="_token" value="{{ token }}">
+        <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+        <button class="btn sm" type="submit">Check connection</button>
+      </form>
+    </div>
+    {% if not dv.repos %}
+    <p class="hint">This project has no repository folder yet. Add one first.</p>
+    {% else %}
+    <ul class="delivery-repos">
+      {% for r in dv.repos %}
+      <li class="delivery-repo {{ 'is-ready' if r.ready else 'is-blocked' }}">
+        <div class="delivery-repo-main">
+          <strong class="delivery-repo-name" title="{{ r.path }}">{{ r.label or (r.path|tilde) }}</strong>
+          {% if r.slug %}<span class="delivery-repo-slug mono" title="{{ r.slug }} on {{ r.host }}">{{ r.slug }} <span class="muted">on {{ r.host }}</span></span>{% endif %}
+          {% if r.base %}<span class="delivery-repo-base muted">base <code>{{ r.base }}</code></span>{% endif %}
+        </div>
+        <span class="delivery-state"><span class="delivery-mark" aria-hidden="true">{{ "✓" if r.ready else "!" }}</span>{{ "Ready" if r.ready else "Not ready" }}</span>
+        {% if r.ready and r.connection and r.connection.login %}<p class="delivery-repo-note muted">Connected to {{ r.host }} as @{{ r.connection.login }}.</p>{% endif %}
+        {% if not r.ready %}
+        <p class="delivery-repo-note">{{ r.reason or "Something is missing." }}
+          {% if r.host %}<a href="/connections?host={{ r.host|urlencode }}{% if r.provider %}&amp;kind={{ r.provider }}{% endif %}">{{ "Connect " ~ r.host if not (r.connection and r.connection.source != "none") else "Open Connections" }}</a>{% endif %}</p>
+        {% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    <p class="hint">Tokens are kept per host. <a href="/connections">Manage connections</a></p>
+  </div>
+  {% endif %}
+  <div id="project-delivery-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+</section>

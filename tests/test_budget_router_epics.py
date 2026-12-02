@@ -55,7 +55,7 @@ def test_auto_picks_sonnet_for_ordinary_work(conn, project):
 def test_auto_picks_opus_for_risky_work_and_says_why(conn, project):
     model, reason = router.choose(conn, task(conn, project, "Add a database migration for the plans table"))
     assert model == "opus" and reason.startswith("risky work (")
-    model, _ = router.choose(conn, task(conn, project, "Переделать архитектуру очереди"))
+    model, _ = router.choose(conn, task(conn, project, "\u041f\u0435\u0440\u0435\u0434\u0435\u043b\u0430\u0442\u044c \u0430\u0440\u0445\u0438\u0442\u0435\u043a\u0442\u0443\u0440\u0443 \u043e\u0447\u0435\u0440\u0435\u0434\u0438"))
     assert model == "opus"
 
 
@@ -297,7 +297,12 @@ def test_an_epic_plan_is_approved_from_its_page(app, client, conn, project):
     assert response.status_code == 303
     subs = conn.execute("SELECT title, agent_id, model FROM tasks WHERE parent_id = ?", (epic_id,)).fetchall()
     assert [tuple(s) for s in subs] == [("API for plans", backend, "haiku")]
-    assert "Plan approved" in client.get(f"/tasks/{epic_id}").text
+    page = client.get(f"/tasks/{epic_id}").text
+    assert "Plan approved" in page and "0 of 1 closed" in page and "waits for your review" not in page
+    sub = conn.execute("SELECT id FROM tasks WHERE parent_id = ?", (epic_id,)).fetchone()["id"]
+    store.set_status(conn, sub, "review")  # the page says who the epic is waiting for
+    page = client.get(f"/tasks/{epic_id}").text
+    assert "waits for your review" in page and f'href="/tasks/{sub}"' in page and "1 waiting for you" in page
 
 
 def test_auto_is_a_model_choice_for_agents(client):

@@ -1,0 +1,10 @@
+{# Suggestions under the Parent task and Depends on fields: one option per task. #}
+{% for r in tasks %}
+<div role="option" class="lookup-option" data-ref="{{ r.ref }}" aria-selected="false">
+  <span class="lookup-ref">{{ r.ref }}</span>
+  <span class="lookup-title" title="{{ r.task.title }}">{{ r.task.title }}</span>
+  <span class="plan-status s-{{ r.task.status }}">{{ r.task.status|status_label }}</span>
+</div>
+{% else %}
+<p class="lookup-empty">{% if q %}No task matches “{{ q }}”.{% else %}No tasks in this project yet.{% endif %}</p>
+{% endfor %}

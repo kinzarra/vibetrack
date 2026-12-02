@@ -1,0 +1,104 @@
+{% from "macros.html" import time with context %}
+{% set g = c.guide %}
+{% set base = "/projects/" ~ p.id ~ "/guide" %}
+{% macro post(action) -%}
+method="post" action="{{ base }}/{{ action }}" hx-post="{{ base }}/{{ action }}" hx-target="#project-edit-guide" hx-swap="outerHTML" hx-disabled-elt="find button"
+{%- endmacro %}
+{% macro hidden() -%}
+<input type="hidden" name="_token" value="{{ token }}"><input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+{%- endmacro %}
+<section id="project-edit-guide" class="project-panel guide-panel is-{{ g.state }}" aria-labelledby="project-guide-title"
+  {%- if g.state == "writing" %} hx-get="/partials/project-guide/{{ p.id }}?v={{ v|default('') }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+  <header class="guide-head">
+    <h2 id="project-guide-title">Project guide</h2>
+    {% if g.state == "active" %}<span class="guide-state is-on">In use</span>
+    {% elif g.state == "draft" %}<span class="guide-state is-draft">Draft · waits for you</span>
+    {% elif g.state == "writing" %}<span class="guide-state is-writing"><span class="spin" aria-hidden="true"></span>Claude is writing</span>
+    {% else %}<span class="guide-state">Not written yet</span>{% endif %}
+  </header>
+  <p class="muted">One document every agent of this project reads before a task: what the system is, which folder does what, how the parts connect, where a change goes and the rules. The Product Owner plans epics by it too.</p>
+  <div id="project-guide-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+  {% if g.failed and g.state != "writing" %}
+  <p class="flash guide-failed" role="alert">Claude did not finish the guide: {{ g.failed.error }}</p>
+  {% endif %}
+
+  {% if g.state == "writing" %}
+  <div class="guide-writing" role="status">
+    <div class="guide-writing-art" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    <div>
+      <strong>Claude is reading {{ g.folders }} folder{{ "" if g.folders == 1 else "s" }}{% if g.has_notes %} and your notes{% endif %}</strong>
+      <p class="muted">It only reads. This takes a few minutes; the draft appears here by itself, and you can leave the page.{% if g.active %} Agents keep using the current guide meanwhile.{% endif %}</p>
+      {% if g.writing.request %}<p class="guide-request">Your note: {{ g.writing.request }}</p>{% endif %}
+    </div>
+    <form {{ post("stop") }}>{{ hidden() }}<button class="btn sm" type="submit">Stop</button></form>
+  </div>
+
+  {% elif g.state == "none" %}
+  <div class="guide-empty">
+    <form {{ post("write") }} class="guide-empty-main">
+      {{ hidden() }}
+      <button class="btn primary" type="submit"><span aria-hidden="true">✦</span> Write it with Claude</button>
+      <p class="hint">Claude reads {% if g.has_notes %}your notes and {% endif %}the {{ g.folders }} folder{{ "" if g.folders == 1 else "s" }} (read-only) and drafts the guide. Agents do not see it until you approve it.</p>
+    </form>
+    <details class="guide-edit">
+      <summary class="btn ghost sm">Write it myself</summary>
+      <form {{ post("save") }} class="project-name-form">
+        {{ hidden() }}
+        <label for="guide-body" class="sr">Project guide, in Markdown</label>
+        <textarea id="guide-body" name="body" rows="14" class="mono" maxlength="{{ g.max }}" required
+                  placeholder="# {{ p.name }}: project guide&#10;&#10;## What this is&#10;&#10;## Map of the system&#10;&#10;## Rules for agents"></textarea>
+        <div class="guide-actions"><button class="btn primary" type="submit">Save and use</button></div>
+      </form>
+    </details>
+  </div>
+
+  {% else %}
+  {% set doc = g.shown %}
+  {% if g.state == "draft" %}
+  <p class="guide-banner">Claude drafted this{% if doc.request %} after your note{% endif %}. Agents do not see it until you approve it{% if g.active %}; they keep using the current guide{% endif %}.</p>
+  {% endif %}
+  <p class="guide-meta">
+    <span>{{ g.words }} words</span>
+    <span>{{ "written by Claude" if doc.source == "claude" else "written by you" }}</span>
+    <span>{{ time(doc.decided_at or doc.created_at) }}</span>
+    {% if g.state == "active" %}<a href="/projects/{{ p.id }}/guide.md" download>Download .md</a>{% endif %}
+  </p>
+  <div class="guide-doc md" tabindex="0" role="region" aria-label="{{ 'Draft of the project guide' if g.state == 'draft' else 'Project guide' }}">{{ doc.body|markdown }}</div>
+
+  <div class="guide-actions">
+    {% if g.state == "draft" %}
+    <form {{ post("approve") }}>{{ hidden() }}<button class="btn primary" type="submit">Approve and use</button></form>
+    {% endif %}
+    <details class="guide-edit" name="guide-tool-{{ p.id }}">
+      <summary class="btn{{ '' if g.state == 'draft' else ' primary' }}">Edit</summary>
+      <form {{ post("save") }} class="project-name-form">
+        {{ hidden() }}
+        <label for="guide-body" class="sr">Project guide, in Markdown</label>
+        <textarea id="guide-body" name="body" rows="18" class="mono" maxlength="{{ g.max }}" required>{{ doc.body }}</textarea>
+        <div class="guide-actions">
+          <button class="btn primary" type="submit">{{ "Save and use" if g.state == "draft" else "Save" }}</button>
+          <span class="hint">Markdown: headings, lists, <code>code</code>. Every agent reads all of it before every task, so keep it short.</span>
+        </div>
+      </form>
+    </details>
+    <details class="guide-edit" name="guide-tool-{{ p.id }}">
+      <summary class="btn"><span aria-hidden="true">✦</span> {{ "Ask Claude to change it" if g.state == "draft" else "Update with Claude" }}</summary>
+      <form {{ post("write") }} class="project-name-form">
+        {{ hidden() }}
+        <label for="guide-request">What should change <span>(optional)</span></label>
+        <textarea id="guide-request" name="request" rows="3" maxlength="2000"
+                  placeholder="We added the mobile app folder. Describe how it talks to the API, and add a rule: no new dependencies without asking."></textarea>
+        <div class="guide-actions">
+          <button class="btn primary" type="submit">{{ "Write again" if g.state == "draft" else "Write a new draft" }}</button>
+          <span class="hint">Claude starts from this text, your notes above and the folders. You approve the result.</span>
+        </div>
+      </form>
+    </details>
+    {% if g.state == "draft" %}
+    <form {{ post("discard") }} class="guide-last">{{ hidden() }}<button class="btn ghost" type="submit">Discard draft</button></form>
+    {% else %}
+    <form {{ post("remove") }} class="guide-last" hx-confirm="Stop using the project guide? Agents get your notes instead. The text is kept.">{{ hidden() }}<button class="btn ghost" type="submit">Remove</button></form>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>

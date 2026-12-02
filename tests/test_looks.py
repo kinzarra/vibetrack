@@ -145,9 +145,55 @@ def test_a_logo_is_redrawn_as_a_small_png(conn, project):
     assert store.get_project(conn, project)["logo"] == name
 
 
+SVG_HEAD = b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">'
+
+
+def test_an_svg_logo_is_rebuilt_without_anything_active(conn, project):
+    dirty = (
+        SVG_HEAD + b'<script>alert(1)</script><foreignObject><div/></foreignObject>'
+        b'<image href="https://evil.example/x.png"/>'
+        b'<g onclick="alert(1)" fill="red"><path d="M0 0h24v24z" style="fill:url(https://evil.example/a)"/>'
+        b'<use xlink:href="#a"/><use xlink:href="https://evil.example/a.svg#b"/></g></svg>'
+    )
+    name = store.set_project_logo(conn, project, dirty)
+    assert name.endswith(".svg") and logos.NAME.fullmatch(name)
+    stored = logos.file_path(name).read_text()
+    assert stored.startswith("<svg") and 'fill="red"' in stored and 'd="M0 0h24v24z"' in stored
+    for gone in ("script", "foreignObject", "image", "onclick", "evil.example", "style="):
+        assert gone not in stored
+    assert 'xlink:href="#a"' in stored
+    assert logos.media_type(name) == "image/svg+xml"
+
+
+def test_an_svg_keeps_no_xml_base(conn, project):
+    from vibetrack import logos
+    out = logos.clean_svg(b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1" xml:base="http://x.example/a.svg" '
+                          b'xml:space="preserve"><path d="M0 0"/></svg>').decode()
+    assert "x.example" not in out and "preserve" in out
+
+
+def test_an_svg_without_a_viewbox_gets_one_from_its_size(conn, project):
+    name = store.set_project_logo(conn, project, b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg" width="48px" height="32"/>')
+    stored = logos.file_path(name).read_text()
+    assert 'viewBox="0 0 48 32"' in stored and "width=" not in stored
+
+
+@pytest.mark.parametrize("data, message", [
+    (b'<svg xmlns="http://www.w3.org/2000/svg"/>', "no size"),
+    (b'<!DOCTYPE svg [<!ENTITY a "aaaa">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1">&a;</svg>', "DOCTYPE"),
+    (b'<svg viewBox="0 0 1 1"><path d="M0 0"/></svg>', "could not read"),
+    (b"<svg xmlns=", "could not read"),
+    (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1">' + b"<g>" * 5000 + b"</g>" * 5000 + b"</svg>", "nested too deeply"),
+])
+def test_an_unusable_svg_is_refused(conn, project, data, message):
+    with pytest.raises(store.Invalid) as info:
+        store.set_project_logo(conn, project, data)
+    assert message in str(info.value)
+
+
 @pytest.mark.parametrize("data, message", [
     (b"", "choose an image"),
-    (b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "must be a PNG"),
+    (b"<html><svg></svg></html>", "must be a PNG"),
     (b"\x89PNG\r\n\x1a\n" + b"broken", "could not read"),
 ])
 def test_anything_but_a_readable_raster_image_is_refused(conn, project, data, message):
@@ -216,8 +262,7 @@ def test_a_database_at_the_previous_version_gets_the_look_columns(tmp_path):
     old = sqlite3.connect(path, isolation_level=None)
     previous = len(db.MIGRATIONS) - 1
     for script in db.MIGRATIONS[:previous]:
-        for statement in db.split_statements(script):
-            old.execute(statement)
+        db.apply_migration(old, script)
     old.execute(f"PRAGMA user_version = {previous}")
     old.execute("INSERT INTO projects (key, name, created_at) VALUES ('OLD', 'Old', 1)")
     old.close()

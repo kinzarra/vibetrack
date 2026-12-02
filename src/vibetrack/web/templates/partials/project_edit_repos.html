@@ -21,6 +21,7 @@
         <code>{{ repo.path }}</code>
         {% if r.link %}<a href="{{ r.link }}" target="_blank" rel="noopener noreferrer">{{ repo.url }}</a>
         {% elif repo.url %}<span>{{ repo.url }}</span>{% endif %}
+        {% if repo.note %}<p class="project-repo-note">{{ repo.note }}</p>{% endif %}
       </div>
       <details class="project-repo-settings" name="project-repo-settings">
         <summary class="btn sm" aria-label="Manage {{ name }}">Manage</summary>
@@ -30,9 +31,11 @@
             <input type="hidden" name="_token" value="{{ token }}">
             <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
             <label for="label-{{ repo.id }}">Repository label <span>(optional)</span></label>
+            <input id="label-{{ repo.id }}" name="label" value="{{ repo.label or '' }}" list="repo-labels" maxlength="30" placeholder="e.g. backend">
+            <label for="note-{{ repo.id }}">What lives here <span>(optional)</span></label>
             <div class="project-field-row">
-              <input id="label-{{ repo.id }}" name="label" value="{{ repo.label or '' }}" list="repo-labels" maxlength="30" placeholder="e.g. backend">
-              <button class="btn" type="submit">Save label</button>
+              <input id="note-{{ repo.id }}" name="note" value="{{ repo.note or '' }}" maxlength="300" placeholder="e.g. The public API: FastAPI and Postgres, deployed from main">
+              <button class="btn" type="submit">Save</button>
             </div>
           </form>
           {% if c.repos|length > 1 %}

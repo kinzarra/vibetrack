@@ -1,0 +1,49 @@
+{# Every host with its state, from the connections file only (no network). Check and Remove answer with this list again. #}
+{% from "macros.html" import time with context %}
+<section id="connections-list" class="project-panel" aria-labelledby="connections-title">
+  <h2 id="connections-title">Your hosts</h2>
+  {% if saved is defined and saved %}<p class="project-saved" role="status">{{ saved }}</p>{% endif %}
+  {% if not conns %}
+  <p class="pempty">No host is connected yet. Add one with the form: your token is all VibeTrack needs.</p>
+  {% else %}
+  <ul class="conn-list">
+    {% for c in conns %}
+    {% set cli = "gh" if c.kind == "github" else "glab" %}
+    <li class="conn {{ 'is-ok' if c.ok else ('is-bad' if c.error else 'is-none') }}">
+      <div class="conn-main">
+        <strong class="conn-host" title="{{ c.host }}">{{ c.host }}</strong>
+        <span class="conn-kind">{{ {"github": "GitHub", "gitlab": "GitLab"}.get(c.kind, "Unknown provider") }}</span>
+      </div>
+      <p class="conn-state">
+        {%- if c.ok %}<span class="conn-mark" aria-hidden="true">✓</span>Connected{% if c.login %} as @{{ c.login }}{% endif %}{% if c.source == "cli" %} · token from the {{ cli }} CLI{% endif %}
+        {%- elif c.error %}<span class="conn-mark" aria-hidden="true">!</span>{{ c.error }}
+        {%- elif c.source == "cli" %}Token from the {{ cli }} CLI, not checked yet
+        {%- elif c.source == "saved" %}Token saved, not checked yet
+        {%- else %}Not connected{% endif %}
+      </p>
+      <p class="conn-meta muted">
+        {% if c.checked_at %}Last checked {{ time(c.checked_at) }}{% else %}Never checked{% endif %}
+        {% if c.saved_at %} · token saved {{ time(c.saved_at) }}{% endif %}
+      </p>
+      <div class="conn-actions">
+        <form class="inline" method="post" action="/connections/check" hx-post="/connections/check"
+              hx-target="#connections-list" hx-swap="outerHTML" hx-disabled-elt="find button">
+          <input type="hidden" name="_token" value="{{ token }}">
+          <input type="hidden" name="host" value="{{ c.host }}">
+          <button class="btn sm" type="submit"{% if c.source == "none" %} disabled title="Add a token first"{% endif %}>Check</button>
+        </form>
+        {% if c.saved_at %}
+        <form class="inline" method="post" action="/connections/remove" hx-post="/connections/remove"
+              hx-target="#connections-list" hx-swap="outerHTML" hx-confirm="Remove the token for {{ c.host }}? Pull requests of its projects stop until you add one again.">
+          <input type="hidden" name="_token" value="{{ token }}">
+          <input type="hidden" name="host" value="{{ c.host }}">
+          <button class="btn sm danger" type="submit">Remove</button>
+        </form>
+        {% endif %}
+        {% if not c.ok and c.source == "none" %}<a class="btn sm" href="/connections?host={{ c.host|urlencode }}{% if c.kind %}&amp;kind={{ c.kind }}{% endif %}#connect">Add a token</a>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>

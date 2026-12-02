@@ -42,6 +42,50 @@
   });
 })();
 
+// Polls (`hx-trigger="every Ns"`) redraw the task feed and a live run log
+// while a run works. A redraw must not undo what the reader is doing:
+// a "Show all" or a log output they opened (or closed) arrives the same way
+// (the new markup is adjusted before it is swapped in, so the page never
+// shrinks and jumps under the scroll), and while they select text inside a
+// polled block it is not redrawn at all, so the selection survives until it
+// is copied. The next poll catches up.
+(function () {
+  "use strict";
+  var folds = new Map();
+  document.addEventListener("toggle", function (event) {
+    var fold = event.target;
+    if (fold.matches && fold.matches("details[data-fold]")) folds.set(fold.dataset.fold, fold.open);
+  }, true);
+  function isPoll(elt) {
+    var trigger = elt && elt.getAttribute && elt.getAttribute("hx-trigger");
+    return !!trigger && /\bevery\b/.test(trigger);
+  }
+  document.addEventListener("htmx:beforeSwap", function (event) {
+    var detail = event.detail;
+    var target = detail.target;
+    if (isPoll(detail.elt)) {
+      var selection = window.getSelection && window.getSelection();
+      if (selection && !selection.isCollapsed && target &&
+          (target.contains(selection.anchorNode) || target.contains(selection.focusNode))) {
+        detail.shouldSwap = false;
+        return;
+      }
+    }
+    var html = detail.serverResponse;
+    if (!folds.size || typeof html !== "string" || html.indexOf("data-fold") < 0) return;
+    var page = document.createElement("template");
+    page.innerHTML = html;
+    var changed = false;
+    page.content.querySelectorAll("details[data-fold]").forEach(function (fold) {
+      var open = folds.get(fold.dataset.fold);
+      if (open === undefined || fold.open === open) return;
+      fold.open = open;
+      changed = true;
+    });
+    if (changed) detail.serverResponse = page.innerHTML;
+  });
+})();
+
 // A dropped repository follows the same selection flow as its Add button.
 (function () {
   const drop = document.querySelector(".folder-drop");
@@ -51,7 +95,7 @@
     dragged = event.target.closest("#picker-new .pick-row[draggable=true]");
     if (dragged) {
       event.dataTransfer.effectAllowed = "copy";
-      event.dataTransfer.setData("text/plain", dragged.title);
+      event.dataTransfer.setData("text/plain", dragged.dataset.repoPath);
     }
   });
   document.addEventListener("dragend", function () {
@@ -71,7 +115,12 @@
     if (!dragged) return;
     event.preventDefault();
     drop.classList.remove("is-over");
-    dragged.click();
+    htmx.ajax("GET", "/partials/repo-pick", {
+      source: drop,
+      target: "#repo-inputs",
+      swap: "beforeend",
+      values: { target: "new", path: dragged.dataset.repoPath }
+    });
     dragged = null;
   });
   drop.addEventListener("click", function (event) {
@@ -116,6 +165,7 @@ document.querySelector(".key-generate")?.addEventListener("click", async functio
   const form = editor.querySelector("form");
   const path = form.elements.path;
   const role = form.elements.role;
+  const about = form.elements.about;
   const remove = editor.querySelector("[data-remove]");
   let editing;
 
@@ -123,6 +173,7 @@ document.querySelector(".key-generate")?.addEventListener("click", async functio
     editing = row;
     path.value = row?.querySelector("[name=repo]").value || "";
     role.value = row?.querySelector("[name=label]").value || "";
+    about.value = row?.querySelector("[name=note]").value || "";
     path.setCustomValidity("");
     editor.querySelector("h2").textContent = row ? "Edit repository" : "Add repository";
     remove.hidden = !row;
@@ -132,6 +183,13 @@ document.querySelector(".key-generate")?.addEventListener("click", async functio
 
   manual.addEventListener("click", () => openEditor(null));
   list.addEventListener("click", event => {
+    const promote = event.target.closest(".make-primary");
+    if (promote) {
+      const row = promote.closest(".repo-row");
+      list.prepend(row);
+      row.querySelector(".repo-chip").focus();
+      return;
+    }
     const chip = event.target.closest(".repo-chip");
     if (chip) openEditor(chip.closest(".repo-row"));
   });
@@ -164,6 +222,9 @@ document.querySelector(".key-generate")?.addEventListener("click", async functio
     chip.title = value;
     chip.querySelector("strong").textContent = value.split("/").filter(Boolean).pop() || value;
     chip.querySelector(".chip-role").textContent = role.value.trim();
+    const note = about.value.replace(/\s+/g, " ").trim();
+    row.querySelector("[name=note]").value = note;
+    chip.querySelector(".chip-note").textContent = note;
     if (!editing) list.append(row);
     editor.close();
     chip.focus();
@@ -439,7 +500,11 @@ document.addEventListener("change", event => {
 document.querySelector(".task-editor")?.addEventListener("change", event => {
   const select = event.target;
   if (select.id === "f-repo") {
-    document.querySelector("#f-repo-path").textContent = select.selectedOptions[0].dataset.path;
+    const option = select.selectedOptions[0];
+    const note = document.querySelector("#f-repo-note");
+    document.querySelector("#f-repo-path").textContent = option.dataset.path;
+    note.textContent = option.dataset.note;
+    note.hidden = !option.dataset.note;
   }
 });
 
@@ -792,4 +857,113 @@ document.body.addEventListener("htmx:sendError", () => {
 });
 document.body.addEventListener("htmx:timeout", () => {
   failNotice("No answer after 30 seconds. Reload the page to see the current state.");
+});
+
+// Parent task and Depends on: suggest tasks of the chosen project while typing
+// (a number, a ref like LAND-12, or part of a title). A field with
+// data-multiple holds several refs; the suggestion replaces the one being typed.
+(function () {
+  for (const input of document.querySelectorAll("input[data-task-lookup]")) {
+    const list = document.getElementById(input.getAttribute("aria-controls"));
+    const form = input.form;
+    const multiple = "multiple" in input.dataset;
+    let active = null;
+    let timer;
+    let serial = 0;
+
+    const caret = () => input.selectionStart ?? input.value.length;
+    const tokenStart = () => {
+      if (!multiple) return 0;
+      const before = input.value.slice(0, caret());
+      return Math.max(before.lastIndexOf(","), before.lastIndexOf(";"), before.lastIndexOf(" ")) + 1;
+    };
+    const options = () => [...list.querySelectorAll("[role=option]")];
+
+    function highlight(option) {
+      active?.setAttribute("aria-selected", "false");
+      active = option;
+      if (option) {
+        option.setAttribute("aria-selected", "true");
+        input.setAttribute("aria-activedescendant", option.id);
+        option.scrollIntoView({ block: "nearest" });
+      } else {
+        input.removeAttribute("aria-activedescendant");
+      }
+    }
+    function close() {
+      clearTimeout(timer);
+      serial += 1;
+      highlight(null);
+      list.hidden = true;
+      input.setAttribute("aria-expanded", "false");
+    }
+    async function search() {
+      const project = form?.elements.project_id?.value;
+      if (!project) return close();
+      const params = new URLSearchParams({ project_id: project, q: input.value.slice(tokenStart(), caret()).trim() });
+      if (input.dataset.exclude) params.set("exclude", input.dataset.exclude);
+      if ("openOnly" in input.dataset) params.set("open_only", "1");
+      const mine = ++serial;
+      try {
+        const response = await fetch("/partials/task-lookup?" + params);
+        if (!response.ok || mine !== serial) return;
+        const html = await response.text();
+        if (mine !== serial) return;
+        list.innerHTML = html;
+        options().forEach((option, index) => { option.id = list.id + "-" + index; });
+        highlight(null);
+        list.hidden = false;
+        input.setAttribute("aria-expanded", "true");
+      } catch (error) {
+        close();
+      }
+    }
+    function choose(option) {
+      const start = tokenStart();
+      const rest = input.value.slice(caret()).replace(/^[\s,;]+/, "");
+      const ref = option.dataset.ref + (multiple ? ", " : "");
+      input.value = input.value.slice(0, start) + ref + rest;
+      close();
+      input.focus();
+      input.setSelectionRange(start + ref.length, start + ref.length);
+    }
+
+    input.addEventListener("focus", () => { if (list.hidden) search(); });
+    input.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(search, 120); });
+    list.addEventListener("mousedown", event => event.preventDefault());
+    list.addEventListener("click", event => {
+      const option = event.target.closest("[role=option]");
+      if (option) choose(option);
+    });
+    input.addEventListener("blur", close);
+    form?.elements.project_id?.addEventListener("change", close);
+    input.addEventListener("keydown", event => {
+      const shown = options();
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (list.hidden) return search();
+        if (!shown.length) return;
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        const start = active ? shown.indexOf(active) : step > 0 ? -1 : shown.length;
+        highlight(shown[Math.max(0, Math.min(shown.length - 1, start + step))]);
+      } else if (!list.hidden && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      } else if (!list.hidden && event.key === "Enter" && active) {
+        event.preventDefault();
+        choose(active);
+      }
+    });
+  }
+})();
+
+// Connections: choosing the service fills in its public address, unless a company's own host is typed.
+document.addEventListener("change", event => {
+  if (event.target.id !== "conn-kind") return;
+  const host = document.querySelector("#conn-host");
+  const known = { github: "github.com", gitlab: "gitlab.com" };
+  if (host && (!host.value.trim() || Object.values(known).includes(host.value.trim().toLowerCase()))) {
+    host.value = known[event.target.value] || host.value;
+  }
 });

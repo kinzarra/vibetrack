@@ -331,8 +331,7 @@ def test_a_database_at_the_previous_version_is_upgraded(tmp_path):
     old = sqlite3.connect(path, isolation_level=None)
     previous = len(db.MIGRATIONS) - 1
     for script in db.MIGRATIONS[:previous]:
-        for statement in db.split_statements(script):
-            old.execute(statement)
+        db.apply_migration(old, script)
     old.execute(f"PRAGMA user_version = {previous}")
     old.execute("INSERT INTO projects (key, name, created_at) VALUES ('OLD', 'Old', 1)")
     old.execute("INSERT INTO repos (project_id, path) VALUES (1, '/x')")

@@ -286,8 +286,7 @@ def old_database(path):
     # the version just before the queue migration (the rebuild that creates `queue_hold`)
     previous = max(i for i, m in enumerate(db.MIGRATIONS) if isinstance(m, db.Rebuild) and "queue_hold" in m)
     for script in db.MIGRATIONS[:previous]:
-        for statement in db.split_statements(script):
-            old.execute(statement)
+        db.apply_migration(old, script)
     old.execute(f"PRAGMA user_version = {previous}")
     old.execute("INSERT INTO projects (key, name, created_at) VALUES ('OLD', 'Old', 1)")
     old.execute("INSERT INTO repos (project_id, path) VALUES (1, ?)", (str(path.parent),))

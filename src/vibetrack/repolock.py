@@ -14,7 +14,13 @@ What a run holds (a `Layout`), as lock keys (real paths, `Path.resolve()`:
     the top of its repository are named: the worktree is made from the top.
   * exclusive: the folders the agent changes in place. A first repository
     that is not in git (a project that allows runs without git), and every
-    repository after the first (`--add-dir`).
+    repository after the first (`--add-dir`) that is outside the first one's
+    git repository. A folder inside it (a monorepo: `backend` and `web` of one
+    repository) is used from the run's worktree, so it is not held; a folder
+    below it that is a repository of its own (a submodule, a nested clone) is
+    not in that worktree and is held like any other. A task
+    limited to its own folder (`tasks.repo_only`) changes nothing else: its
+    other folders are read, and not held either.
 
 Two runs collide when an exclusive key of one equals or nests with (`/code/mono`
 and `/code/mono/web`) any key of the other. Isolated keys never collide with
@@ -64,7 +70,7 @@ from vibetrack import store, worktree
 
 ACTIVE_RUNS_SQL = (
     "SELECT r.id, r.status, r.queued_at, r.repo_keys, r.worktree, t.id AS task_id, "
-    "t.number, t.project_id, t.repo_id, p.key FROM runs r JOIN tasks t ON t.id = r.task_id "
+    "t.number, t.project_id, t.repo_id, t.repo_only, p.key FROM runs r JOIN tasks t ON t.id = r.task_id "
     "JOIN projects p ON p.id = t.project_id WHERE r.status IN ('queued', 'running')"
 )
 
@@ -110,16 +116,31 @@ class Layout:
         return json.dumps({"isolated": list(self.isolated), "exclusive": list(self.exclusive)})
 
 
-def arrange(paths, top) -> Layout:
+def arrange(paths, top, only: bool = False, cache: dict | None = None) -> Layout:
     """The layout of a run that starts in `paths` (the working directory
     first, then the `--add-dir` folders); `top` is the top of the git
-    repository the first one is in, None when it is not in one."""
+    repository the first one is in, None when it is not in one. `only`: the
+    run changes its first folder alone (`tasks.repo_only`)."""
     found = keys(paths)
     if not found:
         return Layout()
     if top is None:
-        return Layout((), found)
-    return Layout(keys([found[0], top]), found[1:])
+        return Layout((), found[:1] if only else found)
+    if only:
+        return Layout(keys([found[0], top]), ())
+    return Layout(keys([found[0], top]), tuple(k for k in found[1:] if not same_repository(k, top, cache)))
+
+
+def same_repository(path, top, cache: dict | None = None) -> bool:
+    """`path` is part of the work tree of the repository whose top is `top`
+    (a monorepo's folder), so a run takes it from its worktree. A folder
+    below `top` that is a repository of its own (a submodule, a nested
+    clone) is not: it is used, and held, where it is."""
+    whole, real = key(top), key(path)
+    if not inside(real, whole):
+        return False
+    found = git_top(real, cache)
+    return found is not None and key(found) == whole
 
 
 def git_top(path, cache: dict | None = None) -> str | None:
@@ -148,13 +169,14 @@ def project_keys(conn, project_id: int, repo_id: int | None = None) -> tuple[str
     return keys(r["path"] for r in rows)
 
 
-def project_layout(conn, project_id: int, repo_id: int | None = None, cache: dict | None = None) -> Layout:
+def project_layout(conn, project_id: int, repo_id: int | None = None, cache: dict | None = None,
+                   only: bool = False) -> Layout:
     """The layout a run of a task of the project would claim now."""
     cache = {} if cache is None else cache
-    cache_key = ("layout", project_id, repo_id)
+    cache_key = ("layout", project_id, repo_id, bool(only))
     if cache_key not in cache:
         found = project_keys(conn, project_id, repo_id)
-        cache[cache_key] = arrange(found, git_top(found[0], cache) if found else None)
+        cache[cache_key] = arrange(found, git_top(found[0], cache) if found else None, bool(only), cache)
     return cache[cache_key]
 
 
@@ -205,7 +227,7 @@ def holds(conn, cache: dict | None = None) -> list[Hold]:
     for row in conn.execute(ACTIVE_RUNS_SQL).fetchall():
         held = stored_layout(row["repo_keys"], bool(row["worktree"])) if row["status"] == "running" else None
         if held is None:
-            held = project_layout(conn, row["project_id"], row["repo_id"], cache)
+            held = project_layout(conn, row["project_id"], row["repo_id"], cache, bool(row["repo_only"]))
         out.append(Hold(
             run_id=row["id"], ref=store.ref_text(row["key"], row["number"]), status=row["status"],
             order=(row["queued_at"], row["id"]), layout=held,

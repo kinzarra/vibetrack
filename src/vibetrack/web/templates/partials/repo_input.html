@@ -1,10 +1,12 @@
 <div class="repo-row">
   <input type="hidden" name="repo" value="{{ value }}">
   <input type="hidden" name="label" value="{{ label or '' }}">
+  <input type="hidden" name="note" value="{{ note or '' }}">
   <button type="button" class="repo-chip" aria-haspopup="dialog" title="{{ value }}">
     <span class="chip-folder" aria-hidden="true"></span>
-    <strong>{{ value.rstrip('/').rsplit('/', 1)[-1] or value or 'Folder' }}</strong>
+    <span class="chip-name"><strong>{{ value.rstrip('/').rsplit('/', 1)[-1] or value or 'Folder' }}</strong><span class="chip-note">{{ note or '' }}</span></span>
     <span class="chip-primary">Primary</span>
     <span class="chip-role">{{ label or '' }}</span>
   </button>
+  <button type="button" class="btn sm ghost make-primary">Make primary</button>
 </div>

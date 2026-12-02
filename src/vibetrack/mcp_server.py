@@ -15,7 +15,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from vibetrack import actors, agents, attachments, db, store
+from vibetrack import actors, agents, attachments, db, delivery, guide, store
 
 NAME = "vibetrack"
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
@@ -49,7 +49,11 @@ number inside that project (LAND-1, LAND-2, ...).
   and due.
 - get_task and start_task return the task's agent (name, role and the
   user's working rules for it): follow that role and those rules while you
-  work on the task.
+  work on the task. They also return the project's guide when it has one
+  (project.guide: what the system is, which folder does what, the rules),
+  or the owner's notes (project.notes): work by it. When the task has
+  only_main_repository, change files only in the repository marked main;
+  the others are for reading, and a change needed there is reported.
 - review_task is only for a session VibeTrack started to review a task (you
   were asked to review LAND-12): give the verdict once, "approve" or
   "request_changes" with a text. It does not work for any other task.
@@ -114,6 +118,8 @@ def repo_list(conn, project_id: int, run_repo_id: int | None = None) -> list[dic
     out = []
     for r in rows:
         item = {"path": r["path"], "label": r["label"]}
+        if r["note"]:
+            item["note"] = r["note"]  # what the folder holds, in the owner's words
         if run_repo_id is not None or len(rows) > 1:
             item["main"] = r["id"] == run_repo
         out.append(item)
@@ -265,6 +271,8 @@ def get_task(conn, task_ref, cwd: str | None = None) -> dict:
         "prompt": t["prompt"],
         "project": {"key": t["key"], "name": t["project_name"]},
         "repositories": repo_list(conn, t["project_id"], t["repo_id"] or -1),
+        # the task is limited to its main repository: the others are for reading
+        **({"only_main_repository": True} if t["repo_only"] else {}),
         "attachments": [
             # an archived file has no path: its original was deleted after the task closed
             {"name": a["name"], "path": None if a["archived_at"] else str(attachments.file_path(a)),
@@ -272,6 +280,10 @@ def get_task(conn, task_ref, cwd: str | None = None) -> dict:
             for a in attachments.rows(conn, t["id"])
         ],
     }
+    about = guide.for_session(conn, t["project_id"])
+    if about is not None:
+        # the project guide its owner approved (or their notes until there is one)
+        out["project"].update(about)
     agent = agents.for_task(conn, t)
     if agent is not None:
         out["agent"] = {"name": agent["name"], "role": agent["role"], "instructions": agent["instructions"]}
@@ -285,6 +297,10 @@ def get_task(conn, task_ref, cwd: str | None = None) -> dict:
         if t["status"] == "blocked":
             out["blocked"] = blocked_info(conn, t)
         out.update(plan_fields(conn, t, full=True))
+        pr = delivery.for_task(conn, t["id"])
+        if pr is not None:
+            # where the task's pull (or merge) request is: its address and stage
+            out["pull_request"] = {k: pr[k] for k in ("kind", "number", "url", "state", "stage", "label")}
     else:
         out.update({
             "status": "enabled" if t["enabled"] else "disabled",

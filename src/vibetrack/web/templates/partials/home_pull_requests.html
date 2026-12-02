@@ -1,0 +1,21 @@
+{# Open pull and merge requests that wait for the owner, on Home. The slot is always there so it can poll; it shows nothing when no request is open. #}
+<div id="home-prs" hx-get="/partials/home/pull-requests?v={{ v }}" hx-trigger="every 10s" hx-swap="outerHTML" hx-sync="this:abort">
+{% if prs %}
+<section class="home-card home-prs" aria-labelledby="home-prs-h">
+  <header class="home-card-head">
+    <h2 id="home-prs-h">Waiting for your merge</h2>
+    <span class="live-pill">{{ prs|length }} open</span>
+  </header>
+  <ul class="home-pr-list">
+    {% for p in prs[:8] %}
+    <li class="home-pr{{ ' is-waiting' if p.stage == 'waiting_for_merge' }}">
+      <a class="home-pr-title" href="/tasks/{{ p.task_id }}" title="{{ p.ref }} {{ p.title }}"><span class="ref">{{ p.ref }}</span> {{ p.title }}</a>
+      <span class="home-pr-stage">{{ p.label }}</span>
+      {% if p.url and p.url.startswith(("https://", "http://")) %}<a class="btn sm{{ ' primary' if p.stage == 'waiting_for_merge' }}" href="{{ p.url }}" target="_blank" rel="noopener noreferrer">{{ "Open " if p.stage == "waiting_for_merge" }}{{ "MR !" if p.kind == "merge request" else "PR #" }}{{ p.number }}<span class="sr"> (opens in a new tab)</span></a>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% if prs|length > 8 %}<p class="hint">and {{ prs|length - 8 }} more</p>{% endif %}
+</section>
+{% endif %}
+</div>

@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% block title %}Connections{% endblock %}
+{% block kind %}form{% endblock %}
+{% block content %}
+{% call page_head("Connections", "VibeTrack needs a token to open pull requests on GitHub and merge requests on GitLab for you. Tokens stay in a private file on this Mac that agents cannot read.", "lock") %}{% endcall %}
+<div class="form-layout project-edit-layout">
+  <div class="form-stack form-main-stack">
+    {% with saved=none %}{% include "partials/connections_list.html" %}{% endwith %}
+  </div>
+  <div class="form-stack form-aside-stack">
+    {% with oob=False %}{% include "partials/connections_form.html" %}{% endwith %}
+  </div>
+</div>
+{% endblock %}

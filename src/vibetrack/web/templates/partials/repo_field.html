@@ -1,4 +1,5 @@
 {% from "partials/task_choice.html" import task_choice %}
+{# `selected` is the task's repository (an id), `only` "1" when the task is limited to it. #}
 <div id="repo-field">
 {% if repos|length > 1 %}
   {% set current = repos|selectattr("id", "equalto", selected|int)|first|default(repos[0]) %}
@@ -9,12 +10,19 @@
       <select id="f-repo" name="repo_id" aria-describedby="f-repo-path f-repo-hint">
         {% for r in repos %}
         {% set name = r|repo_option %}
-        <option value="{{ r.id }}" data-path="{{ r.path|tilde }}"{% if r.id == current.id %} selected{% endif %}>{{ name }}{% if names|select("equalto", name)|list|length > 1 %} · {{ r.path|tilde }}{% endif %}</option>
+        <option value="{{ r.id }}" data-path="{{ r.path|tilde }}" data-note="{{ r.note or '' }}"{% if r.id == current.id %} selected{% endif %}>{{ name }}{% if names|select("equalto", name)|list|length > 1 %} · {{ r.path|tilde }}{% endif %}</option>
         {% endfor %}
       </select>
     {% endcall %}
     <code class="task-editor-repo-path" id="f-repo-path">{{ current.path|tilde }}</code>
+    <p class="task-editor-repo-note" id="f-repo-note"{% if not current.note %} hidden{% endif %}>{{ current.note or "" }}</p>
     <p class="hint" id="f-repo-hint">Claude starts here and can use the project’s other folders.</p>
+    <input type="hidden" name="repo_scope" value="1">
+    <label class="guide-opt repo-only">
+      <input type="checkbox" name="repo_only" value="1"{% if only|default("")|string == "1" %} checked{% endif %}>
+      <span><strong>Only this folder</strong>
+      <small>Claude changes files only here. The project’s other folders stay open to read, and a change needed elsewhere is reported, not made.</small></span>
+    </label>
   </div>
 {% endif %}
 </div>
