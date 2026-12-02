@@ -1,4 +1,16 @@
-// The only custom script: copy buttons. Everything else is htmx.
+// Usage help stays over the page; Escape dismisses it without moving focus.
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") {
+    document.querySelectorAll(".usage-waste-help").forEach(help => help.classList.add("is-dismissed"));
+  }
+});
+for (const help of document.querySelectorAll(".usage-waste-help")) {
+  for (const event of ["mouseenter", "focusin"]) {
+    help.addEventListener(event, () => help.classList.remove("is-dismissed"));
+  }
+}
+
+// Copy buttons.
 (function () {
   "use strict";
 
@@ -123,11 +135,36 @@
     });
     dragged = null;
   });
-  drop.addEventListener("click", function (event) {
+  // A click opens the Mac's own folder dialog (the server shows it and answers with the path).
+  // Where there is none, the click goes to the folder browser below, as before.
+  function toBrowser() {
     const target = document.querySelector("#pick-q-new") || document.querySelector("#picker-new .picker-heading");
-    if (target) {
-      event.preventDefault();
-      target.focus();
+    if (target) target.focus();
+  }
+  let choosing = false;
+  drop.addEventListener("click", async function (event) {
+    event.preventDefault();
+    if (choosing) return;
+    choosing = true;
+    drop.classList.add("is-choosing");
+    try {
+      const token = document.querySelector('meta[name="vt-token"]')?.content || "";
+      const response = await fetch("/folders/choose", { method: "POST", headers: { "X-VT-Token": token } });
+      const answer = response.ok ? await response.json() : { unavailable: true };
+      if (answer.unavailable) toBrowser();
+      else if (answer.path) {
+        htmx.ajax("GET", "/partials/repo-pick", {
+          source: drop,
+          target: "#repo-inputs",
+          swap: "beforeend",
+          values: { target: "new", path: answer.path }
+        });
+      }
+    } catch (error) {
+      toBrowser();
+    } finally {
+      choosing = false;
+      drop.classList.remove("is-choosing");
     }
   });
 })();

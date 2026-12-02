@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from vibetrack import (
-    access, actors, agents, attachments, connections, db, delivery, guide, housekeeping, mergequeue, plans, queries, restart, reviews, runchanges,
+    access, actors, agents, attachments, claudecheck, connections, db, delivery, folders, guide, housekeeping, mergequeue, plans, queries, restart, reviews, runchanges,
     runner, settings, store, taskqueue,
 )
 from vibetrack.web import views
@@ -496,13 +496,21 @@ def task_status(request: Request, task_id: int, form: dict = Depends(form_data),
       from Review the agent that worked on it continues its session with the
       notes written since its run. A task with an active run does not move;
       a task without an agent does not move either ("Choose an agent...").
-    * Review, Done and Canceled start nothing."""
+    * Review, Done and Canceled start nothing. Done is refused for a task
+      whose changes were never merged, or, for a subtask of a pull request
+      epic, taken as Accept (store.guard_done): the message says which. On
+      the task page the page reloads to show the merge queue; elsewhere the
+      message shows and the card stays where it was."""
     try:
         status = form.get("status", "")
         if "from_status" in form:
             store.move_task(conn, task_id, form["from_status"], status)
         else:
             store.change_status(conn, task_id, status)
+    except store.Queued as exc:
+        if form.get("ctx") in (None, "", "status"):
+            return reload_task(request, task_id, form)
+        return failed(request, conn, exc, f"/tasks/{task_id}")
     except store.Invalid as exc:
         return failed(request, conn, exc, f"/tasks/{task_id}")
     return task_response(request, conn, task_id, form, f"/tasks/{task_id}")
@@ -699,6 +707,8 @@ def comment_add(request: Request, task_id: int, form: dict = Depends(form_data),
             store.reopen(conn, task_id, form.get("body", ""), actor_id)
         else:
             store.add_comment(conn, task_id, form.get("body", ""), actor_id or actors.owner_id(conn))
+    except store.Queued:
+        return reload_task(request, task_id)  # approved: its changes went to the merge queue (see the feed)
     except store.Invalid as exc:
         return failed(request, conn, exc, f"/tasks/{task_id}")
     if send in ("agent", "reopen", "approve", "changes"):
@@ -724,6 +734,8 @@ def task_review(request: Request, task_id: int, form: dict = Depends(form_data),
     try:
         store.submit_review(conn, task_id, form.get("verdict", ""), form.get("body", ""),
                             reviewer_id=current_actor_id(request))
+    except store.Queued:
+        pass  # approved: its changes went to the merge queue instead (the feed says so)
     except store.Invalid as exc:
         return failed(request, conn, exc, f"/tasks/{task_id}")
     if is_htmx(request):
@@ -781,6 +793,29 @@ def project_brief(request: Request, project_id: int, form: dict = Depends(form_d
     except store.Invalid as exc:
         return project_edit_response(request, conn, project_id, form, "brief", None, error=exc)
     return project_edit_response(request, conn, project_id, form, "brief", "Description saved.")
+
+
+@router.post("/projects/{project_id}/trust")
+def project_trust(request: Request, project_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """What the project's agents may do without asking (see trust.py)."""
+    try:
+        store.set_project_trust(conn, project_id, form.get("trust"))
+    except store.Invalid as exc:
+        return project_edit_response(request, conn, project_id, form, "trust", None, error=exc)
+    return project_edit_response(request, conn, project_id, form, "trust", "Saved: the next run of this project uses it.")
+
+
+@router.post("/runs/{run_id}/allow")
+def run_allow_refused(request: Request, run_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """The owner allows what the run was refused for its whole project; a
+    Blocked task goes back to its agent (see store.allow_refused)."""
+    try:
+        store.allow_refused(conn, run_id, current_actor_id(request))
+    except store.NotFound:
+        raise not_found() from None
+    except store.Invalid as exc:
+        return failed(request, conn, exc, form.get("next") or f"/runs/{run_id}")
+    return back(form, f"/runs/{run_id}")
 
 
 GUIDE_ACTIONS = {
@@ -889,7 +924,10 @@ def delivery_ctx(conn, project_id: int, readiness: dict | None = None) -> dict:
 def project_delivery(request: Request, project_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
     """How the project's finished work leaves VibeTrack: merged here, or a pull request."""
     try:
-        store.set_project_delivery(conn, project_id, form.get("delivery", ""), form.get("pr_base"))
+        # the panel always sends "How to check" (an unchecked box sends nothing): the two are saved with it
+        verify = form.get("verify_deploy", "0") if "verify_how" in form else None
+        store.set_project_delivery(conn, project_id, form.get("delivery", ""), form.get("pr_base"), verify,
+                                   form.get("verify_how"))
     except store.Invalid as exc:
         return project_edit_response(request, conn, project_id, form, "delivery", None, error=exc)
     saved = ("Saved. Finished work now goes to a pull or merge request." if form.get("delivery") == "pr"
@@ -909,6 +947,24 @@ def project_delivery_check(request: Request, project_id: int, form: dict = Depen
         return project_edit_response(request, conn, project_id, form, "delivery", None, error=exc)
     return project_edit_response(request, conn, project_id, form, "delivery", "Connection checked.",
                                  extra=delivery_ctx(conn, project_id, found))
+
+
+@router.post("/claude/check")
+def claude_check(form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """Ask Claude Code again whether it is installed and signed in (the banner's button)."""
+    claudecheck.check(conn)
+    return back(form, "/")
+
+
+@router.post("/folders/choose")
+def folder_choose():
+    """Open the Mac's own folder dialog and answer with the chosen path:
+    {"path": "/Users/me/site"}, {"path": null} when cancelled, and
+    {"unavailable": true} where there is no such dialog."""
+    try:
+        return {"path": folders.choose()}
+    except folders.NoDialog:
+        return {"unavailable": True}
 
 
 @router.post("/pull-requests/{pr_id}/retry")

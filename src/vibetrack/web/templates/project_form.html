@@ -15,7 +15,7 @@
     <a class="folder-drop" href="#picker-new" hx-include="#f-name, #f-key, #repo-inputs">
       <span class="folder-art" aria-hidden="true"><i></i></span>
       <strong>Add repository folders</strong>
-      <span>Drag from the folder browser or click to choose.</span>
+      <span>Click to choose a folder, or drag one from the folder browser below.</span>
     </a>
     <button type="button" id="repo-manual" class="btn sm ghost">Enter a folder path</button>
     <div id="repo-inputs">{% for value in form.repo %}{% with label=form.label[loop.index0] if loop.index0 < form.label|length else "", note=form.note[loop.index0] if loop.index0 < form.note|length else "" %}{% include "partials/repo_input.html" %}{% endwith %}{% endfor %}</div>

@@ -1,0 +1,17 @@
+<section id="project-edit-trust" class="project-panel" aria-labelledby="project-trust-title">
+  <h2 id="project-trust-title">Trusted actions</h2>
+  <p class="muted">What agents of this project may do without asking, in your own words: which servers and services are yours, and what is allowed there. A background run has nobody to ask, so without this Claude Code's safety check stops such an action and the task ends up Blocked.</p>
+  <form method="post" action="/projects/{{ p.id }}/trust" hx-post="/projects/{{ p.id }}/trust"
+        hx-target="#project-edit-trust" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+    <label for="project-trust" class="sr">Trusted actions</label>
+    <textarea id="project-trust" name="trust" rows="5" maxlength="4000" aria-describedby="project-trust-hint"
+              placeholder="The host &quot;shop-prod&quot; in my SSH config is my own server. Agents may read there: files, logs, and the database with SELECT only.&#10;Never without me: writing to the production database, restarting services, deploying.">{{ p.trust or '' }}</textarea>
+    <div class="project-brief-foot">
+      <p id="project-trust-hint" class="hint">Used by runs in the Auto mode. The check is a model that reads this text, so say plainly what is allowed and what is not. Rules that deny a tool still win. The text may not contain a &lt;trusted_actions&gt; tag: runs get it between such tags.</p>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+  </form>
+  <div id="project-trust-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+</section>

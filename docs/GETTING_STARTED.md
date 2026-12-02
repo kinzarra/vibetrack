@@ -1,8 +1,7 @@
 # Getting started with VibeTrack
 
-A step-by-step guide for people who are not professional developers. You need
-a Mac, about 15 minutes, and a Claude subscription. Every command below is
-copied into the **Terminal** app and run with Return.
+A step-by-step guide for people who have never used the command line. You need
+a Mac, about 15 minutes, and a paid Claude subscription (Pro or Max).
 
 ## What you get
 
@@ -12,48 +11,132 @@ in parallel, now or on a schedule. Every result waits for you to review it,
 and you can undo it. Nothing leaves your computer; agents use your own Claude
 subscription.
 
+## The short way: one command
+
+Open **Terminal** (press Cmd+Space, type `Terminal`, press Return), paste this
+line and press Return:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kinzarra/vibetrack/main/install.sh | bash
+```
+
+It installs what is missing (Apple's command line tools, uv, Claude Code),
+downloads VibeTrack into the folder `vibetrack` in your home folder, signs you
+in to Claude in your browser and opens the dashboard. It takes 5 to 20
+minutes, mostly waiting. Two moments need you:
+
+- a window from macOS asks to install the command line tools: press
+  **Install**;
+- your browser opens the Claude sign-in page: log in and press **Authorize**.
+
+It never asks for your password and can be run again if something was
+interrupted. When it says "VibeTrack is running", go on to
+[4. Your first project](#4-your-first-project).
+
+If you would rather see and run every step yourself, or the command stopped
+with a message, follow the long way below.
+
+## Before you start: how to run a command
+
+Everything below is done in **Terminal**, an app that is already on your Mac.
+
+1. Press Cmd+Space, type `Terminal`, press Return. A window with a blinking
+   cursor opens.
+2. Copy a command from a grey box in this guide, click the Terminal window,
+   paste it with Cmd+V and press Return.
+3. Wait until the command has finished: the cursor comes back on a new line
+   that ends with `%` or `$`. Then run the next one.
+
+Good to know:
+
+- Run the commands one at a time, in the order given.
+- When Terminal asks for your **password**, it is the password of your Mac.
+  Nothing appears while you type it: that is normal. Type it and press Return.
+- A lot of text scrolling by is normal. Only a line with `error` or
+  `command not found` means something went wrong: see
+  [If a step fails](#if-a-step-fails).
+
+You install three things once. All are free and none changes your system
+settings:
+
+| Tool | What it is |
+|---|---|
+| Command line tools from Apple | Gives your Mac `git`, the program that downloads VibeTrack and keeps a history of every change agents make. |
+| uv | A small program that starts VibeTrack. VibeTrack is written in Python; uv downloads the right Python and everything else VibeTrack needs into VibeTrack's own folder, so you install nothing else by hand. |
+| Claude Code | The agent itself, made by Anthropic. VibeTrack hands your tasks to it. |
+
 ## 1. Install the tools (once)
 
-Open **Terminal** (press Cmd+Space, type `Terminal`, press Return).
-
-**1.1. Command line tools from Apple** (gives you `git`):
+### 1.1. Command line tools from Apple
 
 ```sh
 xcode-select --install
 ```
 
-A window asks to install: press **Install** and wait. If it says the tools are
-already installed, go on.
+A window asks to install: press **Install**, agree, and wait until it says the
+software was installed (5 to 15 minutes). If Terminal answers
+`command line tools are already installed`, you have them: go on.
 
-**1.2. uv** (runs VibeTrack with the right Python, nothing else to set up):
+Check:
+
+```sh
+git --version
+```
+
+You should see something like `git version 2.39.5`.
+
+### 1.2. uv
 
 ```sh
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-Then close Terminal and open it again, so it finds `uv`. Check:
+This downloads uv from its maker (Astral) and puts it in your home folder. It
+takes a few seconds and ends with a line like `everything's installed!`.
+
+**Now quit Terminal (Cmd+Q) and open it again.** Terminal only notices a newly
+installed program when it starts. Then check:
 
 ```sh
 uv --version
 ```
 
-**1.3. Claude Code** (the agent VibeTrack runs). Install it as described on
-<https://code.claude.com>, then sign in once:
+You should see something like `uv 0.11.10`. If you see `command not found: uv`,
+see [If a step fails](#if-a-step-fails).
+
+### 1.3. Claude Code
+
+```sh
+curl -fsSL https://claude.ai/install.sh | bash
+```
+
+This is Anthropic's own installer (other ways to install are listed on
+<https://code.claude.com>). When it has finished, quit Terminal and open it
+again, then start Claude Code once to sign in:
 
 ```sh
 claude
 ```
 
-Follow the steps in the browser to log in with your Claude account, then type
-`/exit`. Check:
+It asks a couple of questions (pick the defaults with Return) and opens your
+browser: log in there with the Claude account that has your subscription and
+press **Authorize**. Back in Terminal you see Claude's prompt: type `/exit`
+and press Return to leave it.
+
+Check that you are signed in:
 
 ```sh
-claude --version
+claude auth status
 ```
+
+You should see `"loggedIn": true`. VibeTrack cannot do anything until this
+works: if Claude Code is missing or signed out, the dashboard says so at the
+top of every page.
 
 ## 2. Get VibeTrack
 
-Choose a folder for it, for example your home folder:
+These four commands download VibeTrack into a folder called `vibetrack` in
+your home folder and prepare it:
 
 ```sh
 cd ~
@@ -62,7 +145,11 @@ cd vibetrack
 uv sync --frozen
 ```
 
-`uv sync --frozen` downloads what VibeTrack needs; it takes a minute the first time.
+- `cd ~` goes to your home folder.
+- `git clone ...` downloads VibeTrack.
+- `cd vibetrack` goes into the downloaded folder.
+- `uv sync --frozen` downloads Python and what VibeTrack needs. It takes a
+  minute the first time and ends with a list of installed packages.
 
 ## 3. Start it
 
@@ -73,10 +160,12 @@ uv run vibetrack open
 
 - `install` starts VibeTrack in the background and makes it start again
   every time you log in to your Mac. It also lets Claude Code sessions see
-  your tasks.
+  your tasks. macOS may show a notification that a background item was added:
+  that is VibeTrack.
 - `open` opens the dashboard in your browser and signs you in. The address is
-  <http://127.0.0.1:7878>. If the browser ever shows "Open VibeTrack from your
-  terminal", run `uv run vibetrack open` again.
+  <http://127.0.0.1:7878>: it is a page on your own Mac, not on the internet.
+  If the browser ever shows "Open VibeTrack from your terminal", run
+  `uv run vibetrack open` again.
 
 Check that everything runs:
 
@@ -85,6 +174,41 @@ uv run vibetrack status
 ```
 
 You want to see `daemon: alive`.
+
+From now on VibeTrack runs by itself: you can close Terminal, and after a
+restart of your Mac the dashboard is at the same address.
+
+**Every `uv run vibetrack ...` command must be run inside the VibeTrack
+folder.** When you open a new Terminal window later, go there first:
+
+```sh
+cd ~/vibetrack
+```
+
+### If a step fails
+
+- **`command not found: uv`** right after installing it: quit Terminal with
+  Cmd+Q (closing the window is not enough) and open it again. Still not found?
+  Run `source $HOME/.local/bin/env` and try `uv --version` again.
+- **`command not found: claude`**: the same: quit Terminal, open it again. If
+  it is still missing, run the install command from step 1.3 once more and
+  read its last lines: it says where it put `claude`.
+- **`command not found: git`** or a window asking to install developer tools:
+  step 1.1 has not finished. Press **Install** in that window and wait.
+- **`xcode-select: error: command line tools are already installed`**: not an
+  error. Go on to the next step.
+- **`fatal: destination path 'vibetrack' already exists`**: you have
+  downloaded it already. Run `cd ~/vibetrack` and go on with `uv sync --frozen`.
+- **`error: No pyproject.toml found`** or **`Failed to spawn: vibetrack`**:
+  you are not in the VibeTrack folder. Run `cd ~/vibetrack` and repeat the
+  command.
+- **`claude auth status` shows `"loggedIn": false`**: run `claude`, type
+  `/login`, finish in the browser, type `/exit`.
+- **The browser says the site can't be reached** at `127.0.0.1:7878`: run
+  `uv run vibetrack status`. If it does not say `daemon: alive`, run
+  `uv run vibetrack install`.
+- **Something else**: copy the last lines Terminal printed and open an issue
+  at <https://github.com/kinzarra/vibetrack/issues>.
 
 ## 4. Your first project
 
@@ -204,6 +328,10 @@ Run them from the `vibetrack` folder (`cd ~/vibetrack` first).
 - **A task is Blocked**: open it; the agent says what it was missing (often
   an access sticker such as Shell or Browser). Give it, write a note and press
   **Send to agent**.
+  When Claude Code's safety check refused an action (a command on your
+  server, your production database), the task lists it: press **Allow in this
+  project and continue**, or describe what agents may do there once, under
+  **Trusted actions** in the project's settings.
 - **"Merge failed"**: open the task and press **Retry**, or **Return to agent**
   to let the agent settle the conflict.
 - **Anything else**: About → **Copy system info** and open an issue on

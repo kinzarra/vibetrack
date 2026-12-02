@@ -2,6 +2,7 @@
 {% set ch = rv.changes %}
 {% set c = ch.changes %}
 {% set m = rv.merge %}
+{% set unmerged = rv.unmerged if rv.unmerged is defined else False %}
 <div class="review-changes" id="review-changes">
   <div class="rc-head">
     <h3>Changes</h3>
@@ -57,15 +58,17 @@
     <form class="inline" method="post" action="/tasks/{{ t.id }}/accept" hx-post="/tasks/{{ t.id }}/accept"
           hx-confirm="Accept these changes? They join the merge queue: the daemon brings the latest main into the branch, settles conflicts with the agent, runs the project's check and merges. You do not merge anything yourself.">
       <input type="hidden" name="_token" value="{{ token }}">
-      {% set via_pr = d.pull_request and d.pull_request.stage not in ("merged", "closed") %}
+      {# a subtask's Accept lands in its epic's branch, which is the pull request's way: not "instead" #}
+      {% set via_pr = d.pull_request and d.pull_request.unit_task_id == t.id and not d.pull_request.merged and d.pull_request.state != "closed" %}
       <button class="btn{{ '' if via_pr else ' primary' }}" type="submit"{% if via_pr %} title="Merge this branch into your own working copy instead of the {{ d.pull_request.kind }}"{% endif %}>{{ "Merge locally instead" if via_pr else "Accept (merge)" }}</button>
     </form>
     <form class="inline" method="post" action="/tasks/{{ t.id }}/discard" hx-post="/tasks/{{ t.id }}/discard"
-          hx-confirm="Discard the agent's changes? The worktree and the branch {{ ch.branch }} are deleted for good. Your working copy is not touched, and the task stays in Review.">
+          hx-confirm="Discard the agent's changes? The worktree and the branch {{ ch.branch }} are deleted for good. Your working copy is not touched, and the task stays {{ 'Done' if unmerged else 'in Review' }}.">
       <input type="hidden" name="_token" value="{{ token }}">
       <button class="btn danger" type="submit">Discard</button>
     </form>
-    <span class="rc-hint muted">Discarding keeps the task in Review: reply to the agent to try again, or mark it done.</span>
+    {% if unmerged %}<span class="rc-hint muted">The task stays Done either way.</span>
+    {% else %}<span class="rc-hint muted">Discarding keeps the task in Review: reply to the agent to try again, or mark it done.</span>{% endif %}
   </div>
   {% endif %}
 </div>

@@ -287,7 +287,9 @@ def _insert(conn, task_id: int, run_id: int, source: str, kind: str = "merge", r
 def enqueue(conn, task_id: int, source: str = "manual") -> dict:
     """Accept: put the task's latest run in the merge queue. No git here.
     Returns {"id", "position", "new"}; a task already in the queue answers
-    with its place (pressing Accept twice is harmless)."""
+    with its place (pressing Accept twice is harmless). A Done task is taken
+    too: one closed by hand whose changes were never merged (see
+    `runchanges.stranded`); it stays Done when they land."""
     with db.tx(conn):
         task = store.get_task(conn, task_id)
         if task["kind"] != "once":
@@ -296,7 +298,7 @@ def enqueue(conn, task_id: int, source: str = "manual") -> dict:
             return {"id": existing["id"], "position": position(conn, existing), "new": False}
         if store.has_active_run(conn, task_id):
             raise store.Invalid(BUSY_AGENT)
-        if task["status"] != "review":
+        if task["status"] not in ("review", "done"):
             raise store.Invalid("This task is not in Review any more. Reload the page.")
         run = _latest_branch_run(conn, task_id)
         if run is None:
@@ -324,6 +326,38 @@ def auto_enqueue(conn, run, task) -> int | None:
     if row is None or not row["branch"] or not row["base_commit"] or active_item(conn, task["id"]) is not None:
         return None
     return _insert(conn, task["id"], row["id"], "auto")
+
+
+def epic_landing(conn, task):
+    """The run whose work must land in the epic's branch before a subtask of a
+    pull request epic may close without a person (an agent reviewer approves,
+    an agent closes its own tasks): the latest run with a branch, when no
+    merge of it is recorded and the epic's pull request was not merged yet
+    (`delivery.unit_merged`). None for any other task: it closes as before.
+    Database only, so it is safe inside a transaction; a run that changed
+    nothing goes through the queue too, which finds nothing to merge and closes
+    the task."""
+    from vibetrack import delivery, runchanges  # both build on this module
+    if task["kind"] != "once" or not delivery.is_subtask_of_unit(conn, task) or delivery.unit_merged(conn, task):
+        return None
+    return runchanges.unmerged_run(conn, task["id"])
+
+
+def land_in_epic(conn, task, run) -> int:
+    """Put a subtask's run (`epic_landing`) in the merge queue, as Accept does:
+    it lands in the epic's integration branch and the task closes once it is
+    in. Landing there is not a merge into the person's code (that is the
+    epic's pull request, merged on the host), so the project's auto-merge
+    setting does not apply. Unlike Accept it is taken while a run is active
+    (the review run that gave the verdict): `next_item` waits for that run to
+    end before it merges. Inside a transaction; returns the item."""
+    existing = active_item(conn, task["id"])
+    if existing is not None:
+        return existing["id"]
+    item_id = _insert(conn, task["id"], run["id"], "agent")
+    _note(conn, task["id"], f"Its changes were put in the merge queue: the task closes by itself once they land "
+                            f"in `{get_item(conn, item_id)['target']}`.")
+    return item_id
 
 
 def retry(conn, item_id: int, dirty: str | None = None) -> dict:
@@ -969,6 +1003,8 @@ def _merge(ctx: Context) -> None:
         worktree.save_changes(root, f"VibeTrack: changes of run {run['id']} ({ctx.ref})")
     if not _git(top, "rev-list", "--max-count=1", f"{run['base_commit']}..{branch}", check=False).stdout.strip():
         raise Done(None)  # the run changed nothing: there is nothing to merge
+    if ctx.target and not worktree.branch_exists(top, ctx.target):
+        _restart_unit(ctx, top)
 
     for _ in range(MAX_LOOPS):
         ctx.step("prepare")
@@ -1005,6 +1041,29 @@ def _merge(ctx: Context) -> None:
             continue
     raise Fail(f"{into} kept changing while the merge was prepared ({MAX_LOOPS} rounds). Press Retry when "
                "things are quieter.")
+
+
+def _restart_unit(ctx: Context, top: Path) -> None:
+    """The epic's branch is gone because its pull request ended (nothing had
+    landed, or it was merged) before this subtask's changes came: a subtask
+    closed by hand and accepted later. The branch starts again from the fresh
+    base with a new `collecting` row, so the work gets a pull request. A branch
+    missing under a live pull request is not remade here, and neither is the
+    branch of an epic whose pull request was merged: what the subtask did
+    before that merge is either shipped already (a squash leaves git no way
+    to tell) or belongs in a new task, never in a second pull request built
+    on the old branch."""
+    from vibetrack import delivery  # delivery builds on this module
+    unit = delivery.unit_of(ctx.conn, ctx.task)
+    last = delivery.latest(ctx.conn, unit["id"])
+    if last is not None and last["state"] == "merged":
+        raise Fail(f"The pull request of the epic {store.ref_of(ctx.conn, unit['id'])} was merged already, so "
+                   "the epic is not opened again for this subtask. If some of its work is missing from main, "
+                   "make a new task for it.")
+    live = delivery.current(ctx.conn, unit["id"])
+    if live is not None and live["state"] in delivery.LIVE:
+        raise Fail(f"The epic's branch {ctx.target} is gone, so the subtask cannot land in it.")
+    delivery.ensure_integration(ctx.conn, unit, top)
 
 
 def changes_migrations(ctx: Context, head: str, tip: str) -> bool:

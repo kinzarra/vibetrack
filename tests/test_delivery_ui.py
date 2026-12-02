@@ -323,6 +323,21 @@ def test_local_accept_stays_but_is_the_second_choice_next_to_a_request(client, c
     assert "Merge locally instead" not in page
 
 
+
+@pytest.mark.parametrize("deploy", [None, "running", "deployed", "failed", "unknown"])
+def test_a_merged_request_makes_local_accept_the_first_choice_again(client, conn, env, origin, repo, stub,  # noqa: F811
+                                                                    deploy):
+    """Work left after the merge waits in Review: the request is merged,
+    whatever its deploy did, so there is no request to merge instead of."""
+    task, _ = run_task(conn, pr_project(conn, repo))
+    conn.execute("UPDATE pull_requests SET state = 'merged', merge_sha = 'abc1234', deploy_state = ? "
+                 "WHERE task_id = ?", (deploy, task))
+    page = client.get(f"/tasks/{task}").text
+    assert re.search(r'<button class="btn primary" type="submit">Accept \(merge\)', page)
+    assert "Merge locally instead" not in page
+    assert delivery.for_task(conn, task)["merged"] is True
+
+
 # ---------------------------------------------------------------- board chip
 
 
@@ -453,3 +468,119 @@ def test_pages_never_go_to_the_network(client, conn, repo, monkeypatch):  # noqa
                 f"/partials/repo-field?project_id={project}", "/tasks/new?kind=once", f"/tasks/{task}/edit"):
         assert client.get(url).status_code == 200, url
     assert [tuple(r) for r in conn.execute("SELECT * FROM pull_requests")] == before
+
+
+# ------------------------------------------------------ after the merge: the deploy
+
+
+def task_done(conn, project, title="Shipped"):  # noqa: F811
+    task = store.create_task(conn, project, title, "do it")
+    conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (task,))
+    return task
+
+
+def test_delivery_panel_saves_and_shows_the_check_after_deploy(client, token, conn, repo):  # noqa: F811
+    project = make_project(conn, repo)
+    page = client.get(f"/projects/{project}/edit").text
+    assert "Check the result after it is deployed" in page and 'name="verify_how"' in page
+    assert 'name="verify_deploy" value="1">' in page  # off by default
+    how = "The live site is https://example.com. Open <b>/pricing</b>."
+    saved = client.post(f"/projects/{project}/delivery", headers=hx(token), data={
+        "_token": token, "next": f"/projects/{project}/edit", "delivery": "pr", "verify_deploy": "1",
+        "verify_how": how})
+    assert saved.status_code == 200
+    row = store.get_project(conn, project)
+    assert (row["verify_deploy"], row["verify_how"]) == (1, how)
+    assert 'name="verify_deploy" value="1" checked' in saved.text
+    assert "Open &lt;b&gt;/pricing&lt;/b&gt;." in saved.text and "<b>/pricing" not in saved.text
+    # an unchecked box sends nothing: off again, and the text stays
+    off = client.post(f"/projects/{project}/delivery", headers=hx(token), data={
+        "_token": token, "next": f"/projects/{project}/edit", "delivery": "pr", "verify_how": how})
+    assert off.status_code == 200 and store.get_project(conn, project)["verify_deploy"] == 0
+    long = client.post(f"/projects/{project}/delivery", headers=hx(token), data={
+        "_token": token, "next": f"/projects/{project}/edit", "delivery": "pr", "verify_deploy": "1",
+        "verify_how": "x" * (store.VERIFY_HOW_MAX + 1)})
+    assert long.status_code == 422 and "How to check" in long.text
+    assert store.get_project(conn, project)["verify_deploy"] == 0
+
+
+DEPLOYS = {
+    # deploy_state: (stage, the block's words)
+    None: ("merged", "The task is closed."),
+    "waiting": ("merged", "The task is closed."),
+    "running": ("deploying", "The host is deploying it"),
+    "deployed": ("deployed", "and deployed. The task is closed."),
+    "failed": ("deploy_failed", "but a workflow the host ran for it failed"),
+    "none": ("merged", "The task is closed."),
+    "unknown": ("deploy_unknown", "VibeTrack stopped watching the deploy"),
+}
+
+
+@pytest.mark.parametrize("state", list(DEPLOYS))
+def test_task_page_shows_the_deploy_of_a_merged_request(client, conn, repo, state):  # noqa: F811
+    project = make_project(conn, repo)
+    task = task_done(conn, project)
+    more = {"merge_sha": "5ce4842aa11bb22", "finished_at": db.now()}
+    if state is not None:
+        more.update(deploy_state=state, deploy_started_at=db.now(),
+                    deploy_url="https://github.com/acme/site/actions/runs/9")
+    if state == "failed":
+        more["deploy_error"] = "Deploy failed: workflow `ci`.\n```\nError: <boom>\n```"
+    put_pr(conn, task, state="merged", **more)
+    stage, words = DEPLOYS[state]
+    assert delivery.for_task(conn, task)["stage"] == stage
+    html = client.get(f"/tasks/{task}").text
+    block = html[html.index('id="pull-request"'):]
+    block = block[:block.index("</section>")]
+    assert words in block and "<code>5ce4842</code>" in block
+    polls = "hx-get" in block[:block.index(">")]
+    assert polls == (state in ("waiting", "running"))
+    shows_step = ">Deployed</li>" in block
+    assert shows_step == (stage in ("deploying", "deployed", "deploy_failed", "deploy_unknown"))
+    if state == "failed":
+        assert 'class="mp-detail"' in block and "Error: &lt;boom&gt;" in block and "is-bad" in block
+    if stage != "merged":
+        assert 'href="https://github.com/acme/site/actions/runs/9"' in block
+
+
+def test_task_page_shows_the_check_after_deploy(client, conn, repo):  # noqa: F811
+    project = make_project(conn, repo)
+    task = task_done(conn, project)
+    run = db.queue_run(conn, task, "manual", purpose=delivery.VERIFY_PURPOSE)
+    put_pr(conn, task, state="merged", merge_sha="abc1234", deploy_state="deployed", verify_state="queued",
+           verify_run_id=run)
+    block = client.get(f"/partials/tasks/{task}/pull-request").text
+    assert "Checking after deploy" in block and f'href="/runs/{run}"' in block and "hx-get" in block
+    conn.execute("UPDATE pull_requests SET verify_state = 'no' WHERE task_id = ?", (task,))
+    block = client.get(f"/partials/tasks/{task}/pull-request").text
+    assert "Checked after deploy: does not work" in block and "hx-get" not in block
+
+
+def test_board_chip_and_home_show_the_deploy(client, conn, repo):  # noqa: F811
+    project = make_project(conn, repo)
+    running = task_done(conn, project, "Rolling out")
+    put_pr(conn, running, state="merged", merge_sha="abc", deploy_state="running")
+    deployed = task_done(conn, project, "Live now")
+    put_pr(conn, deployed, number=13, state="merged", merge_sha="def", deploy_state="deployed")
+    quiet = task_done(conn, project, "Nothing to deploy")
+    put_pr(conn, quiet, number=14, state="merged", merge_sha="123", deploy_state="none")
+    broken = task_in_review(conn, project, "Broke the deploy")
+    put_pr(conn, broken, number=15, state="merged", merge_sha="456", deploy_state="failed",
+           deploy_url="https://github.com/acme/site/actions/runs/77", deploy_error="Deploy failed.")
+
+    board = client.get("/tasks?project=SITE").text
+    assert "PR #12 · deploying" in board and "PR #13 · deployed" in board and "PR #15 · deploy failed" in board
+    assert "PR #14" not in board
+
+    page = client.get("/").text
+    home = page[page.index('id="home-prs"'):]
+    home = home[:home.index("</section>")]
+    assert "Waiting for you" in home and "1 deploy failed" in home and "Broke the deploy" in home
+    assert 'href="https://github.com/acme/site/actions/runs/77"' in home and "Open the deploy" in home
+    assert "Rolling out" not in home and "Live now" not in home  # a running or finished deploy needs nobody
+    # and with an open request as well, the failed deploy comes first
+    waiting = task_in_review(conn, project, "Please merge")
+    put_pr(conn, waiting, number=16)
+    listed = [p["task_id"] for p in delivery.waiting_for_merge(conn)]
+    assert listed == [broken, waiting]
+    assert "1 deploy failed · 1 open" in client.get("/").text

@@ -13,8 +13,8 @@ from collections import deque
 from pathlib import Path
 
 from vibetrack import (
-    access, actors, agents, attachments, db, delivery, mergequeue, paths, plans, repolock, reviews, router, store, taskqueue,
-    usage, worktree,
+    access, actors, agents, attachments, db, delivery, deploys, mergequeue, paths, plans, repolock, reviews, router, store,
+    taskqueue, trust, usage, worktree,
 )
 
 MAX_ATTEMPTS = 3
@@ -47,7 +47,11 @@ SYSTEM_NOTE = (
     "blocked by a missing tool or access, say which VibeTrack setting would "
     "fix it, by name: the \"Browser (Chrome)\" sticker for a website the "
     "user is signed in to, a connector sticker such as \"ahrefs\", the "
-    "\"Shell\", \"Web\" or \"Edit files\" sticker, or the access mode."
+    "\"Shell\", \"Web\" or \"Edit files\" sticker, or the access mode. If an "
+    "action was denied by the auto mode classifier (a command on a server, a "
+    "production database), do not guess at the cause and do not look for "
+    "another way to the same data: name the action and say that the owner can "
+    "allow it in the project's \"Trusted actions\"."
 )
 
 # A person's notes on a plan, to the Product Owner session that wrote it.
@@ -336,11 +340,13 @@ def review_input(conn, run, task) -> str:
                               worker=(work["agent"] if work and work["agent"] else "the assignee"))
 
 
-def run_input(conn, run, task, resume: bool, files_note: str, reused: bool = False) -> str:
+def run_input(conn, run, task, resume: bool, files_note: str, reused: bool = False, browser: bool = False) -> str:
     """What the run writes to the agent's stdin. `reused`: the run works in
-    the worktree of the run it continues."""
+    the worktree of the run it continues. `browser`: it has the browser."""
     if run["trigger"] == reviews.TRIGGER:
         return review_input(conn, run, task)
+    if agents.field(run, "purpose") == deploys.PURPOSE:
+        return deploys.prompt(conn, task, browser) + files_note  # the look at the live system after a deploy
     if agents.field(run, "purpose") == plans.PURPOSE and run["trigger"] != "limit":
         message = agents.field(run, "message")
         if resume and message:
@@ -439,11 +445,17 @@ def deny_rules(task_id: int | None = None) -> list[str]:
     return rules
 
 
-def run_settings(task_id: int | None = None, deny: list[str] | None = None) -> str:
+def run_settings(task_id: int | None = None, deny: list[str] | None = None, trusted: str | None = None) -> str:
     """The `--settings` JSON of a run. Claude Code merges its deny list with
     the user's and the repository's, and a deny rule beats any allow rule.
-    `deny` are the run's own rules on top (see `scope_rules`)."""
-    return json.dumps({"permissions": {"deny": deny_rules(task_id) + list(deny or [])}}, separators=(",", ":"))
+    `deny` are the run's own rules on top (see `scope_rules`). `trusted` is
+    the project's text for the safety check of the Auto mode (see trust.py);
+    a deny rule still beats it."""
+    settings: dict = {"permissions": {"deny": deny_rules(task_id) + list(deny or [])}}
+    auto = trust.auto_mode(trusted)
+    if auto:
+        settings["autoMode"] = auto
+    return json.dumps(settings, separators=(",", ":"), ensure_ascii=False)
 
 
 def pick_model(conn, task, run, settings: dict, planning: bool) -> tuple[dict, str | None, str | None]:
@@ -467,16 +479,19 @@ def pick_model(conn, task, run, settings: dict, planning: bool) -> tuple[dict, s
 def build_command(
     claude: str, task, session_id: str, extra_dirs: list[str], note: str | None = None,
     resume: bool = False, settings: dict | None = None, deny: list[str] | None = None,
+    trusted: str | None = None,
 ) -> list[str]:
     """`settings` are the effective run settings from `agents.resolve`;
     without them the task's own settings are used. `deny` are permission
-    rules of this run on top of the usual ones.
+    rules of this run on top of the usual ones. `trusted` is what the
+    project's owner lets agents do without asking (see trust.py).
 
     Values that come from the user go after `=` (`--model=x`), so a value can
     never be read as another flag; they are validated in `store` as well."""
     settings = settings or agents.plain(task)
     system = SYSTEM_NOTE
-    for extra in (note, agents.BROWSER_NOTE if settings["use_browser"] else None, agents.role_note(settings)):
+    for extra in (note, trust.prompt_note(trusted), agents.BROWSER_NOTE if settings["use_browser"] else None,
+                  agents.role_note(settings)):
         if extra:
             system += "\n\n" + extra
     cmd = [
@@ -491,7 +506,7 @@ def build_command(
         # Always explicit: without it a run would inherit `defaultMode` from
         # the user's or the repository's settings, possibly looser than ours.
         f"--permission-mode={access.cli_mode(settings['permission_mode'])}",
-        f"--settings={run_settings(task['id'], deny)}",
+        f"--settings={run_settings(task['id'], deny, trusted)}",
     ]
     if settings["model"]:
         cmd.append(f"--model={settings['model']}")
@@ -646,16 +661,34 @@ def isolate(conn, run, task, project, place, prior, resume: bool, reuse: bool = 
     return worktree.cwd_in(created.root, place.prefix), created, resume
 
 
-def discard_worktree(conn, run_id: int, created) -> None:
+def discard_worktree(conn, run_id: int, created, repo=None) -> None:
     """Remove the worktree and the branch a run made for itself and take them
     off its record: a run that only read (a plan, a review) or never started
-    has no changes to show, accept or merge in Review."""
+    has no changes to show, accept or merge in Review. A branch is named
+    after the run that made it, so every record that names it is that run's
+    or one that continued it. `repo`: for a folder that may be gone."""
     try:
-        worktree.remove(created.root, branch=created.branch)
+        worktree.remove(created.root, repo=repo, branch=created.branch)
     except worktree.WorktreeError:
         pass
-    conn.execute("UPDATE runs SET worktree = NULL, branch = NULL, base_commit = NULL WHERE id = ? AND branch = ?",
-                 (run_id, created.branch))
+    conn.execute("UPDATE runs SET worktree = NULL, branch = NULL, base_commit = NULL "
+                 "WHERE branch = ? AND task_id = (SELECT task_id FROM runs WHERE id = ?)", (created.branch, run_id))
+
+
+def discard_reading(conn, run, created, prior, place) -> None:
+    """A run that only reads (a plan, a check after a deploy) keeps no
+    worktree and no branch, whatever folder it used: also one that continued
+    a run cut off by a crash in that run's worktree (not fresh), and the
+    worktree of that run when the continuation could not use it. Otherwise
+    Review would offer to accept the branch."""
+    if created is not None:
+        discard_worktree(conn, run["id"], created, place.top)
+    if prior is None or (created is not None and prior["branch"] == created.branch):
+        return
+    same = conn.execute("SELECT 1 FROM runs WHERE task_id = ? AND branch = ? AND purpose = ?",
+                        (run["task_id"], prior["branch"], agents.field(run, "purpose"))).fetchone()
+    if same is not None:
+        discard_worktree(conn, run["id"], worktree.Created(prior["root"], prior["branch"], prior["base"]), place.top)
 
 
 def settle_empty(created, place, outcome: str | None) -> str | None:
@@ -689,7 +722,9 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         (task["project_id"], task["repo_id"] or -1),
     ).fetchall()
     repos = [r["path"] for r in repo_rows]
-    project = conn.execute("SELECT key, allow_no_git FROM projects WHERE id = ?", (task["project_id"],)).fetchone()
+    project = conn.execute(
+        "SELECT key, allow_no_git, trust FROM projects WHERE id = ?", (task["project_id"],)
+    ).fetchone()
     # A git repository gets its own worktree (see `isolate`); the session of an
     # earlier run lives under the folder that run worked in, so resuming looks
     # there. Nothing is created yet: that happens once the run is claimed.
@@ -721,6 +756,9 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     settings = agents.resolve(conn, task, agents.field(run, "agent_id"))
     agent_id = settings["agent"]["id"] if settings["agent"] is not None else None
     planning = agents.field(run, "purpose") == plans.PURPOSE
+    verifying = agents.field(run, "purpose") == deploys.PURPOSE
+    if verifying:
+        settings = deploys.run_settings(settings)  # it reads and looks: no shell, no edits (deploys.py)
     settings, model, model_reason = pick_model(conn, task, run, settings, planning)
 
     # The claim and the check that the run's folders are free are one write
@@ -748,7 +786,8 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
 
     claude = find_claude()
     if claude is None:
-        return finish(conn, run, task, "failed", error="claude CLI not found in PATH")
+        return finish(conn, run, task, "failed", error="Claude Code is not installed on this Mac (no `claude` command). Install it and sign in: the "
+                                                         "dashboard says how at the top of every page.")
     if not repos:
         return finish(conn, run, task, "failed", error="project has no repository")
     cwd = repos[0]
@@ -792,6 +831,9 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     if only:
         note = "\n\n".join(filter(None, [note, SCOPE_NOTE]))
         deny = scope_rules(cwd, created.root if created is not None else None, [path for path, _ in others])
+    if verifying:
+        # it only looks: no shell, no edit, whatever the user's or the repository's settings allow (deny beats allow)
+        deny = (deny or []) + deploys.READ_ONLY
     if created is not None:
         note = "\n\n".join(filter(None, [note, worktree_note(created.root, created.branch, created.base)]))
     # What the project is: its guide, or the owner's notes until there is one
@@ -805,7 +847,9 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     files_note = attachments.prompt_note(conn, task["id"])
     extra_dirs = [path for path, _ in others if path != str(cwd)]
     extra_dirs += [str(attachments.root())] if attachments.live_rows(conn, task["id"]) else []
-    cmd = build_command(claude, task, session_id, extra_dirs, note, resume, settings, deny)
+    # what the owner lets agents do without asking does not apply to a run that only looks
+    trusted = None if verifying else project["trust"]
+    cmd = build_command(claude, task, session_id, extra_dirs, note, resume, settings, deny, trusted)
     try:
         log = RunLog(paths.open_private(log_path, "w"))
         proc = subprocess.Popen(
@@ -821,7 +865,9 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
             start_new_session=True,
         )
     except OSError as exc:
-        if created is not None and created.fresh:
+        if planning or verifying:
+            discard_reading(conn, run, created, prior, place)
+        elif created is not None and created.fresh:
             discard_worktree(conn, run_id, created)
         return finish(conn, run, task, "failed", error=f"cannot start claude: {exc}")
 
@@ -854,7 +900,7 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     try:
         try:
             reused = created is not None and not created.fresh
-            proc.stdin.write(run_input(conn, run, task, resume, files_note, reused))
+            proc.stdin.write(run_input(conn, run, task, resume, files_note, reused, settings["use_browser"]))
             proc.stdin.close()
         except OSError:
             pass
@@ -895,18 +941,25 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         # for the reset and continues (`taskqueue.continue_limited`).
         status = "limited" if taskqueue.hit_limit(error) else "failed"
 
+    # What the run was refused (the safety check, or a tool nothing allows): the
+    # task page shows it and offers to allow it for the project (see trust.py).
+    conn.execute("UPDATE runs SET refused = ? WHERE id = ?", (trust.dumps(trust.refused(result)), run_id))
     outcome, summary = split_verdict((result or {}).get("result")) if status == "ok" else (None, None)
     said_blocked = outcome == "blocked"
+    verdict = None
     if planning:
         # The Product Owner only reads: its plan is the result, not a branch.
         if status == "ok":
             outcome, summary = plans.ingest(conn, task, run_id, (result or {}).get("result"))
-        if created is not None and created.fresh:
-            discard_worktree(conn, run_id, created)
+        discard_reading(conn, run, created, prior, place)
     elif reviewing:
         # the reviewer only reads too: a throwaway checkout goes, the work's own worktree stays
         if created is not None and created.fresh:
             discard_worktree(conn, run_id, created)
+    elif verifying:
+        # the look at the live system after a deploy only reads: its answer is the verdict, not a branch
+        verdict, summary = deploys.verdict(summary) if status == "ok" else (None, None)
+        discard_reading(conn, run, created, prior, place)
     elif status == "ok" and created is not None and not merging:
         outcome = settle_empty(created, place, outcome)
     ended = finish(
@@ -920,6 +973,7 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         exit_code=exit_code,
         cost_usd=(result or {}).get("total_cost_usd"),
         said_blocked=said_blocked,
+        verdict=verdict,
     )
     if ended == "ok":
         try:
@@ -946,7 +1000,8 @@ def cancel_requested(conn, run_id: int) -> bool:
 
 
 def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=None,
-           cost_usd=None, outcome=None, expect=db.ACTIVE, said_blocked: bool = True) -> str:
+           cost_usd=None, outcome=None, expect=db.ACTIVE, said_blocked: bool = True,
+           verdict: str | None = None) -> str:
     """Record the end of a run. A run that is no longer in one of the `expect`
     states was ended by someone else already (a stop that came first, the
     scheduler's cleanup): nothing is written and its current status returned.
@@ -963,8 +1018,12 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
     Blocked, with the agent's words as the reason. `said_blocked` is False for
     an outcome VibeTrack inferred (`settle_empty`: no verdict and no changes):
     the agent did not ask anyone anything, so that task waits in Review as
-    before, where the empty result is shown."""
+    before, where the empty result is shown.
+
+    A look at the live system after a deploy (deploys.py) never moves the
+    task here: its `verdict` does (`deploys.settle`)."""
     planning = agents.field(run, "purpose") == plans.PURPOSE
+    verifying = agents.field(run, "purpose") == deploys.PURPOSE
     with db.tx(conn):
         current = conn.execute(
             "SELECT status, cancel_requested FROM runs WHERE id = ?", (run["id"],)
@@ -995,6 +1054,9 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
         if reviewed and task["kind"] == "once":
             # a review run never moves the task: the verdict does (store.submit_review)
             store.settle_review_run(conn, run, task, status)
+        elif verifying:
+            if not continued:
+                deploys.settle(conn, run, task, status, verdict, summary)
         elif status == "cancelled":
             # The task stays where it is (In progress for a one-off task: the
             # person decides what happens next, and a task back in To do
@@ -1015,7 +1077,7 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
             # A run interrupted too many times goes to Backlog, not To do:
             # the queue would start it again, and again.
             # Keep any status someone explicitly set while the run was active.
-            reason = None
+            reason, landing = None, None
             if status == "interrupted":
                 column = "backlog"
             elif status == "ok" and outcome == "blocked" and said_blocked and not planning:
@@ -1023,7 +1085,10 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
                 reason = store.clean_reason(summary) or BLOCKED_NO_REASON
             elif (status == "ok" and outcome != "blocked" and not planning
                   and skips_review(conn, run, task)):
-                column = "done"
+                # a subtask of a pull request epic does not close with its work left on
+                # the run's branch: it goes to the merge queue and closes once it lands
+                landing = mergequeue.epic_landing(conn, task)
+                column = "done" if landing is None else "review"
             else:
                 column = "review"
             moved = conn.execute(
@@ -1031,7 +1096,9 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
                 "WHERE id = ? AND status = 'in_progress'",
                 (column, db.now(), reason, task["id"]),
             ).rowcount
-            if moved and column == "review" and not planning:
+            if moved and landing is not None:
+                mergequeue.land_in_epic(conn, task, landing)
+            elif moved and column == "review" and not planning:
                 store.queue_review(conn, store.get_task(conn, task["id"]))
             if status == "ok" and outcome == "done" and not planning:
                 # a project that merges by itself puts the finished work in the merge queue

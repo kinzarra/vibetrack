@@ -29,7 +29,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import vibetrack
 from vibetrack import (
-    about, access, actors, agents, attachments, connections, db, delivery, folders, guide, logos, mergequeue, paths, prhost,
+    about, access, actors, agents, attachments, claudecheck, connections, db, delivery, folders, guide, logos, mergequeue, paths, prhost,
     queries, runchanges, session, spend, store, updates, users,
 )
 from vibetrack.web import dashboard, runlog, views
@@ -196,6 +196,7 @@ def page(request: Request, conn, name: str, status: int = 200, **ctx) -> HTMLRes
     sched = views.scheduler_state(conn)
     v_sched = digest(request, "partials/scheduler.html", sched=sched, oob=True)
     ctx.setdefault("about_update", about.has_update(conn))
+    ctx.setdefault("claude", claudecheck.notice(conn))
     upd = updates.banner(conn)
     v_update = digest(request, "partials/update_banner.html", upd=upd)
     return render(request, name, status=status, sched=sched, v_sched=v_sched, upd=upd, v_update=v_update, **ctx)
@@ -649,9 +650,11 @@ def pages_router():
         t = pick_target(target)
         scan = folders.cached_scan()
         needle = q.strip().lower()
-        matched = [p for p in scan["repos"] if needle in p.lower()] if needle else scan["repos"]
+        own = folders.own_folder()
+        repos = sorted(scan["repos"], key=lambda p: p == own)  # VibeTrack's own folder goes last
+        matched = [p for p in repos if needle in p.lower()] if needle else repos
         shown = [
-            {"path": p, "name": Path(p).name, "parent": views.tilde(str(Path(p).parent)) + "/"}
+            {"path": p, "name": Path(p).name, "parent": views.tilde(str(Path(p).parent)) + "/", "own": p == own}
             for p in matched[:PICK_SHOWN]
         ]
         return render(request, "partials/picker_found.html", t=t, q=q.strip(), shown=shown,

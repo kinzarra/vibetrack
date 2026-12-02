@@ -281,6 +281,20 @@ def test_deleting_an_agent_falls_back(conn, project):
     assert agents.for_task(conn, task_row(conn, task_id))["name"] == "Claude"
 
 
+def test_usage_still_names_a_deleted_agent(conn, project):
+    from vibetrack import spend
+    writer = store.create_agent(conn, "Writer")
+    task_id = store.create_task(conn, project, "t", "p", agent_id=writer)
+    for agent_id, cost in ((writer, 2.0), (writer, 1.0), (None, 0.5)):
+        conn.execute("INSERT INTO runs (task_id, trigger, attempt, queued_at, status, agent_id, cost_usd) "
+                     "VALUES (?, 'manual', 1, ?, 'ok', ?, ?)", (task_id, db.now(), agent_id, cost))
+    conn.commit()
+    store.delete_agent(conn, writer)
+    rows = {r["name"]: (r["runs"], r["cost"]) for r in spend.summary(conn, days=7)["by_agent"]}
+    # the nameless run is from before names were kept: its agent is gone too
+    assert rows == {"Writer (deleted)": (2, 3.0), "Deleted agent": (1, 0.5)}
+
+
 def test_deleting_an_agent_with_an_active_run_is_refused(conn, project):
     backend = store.create_agent(conn, "Backend")
     task_id = store.create_task(conn, project, "t", "p", agent_id=backend)

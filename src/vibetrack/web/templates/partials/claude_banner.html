@@ -1,0 +1,26 @@
+{# Claude Code is not installed or not signed in (claudecheck.notice): what to do, in order. #}
+{% if claude %}
+<div class="banner claude-banner" role="alert">
+  {% if claude == "missing" %}
+  <p><strong>Claude Code is not installed yet, so no task can run.</strong> VibeTrack hands every task to Claude Code on this Mac.</p>
+  <ol>
+    <li>Install it as described on <a href="https://code.claude.com" target="_blank" rel="noopener noreferrer">code.claude.com</a>.</li>
+    <li>Open the Terminal app, type <code>claude</code>, press Return and sign in with your Claude account in the browser.</li>
+    <li>Type <code>/exit</code>, then come back here.</li>
+  </ol>
+  {% else %}
+  <p><strong>Claude Code is not signed in, so no task can run.</strong></p>
+  <ol>
+    <li>Open the Terminal app, type <code>claude</code> and press Return.</li>
+    <li>Sign in with your Claude account in the browser window that opens (or type <code>/login</code>).</li>
+    <li>Type <code>/exit</code>, then come back here.</li>
+  </ol>
+  {% endif %}
+  <form method="post" action="/claude/check">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="{{ request.url.path }}">
+    <button class="btn sm" type="submit">Check again</button>
+    <a href="https://github.com/kinzarra/vibetrack/blob/main/docs/GETTING_STARTED.md" target="_blank" rel="noopener noreferrer">Step-by-step guide</a>
+  </form>
+</div>
+{% endif %}

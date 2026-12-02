@@ -74,13 +74,15 @@ def inspect(conn, run) -> dict:
     return out
 
 
-def _target(conn, task_id: int):
+def _target(conn, task_id: int, closed_ok: bool = False):
+    """The task and its latest run, for an action of the Review panel. `closed_ok`:
+    a Done task whose changes were never merged shows the panel too (`stranded`)."""
     task = store.get_task(conn, task_id)
     if task["kind"] != "once":
         raise store.Invalid("only a one-off task has changes to accept")
     if store.has_active_run(conn, task_id):
         raise store.Invalid(BUSY)
-    if task["status"] != "review":
+    if task["status"] != "review" and not (closed_ok and task["status"] == "done"):
         raise store.Invalid("This task is not in Review any more. Reload the page.")
     run = latest_run(conn, task_id)
     if run is None:
@@ -105,8 +107,9 @@ def discard(conn, task_id: int) -> None:
     """Throw the run's changes away: remove its worktree and branch. The
     user's working copy is not touched. The task stays in Review, so the
     person can still reply to the agent or close it: moving it to To do would
-    queue the agent again by itself, which a discard must not do."""
-    task, run = _target(conn, task_id)
+    queue the agent again by itself, which a discard must not do. A Done task
+    whose changes were never merged stays Done."""
+    task, run = _target(conn, task_id, closed_ok=True)
     if mergequeue.active_item(conn, task_id) is not None:
         raise store.Invalid("The merge queue is working on these changes. Wait for it, or remove them from the queue first.")
     root, branch = _check_run(run)
@@ -242,3 +245,158 @@ def send_back(conn, task_id: int, reason: str) -> int:
     if not is_empty(conn, run):
         raise store.Invalid("The agent changed files in this run. Reload the page.")
     return store.send_to_agent(conn, task_id, EMPTY_REPLY)
+
+
+# ------------------------------------------------ closed, but never merged
+
+# Whether a run's branch holds changes is asked of git only for the few tasks
+# the database cannot clear (Done, latest run with a branch, no merge of that
+# run recorded), and remembered for a minute: the epic page, the board's chips,
+# the delivery worker and the task queue ask again and again.
+CHANGES_TTL_SEC = 60
+_changed: dict[tuple, tuple[float, bool]] = {}
+
+
+def has_changes(conn, run) -> bool:
+    """The run's branch (or its worktree) holds something its base lacks. False
+    when git cannot tell: an unreadable repository never blocks anything."""
+    found = inspect(conn, run)
+    if found["changes"] is None or found["changes"].empty:
+        return False
+    return not landed_by_another_way(conn, run)
+
+
+def landed_by_another_way(conn, run) -> bool:
+    """The commits of the run's branch are already in the branch its work is
+    meant for, though no merge of this run is recorded: another task's branch
+    was built on top of it and merged (agents of an epic do that when the
+    epic's branch lacks what they need), or the person merged it by hand.
+    A subtask whose epic's pull request was merged counts as landed: the
+    epic's branch is gone, and Accept could not land the work anywhere
+    (`delivery.unit_merged`). The run's own branch is never the target: a
+    working copy that has it checked out does not make its work merged."""
+    from vibetrack import delivery  # delivery builds on this module
+
+    try:
+        task = store.get_task(conn, run["task_id"])
+        if delivery.unit_merged(conn, task):
+            return True
+        top = repo_top(conn, run["task_id"])
+        target = (delivery.integration_branch(conn, delivery.unit_of(conn, task))
+                  if delivery.is_subtask_of_unit(conn, task) else worktree.current_branch(top))
+        if not target or target == run["branch"]:
+            return False
+        if not worktree.branch_exists(top, run["branch"]) or not worktree.branch_exists(top, target):
+            return False
+        root = Path(run["worktree"]) if run["worktree"] else None
+        if root is not None and root.is_dir() and worktree.run_git(root, "status", "--porcelain").stdout.strip():
+            return False  # something the agent left uncommitted is in no branch at all
+        tip = worktree.run_git(top, "rev-parse", run["branch"]).stdout.strip()
+        if tip == run["base_commit"]:
+            return False  # no commit of its own: the changes are only in the worktree
+        return worktree.is_ancestor(top, run["branch"], target)
+    except (store.Invalid, store.NotFound, worktree.WorktreeError):
+        return False
+
+
+def _has_changes_cached(conn, run) -> bool:
+    key = (store.task_repo_path(conn, run["task_id"]), run["id"], run["branch"], run["base_commit"], run["worktree"])
+    seen = _changed.get(key)
+    if seen is not None and time.monotonic() - seen[0] < CHANGES_TTL_SEC:
+        return seen[1]
+    answer = has_changes(conn, run)
+    if len(_changed) > 500:
+        _changed.clear()
+    _changed[key] = (time.monotonic(), answer)
+    return answer
+
+
+def unmerged_run(conn, task_id: int):
+    """The task's latest run with a branch when no merge of it is recorded
+    (merged, or merged and reverted), else None. Database only; a merge that
+    is still queued does not count as merged. A discarded branch is cleared
+    from its runs (`_forget`), and so is a merged one after `worktree_days`."""
+    run = latest_run(conn, task_id)
+    if run is None or conn.execute(
+            "SELECT 1 FROM merge_queue WHERE run_id = ? AND kind = 'merge' AND status IN ('merged', 'reverted')",
+            (run["id"],)).fetchone() is not None:
+        return None
+    return run
+
+
+def stranded(conn, task_ids) -> dict[int, dict]:
+    """Done tasks among `task_ids` whose latest run has changes that never
+    reached their branch (a person closed them by hand without Accept), as
+    task id -> {"id", "ref", "title", "queued"} (`queued`: Accept was pressed
+    since, the merge queue has it). One query; git only for the tasks it
+    cannot clear, see `_has_changes_cached`."""
+    ids = list(task_ids)
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = conn.execute(
+        "SELECT r.*, t.title AS task_title, t.number AS tnum, p.key FROM tasks t "
+        "JOIN projects p ON p.id = t.project_id "
+        "JOIN runs r ON r.id = (SELECT max(id) FROM runs WHERE task_id = t.id "
+        "AND branch IS NOT NULL AND base_commit IS NOT NULL) "
+        f"WHERE t.id IN ({marks}) AND t.kind = 'once' AND t.status = 'done' "
+        "AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.run_id = r.id AND q.kind = 'merge' "
+        "AND q.status IN ('merged', 'reverted')) ORDER BY t.id", ids).fetchall()
+    out = {}
+    for run in rows:
+        if _has_changes_cached(conn, run):
+            out[run["task_id"]] = {"id": run["task_id"], "ref": store.ref_text(run["key"], run["tnum"]),
+                                   "title": run["task_title"],
+                                   "queued": mergequeue.active_item(conn, run["task_id"]) is not None}
+    return out
+
+
+def carried_by_pull_request(conn, task) -> bool:
+    """The task's work leaves by a pull request of its own, which exists: it
+    is not stranded on its branch, and the merge on the host closes the task."""
+    from vibetrack import delivery  # delivery builds on this module
+    return (delivery.is_pr_task(conn, task) and not delivery.is_subtask_of_unit(conn, task)
+            and delivery.latest(conn, task["id"]) is not None)
+
+
+def before_done(conn, task_id: int) -> str | None:
+    """A person closes a task (Done) whose latest run has changes that are
+    neither merged nor discarded. Called by `store` before it changes the
+    status, outside any transaction (git is read here, for this one task).
+
+    * A subtask of an epic that becomes one pull request: closing it is
+      taken as Accept. Its changes go to the merge queue (into the epic's
+      branch) and the task stays in Review until they land, as after Accept.
+      Returns the sentence that says so.
+    * Any other task whose changes would be left on their branch (a `local`
+      project, or a task of a `pr` project with no pull request of its own):
+      refused with `store.Invalid`, the status stays. Merging by surprise is
+      not done; the person chooses Accept or Discard.
+    * Otherwise None: close as before (nothing changed, the changes are
+      merged or in the merge queue already, or a pull request carries them)."""
+    from vibetrack import delivery  # delivery builds on this module
+
+    task = store.get_task(conn, task_id)
+    if task["kind"] != "once" or task["status"] in store.CLOSED_STATUSES or store.has_active_run(conn, task_id):
+        return None  # nothing new to say; `store` refuses a busy task by itself
+    run = unmerged_run(conn, task_id)
+    if run is None or mergequeue.active_item(conn, task_id) is not None:
+        return None
+    subtask = delivery.is_subtask_of_unit(conn, task)
+    if not subtask and carried_by_pull_request(conn, task):
+        return None
+    if not has_changes(conn, run):
+        return None
+    ref = store.ref_of(conn, task_id)
+    if subtask and task["status"] == "review":
+        mergequeue.enqueue(conn, task_id)
+        into = delivery.merge_target(conn, task_id)
+        said = (f"{ref} has changes that are not merged yet: they were put in the merge queue. The task "
+                f"closes by itself once they land in `{into}`.")
+        with db.tx(conn):
+            store.add_comment(conn, task_id, f"Moved to Done by hand. {said}", actors.system_id(conn))
+        return said
+    raise store.Invalid(
+        f"{ref} has changes that are not merged yet, so it was not closed. In its Review panel choose Accept "
+        "(they go to the merge queue and the task closes once they are merged) or Discard (they are thrown "
+        "away; then close it)." + ("" if task["status"] == "review" else " Move it to Review first."))

@@ -30,6 +30,7 @@
   </div>
 </header>
 {% with oob=False %}{% include "partials/sched_banner.html" %}{% endwith %}
+{% if claude is defined %}{% include "partials/claude_banner.html" %}{% endif %}
 {% if upd is defined %}{% with v=v_update %}{% include "partials/update_banner.html" %}{% endwith %}{% endif %}
 <div id="flash" class="flash-slot" role="status" aria-live="polite"></div>
 <main id="main" class="wrap page-{% block kind %}list{% endblock %}">

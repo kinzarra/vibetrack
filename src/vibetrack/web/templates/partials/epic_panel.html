@@ -40,17 +40,19 @@
               {% if s.depends_on %}<span class="muted">after {{ s.depends_on|join(", ") }}{% if s.get("auto_deps") %} ({{ s.auto_deps|join(", ") }} because they change the same files){% endif %}</span>{% endif %}
             </p>
           </div>
-          <div class="epic-pick">
+          <div class="epic-pick epic-pick-agent">
+            <label class="epic-pick-label" for="epic-agent-{{ s.key }}">Agent</label>
             {% call task_choice("agent") %}
-            <select name="agent_{{ s.key }}" aria-label="Agent for {{ s.title }}">
+            <select id="epic-agent-{{ s.key }}" name="agent_{{ s.key }}" aria-label="Agent for {{ s.title }}">
               <option value=""{% if not s.agent %} selected{% endif %}>Project's agent</option>
               {% for a in e.agents %}<option value="{{ a.id }}"{% if s.agent == a.name %} selected{% endif %}>{{ a.name }}</option>{% endfor %}
             </select>
             {% endcall %}
           </div>
           <div class="epic-pick">
+            <label class="epic-pick-label" for="epic-model-{{ s.key }}">Model</label>
             {% call task_choice("project") %}
-            <select name="model_{{ s.key }}" aria-label="Model for {{ s.title }}">
+            <select id="epic-model-{{ s.key }}" name="model_{{ s.key }}" aria-label="Model for {{ s.title }}">
               {% for m in e.models %}<option value="{{ m }}"{% if s.model == m %} selected{% endif %}>{{ m }}</option>{% endfor %}
             </select>
             {% endcall %}
@@ -63,20 +65,38 @@
         <button class="btn primary" type="submit">Approve: create the subtasks</button>
       </div>
     </form>
-    <form method="post" action="/tasks/{{ t.id }}/plan/revise" class="epic-actions">
+    <form method="post" action="/tasks/{{ t.id }}/plan/revise" class="epic-revise">
       <input type="hidden" name="_token" value="{{ token }}">
-      <textarea name="body" placeholder="What to change in the plan (the Product Owner plans again)" aria-label="Notes for the Product Owner"></textarea>
-      <button class="btn" type="submit">Plan again</button>
+      <div class="epic-revise-head">
+        <label for="epic-revise-body">Refine the plan</label>
+        <p id="epic-revise-hint">Tell the Product Owner what to change before creating the subtasks.</p>
+      </div>
+      <textarea id="epic-revise-body" name="body" placeholder="What would you like to change?" aria-label="Notes for the Product Owner" aria-describedby="epic-revise-hint" rows="3"></textarea>
+      <div class="epic-revise-footer">
+        <button class="btn" type="submit">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 6a5.2 5.2 0 1 0 .1 3.7M13 2.5V6H9.5"/></svg>
+          Plan again
+        </button>
+      </div>
     </form>
   {% elif e.row.status == "approved" %}
     <p class="hint">Plan approved {{ time(e.row.decided_at) }}: the subtasks below go to their agents in order. The epic comes back to Review when they are all closed.</p>
     {% set g = e.progress %}
     {% if g and g.total %}
+    {% set stranded = g.stranded if g.stranded is defined else [] %}
     <p class="epic-counts">
-      <span class="tag">{{ g.closed }} of {{ g.total }} closed</span>
+      <span class="tag">{{ g.closed - stranded|length }} of {{ g.total }} closed</span>
       {% if g.working %}<span class="tag">{{ g.working }} in progress</span>{% endif %}
       {% if g.waiting %}<span class="tag">{{ g.waiting|length }} waiting for you</span>{% endif %}
+      {% if stranded %}<span class="tag">{{ stranded|length }} closed, not merged</span>{% endif %}
     </p>
+    {% for s in stranded %}
+    <div class="epic-offer">
+      <span class="epic-offer-text"><strong>{{ s.ref }} is closed, not merged</strong>
+        <span>{{ s.title }}. It was closed without Accept, so its changes never reached the branch the next subtasks start from. {% if s.queued %}They are in the merge queue now.{% else %}Open it and press Accept to merge them, or Discard them.{% endif %}</span></span>
+      <a class="btn primary" href="/tasks/{{ s.id }}">Open</a>
+    </div>
+    {% endfor %}
     {% for w in g.waiting %}
     <div class="epic-offer">
       <span class="epic-offer-text"><strong>{{ w.ref }} {{ "is blocked" if w.status == "blocked" else "waits for your review" }}</strong>

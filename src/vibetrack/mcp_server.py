@@ -301,6 +301,11 @@ def get_task(conn, task_ref, cwd: str | None = None) -> dict:
         if pr is not None:
             # where the task's pull (or merge) request is: its address and stage
             out["pull_request"] = {k: pr[k] for k in ("kind", "number", "url", "state", "stage", "label")}
+            if pr["deploy_state"]:
+                # after the merge: what the host ran for the merge commit (its state and address, never the
+                # host's log text), and the check of the live system
+                out["pull_request"].update({k: pr[k] for k in ("merge_sha", "deploy_state", "deploy_url",
+                                                               "verify_state")})
     else:
         out.update({
             "status": "enabled" if t["enabled"] else "disabled",
@@ -377,7 +382,9 @@ def review_task(conn, task_ref, verdict: str, body: str | None = None, sid: str 
     store.submit_review(conn, t["id"], verdict, body, reviewer_id=run["actor_id"], run_id=run["id"])
     new = store.get_task(conn, t["id"])["status"]
     return {"id": ref(t), "verdict": verdict, "status": new,
-            "note": ("The task is Done." if verdict == "approve"
+            "note": ("The task is Done." if verdict == "approve" and new == "done"
+                     else "Its changes were put in the merge queue: the task closes once they land in its "
+                          "epic's branch." if verdict == "approve"
                      else "The text goes to the agent that works on the task, which continues it.")}
 
 

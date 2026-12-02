@@ -394,11 +394,16 @@ def view(conn, task) -> dict | None:
 
 def progress(conn, epic_id: int) -> dict:
     """Where the epic's subtasks stand, and which of them wait for the owner
-    (in Review or Blocked): nothing after those starts until they are answered."""
+    (in Review or Blocked): nothing after those starts until they are answered.
+    `stranded` are the ones closed by hand whose changes were never merged
+    (`runchanges.stranded`): closed, but their work is not in."""
+    from vibetrack import runchanges  # runchanges builds on store, as this module does
     rows = conn.execute(
         "SELECT t.id, t.title, t.status, p.key || '-' || t.number AS ref FROM tasks t "
         "JOIN projects p ON p.id = t.project_id WHERE t.parent_id = ? ORDER BY t.id", (epic_id,)).fetchall()
+    stranded = runchanges.stranded(conn, [r["id"] for r in rows if r["status"] == "done"])
     return {"total": len(rows),
             "closed": sum(1 for r in rows if r["status"] in ("done", "canceled")),
             "working": sum(1 for r in rows if r["status"] == "in_progress"),
-            "waiting": [dict(r) for r in rows if r["status"] in ("review", "blocked")]}
+            "waiting": [dict(r) for r in rows if r["status"] in ("review", "blocked")],
+            "stranded": list(stranded.values())}

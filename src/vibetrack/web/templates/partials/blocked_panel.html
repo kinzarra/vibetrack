@@ -9,5 +9,35 @@
   </header>
   <p class="blocked-lead">The agent could not go on and needs an answer. Reply so it can continue (the task goes back to In progress), or close the task.</p>
   <p class="blocked-reason">{{ b.reason or "The agent gave no reason. Open its last run to see what it did." }}</p>
+  {% if b.refused %}
+  {% set r = b.refused %}
+  {% set many = r.lines|length > 1 %}
+  <div class="blocked-refused">
+    {% if r.limit %}
+    <h3>{{ "These actions were" if many else "This action was" }} refused in <a href="/runs/{{ r.run_id }}">the last run</a></h3>
+    {% else %}
+    <h3>Claude Code refused {{ "these actions" if many else "this action" }} in <a href="/runs/{{ r.run_id }}">the last run</a></h3>
+    {% endif %}
+    <ul>
+      {% for line in r.lines %}<li><code>{{ line }}</code></li>{% endfor %}
+    </ul>
+    {% if r.limit %}
+    <p class="hint">{{ r.limit.why }}{% if r.limit.settings %} Open <a href="/tasks/{{ t.id }}/edit">Edit task</a>{% if r.agent_id %} or <a href="/agents/{{ r.agent_id }}/edit">the agent</a>{% endif %}.{% endif %}</p>
+    {% else %}
+    {% if r.adds %}
+    <p class="blocked-refused-adds-lead">This exact text is added to the project's <a href="/projects/{{ t.project_id }}/edit#project-edit-trust">Trusted actions</a>:</p>
+    <pre class="blocked-refused-adds">{{ r.adds }}</pre>
+    {% else %}
+    <p class="blocked-refused-adds-lead">{{ "They are" if many else "It is" }} in the project's <a href="/projects/{{ t.project_id }}/edit#project-edit-trust">Trusted actions</a> already: nothing is added.</p>
+    {% endif %}
+    <form method="post" action="/runs/{{ r.run_id }}/allow" class="blocked-refused-form">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="next" value="/tasks/{{ t.id }}">
+      <button class="btn primary" type="submit">Allow in this project and continue</button>
+      <p class="hint">Every agent of the project may then run exactly {{ "these commands" if many else "this command" }} as written, nothing similar, and the task goes back to its agent. Values that look like passwords or tokens are hidden. To allow something broader, write it yourself under Trusted actions. Allow only what you would run yourself.</p>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
   {% with oob=False, v=v_composer %}{% include "partials/comment_form.html" %}{% endwith %}
 </section>
