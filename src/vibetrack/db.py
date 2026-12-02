@@ -122,6 +122,104 @@ def blocked_status(conn: sqlite3.Connection) -> None:
         conn.execute(BLOCKED_MOVE)
 
 
+PROJECT_GUIDES = f"""
+    CREATE TABLE IF NOT EXISTS project_guides (
+        id         INTEGER PRIMARY KEY,
+        uid        {UID},
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        status     TEXT NOT NULL CHECK (status IN ('writing', 'draft', 'active', 'superseded', 'discarded', 'failed')),
+        source     TEXT NOT NULL CHECK (source IN ('claude', 'person')),
+        body       TEXT,
+        request    TEXT,
+        error      TEXT,
+        pid        INTEGER,
+        cost_usd   REAL,
+        created_at INTEGER NOT NULL,
+        decided_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS project_guides_by_project ON project_guides(project_id, id DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS project_guides_one_active ON project_guides(project_id) WHERE status = 'active';
+    CREATE UNIQUE INDEX IF NOT EXISTS project_guides_one_pending ON project_guides(project_id)
+        WHERE status IN ('writing', 'draft');
+"""
+
+
+def project_guide(conn: sqlite3.Connection) -> None:
+    """The project guide: see the text of the migration below. Every step is a
+    no-op on a database that already has it."""
+    add_column_if_missing(conn, "projects", "brief", "TEXT")
+    add_column_if_missing(conn, "repos", "note", "TEXT")
+    for statement in split_statements(PROJECT_GUIDES):
+        conn.execute(statement)
+
+
+PULL_REQUESTS = f"""
+    CREATE TABLE IF NOT EXISTS pull_requests (
+        id           INTEGER PRIMARY KEY,
+        uid          {UID},
+        task_id      INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        run_id       INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+        repo_top     TEXT,
+        provider     TEXT NOT NULL DEFAULT 'github' CHECK (provider IN ('github', 'gitlab')),
+        host         TEXT,
+        repo_slug    TEXT,
+        number       INTEGER,
+        url          TEXT,
+        head_branch  TEXT,
+        base_branch  TEXT,
+        state        TEXT NOT NULL DEFAULT 'opening'
+                     CHECK (state IN ('collecting', 'opening', 'open', 'merged', 'closed', 'failed')),
+        checks       TEXT NOT NULL DEFAULT 'none' CHECK (checks IN ('none', 'pending', 'passing', 'failing')),
+        review       TEXT NOT NULL DEFAULT 'none' CHECK (review IN ('none', 'approved', 'changes_requested')),
+        merge_sha    TEXT,
+        error        TEXT,
+        push_wanted  INTEGER NOT NULL DEFAULT 1,
+        pushed_sha   TEXT,
+        head_sha     TEXT,
+        fixes        INTEGER NOT NULL DEFAULT 0,
+        fix_sha      TEXT,
+        feedback_id  TEXT,
+        feedback_at  TEXT,
+        base_note    TEXT,
+        poll_errors  INTEGER NOT NULL DEFAULT 0,
+        next_poll_at INTEGER,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL,
+        finished_at  INTEGER
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS pull_requests_one_live ON pull_requests(task_id)
+        WHERE state IN ('collecting', 'opening', 'open');
+    CREATE INDEX IF NOT EXISTS pull_requests_by_state ON pull_requests(state, id);
+    CREATE INDEX IF NOT EXISTS pull_requests_by_task ON pull_requests(task_id, id DESC);
+"""
+
+
+def read_only_run_branches(conn: sqlite3.Connection) -> None:
+    """Planning and review runs: see the text of the migration below."""
+    conn.execute(
+        "UPDATE runs SET worktree = NULL, branch = NULL, base_commit = NULL "
+        "WHERE (purpose = 'plan' OR trigger = 'review') AND branch IS NOT NULL "
+        "AND status NOT IN ('queued', 'running')")
+
+
+def pull_request_delivery(conn: sqlite3.Connection) -> None:
+    """Pull request delivery: see the text of the migration below. Every step
+    is a no-op on a database that already has it."""
+    add_column_if_missing(conn, "projects", "delivery",
+                          "TEXT NOT NULL DEFAULT 'local' CHECK (delivery IN ('local', 'pr'))")
+    add_column_if_missing(conn, "projects", "pr_base", "TEXT")
+    add_column_if_missing(conn, "tasks", "delivery", "TEXT CHECK (delivery IN ('local', 'pr'))")
+    add_column_if_missing(conn, "merge_queue", "target", "TEXT")
+    for statement in split_statements(PULL_REQUESTS):
+        conn.execute(statement)
+
+
+def task_scope(conn: sqlite3.Connection) -> None:
+    """`tasks.repo_only`: see the text of the migration below. A no-op on a
+    database that already has the column."""
+    add_column_if_missing(conn, "tasks", "repo_only", "INTEGER NOT NULL DEFAULT 0")
+
+
 BLOCKED_STATUSES = "'backlog', 'todo', 'in_progress', 'blocked', 'review', 'done', 'canceled'"
 
 
@@ -939,6 +1037,37 @@ MIGRATIONS = [
     # the upgrade that adds the column.
     Procedure("""Blocked status: tasks rebuilt with CHECK status IN (backlog, todo, in_progress, blocked, review, done, canceled)
     and tasks.blocked_reason; agents.escalate_to and projects.escalate_to; tasks in Review whose last run ended blocked move to Blocked.""", blocked_status),
+    # What a project is, in the owner's words (`projects.brief`, and a line per
+    # repository in `repos.note`), and the project guide made from it: one
+    # Markdown document every agent of the project gets in its system prompt
+    # (see guide.py). A guide Claude writes is a `draft` until a person
+    # approves it; `active` is the one in use, at most one per project.
+    Procedure("""Project guide: projects.brief, repos.note and the table project_guides
+    (status writing, draft, active, superseded, discarded, failed; one active and one pending per project).""", project_guide),
+    # A task of a project with several folders can be limited to its own one
+    # (`tasks.repo_id`, else the project's first): the run changes files only
+    # there, the other folders are given to read (see runner.py, repolock.py).
+    Procedure("Tasks: repo_only, 1 when a run may change only the task's own repository folder.", task_scope),
+    # How a project's finished work leaves VibeTrack: `local` (the merge queue
+    # merges it into the person's working copy, as before) or `pr` (the daemon
+    # pushes the run's branch and opens a pull request on GitHub, or a merge
+    # request on GitLab, that the owner merges there; see delivery.py).
+    # `pr_base` is the branch they go to (NULL: the remote's default branch).
+    # `tasks.delivery` overrides the project's setting for a task without a
+    # parent (NULL: the project's). `pull_requests` keeps one row per pull or
+    # merge request of a delivery unit (a task, or an epic with its subtasks):
+    # at most one collecting, opening or open per unit. `merge_queue.target` is
+    # the branch an item merges into instead of the working copy's (an epic's
+    # integration branch). Tokens are not in the database (connections.py).
+    Procedure("""Pull request delivery: projects.delivery (local, pr), projects.pr_base, tasks.delivery (NULL, local, pr),
+    merge_queue.target, and the table pull_requests (provider github, gitlab; state collecting, opening, open, merged,
+    closed, failed; checks none, pending, passing, failing; review none, approved, changes_requested; one collecting,
+    opening or open per task).""", pull_request_delivery),
+    # A planning run (an epic's Product Owner) and a review run only read: the
+    # worktree and the branch they got are removed when they end, but stayed on
+    # the run, so Review offered to merge a branch that was gone.
+    Procedure("""Planning and review runs that ended keep no worktree, branch or base commit: theirs were removed
+    with the run.""", read_only_run_branches),
 ]
 
 

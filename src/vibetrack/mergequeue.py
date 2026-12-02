@@ -276,9 +276,12 @@ def _latest_branch_run(conn, task_id: int):
 
 
 def _insert(conn, task_id: int, run_id: int, source: str, kind: str = "merge", revert_of: int | None = None) -> int:
+    from vibetrack import delivery  # delivery builds on this module
+    # a subtask of an epic that becomes a pull request lands in the epic's branch, not in the working copy
+    target = delivery.merge_target(conn, task_id) if kind == "merge" else None
     return conn.execute(
-        "INSERT INTO merge_queue (task_id, run_id, kind, source, queued_at, revert_of) VALUES (?, ?, ?, ?, ?, ?)",
-        (task_id, run_id, kind, source, db.now(), revert_of)).lastrowid
+        "INSERT INTO merge_queue (task_id, run_id, kind, source, queued_at, revert_of, target) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)", (task_id, run_id, kind, source, db.now(), revert_of, target)).lastrowid
 
 
 def enqueue(conn, task_id: int, source: str = "manual") -> dict:
@@ -314,6 +317,9 @@ def auto_enqueue(conn, run, task) -> int | None:
     project = project_of(conn, task["id"])
     if project is None or not auto_merge_on(project):
         return None
+    from vibetrack import delivery  # delivery builds on this module
+    if delivery.is_pr_task(conn, task) and not delivery.is_subtask_of_unit(conn, task):
+        return None  # its own pull request carries it (delivery.py); Accept stays by hand
     row = conn.execute("SELECT id, branch, base_commit, purpose FROM runs WHERE id = ?", (run["id"],)).fetchone()
     if row is None or not row["branch"] or not row["base_commit"] or active_item(conn, task["id"]) is not None:
         return None
@@ -395,6 +401,9 @@ def revert(conn, task_id: int) -> dict:
             "AND merge_sha IS NOT NULL ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
         if done is None:
             raise store.Invalid("There is no merge of this task to revert.")
+        if agents.field(done, "target"):
+            raise store.Invalid("This task landed in its epic's branch: take it back there, or leave it out of "
+                                "the epic's pull request.")
         item_id = _insert(conn, task_id, done["run_id"], "manual", "revert", done["id"])
         return {"id": item_id, "position": position(conn, get_item(conn, item_id)), "new": True}
 
@@ -499,6 +508,8 @@ class Context:
         self.prefix = ""
         self.mroot, self.mbranch = worktree.merge_dir(self.ref), worktree.merge_branch_name(self.ref)
         self.building = False  # a merge of ours is open in the merge worktree
+        # the branch the item merges into instead of the working copy's (an epic's, see delivery.py)
+        self.target = agents.field(item, "target")
 
     def step(self, name: str) -> None:
         if self.stopping.is_set():
@@ -554,6 +565,8 @@ def next_item(conn):
     for item in queued:
         if store.has_active_run(conn, item["task_id"]):
             continue  # the agent is at work on it (a reply, a new run): wait
+        if agents.field(item, "target") and _unit_busy(conn, item["task_id"]):
+            continue  # the epic's own agent works on the branch the item merges into: wait
         if item["task_id"] in held:
             note = f"waiting for {held[item['task_id']]}, which changes the same files and is being merged"
             if item["reason"] != note:
@@ -572,6 +585,14 @@ def next_item(conn):
             continue
         return item
     return None
+
+
+def _unit_busy(conn, task_id: int) -> bool:
+    """The task's epic (its delivery unit) has a queued or running run: that run
+    works in the epic's worktree, on the branch a subtask would move under it."""
+    from vibetrack import delivery  # delivery builds on this module
+    unit = delivery.unit_of(conn, store.get_task(conn, task_id))
+    return unit["id"] != task_id and store.has_active_run(conn, unit["id"])
 
 
 def has_work(conn) -> bool:
@@ -690,7 +711,7 @@ def changes_own_code(top, before: str | None, after: str | None) -> bool:
 def _finish_merged(ctx: Context, done: Done) -> None:
     conn, item = ctx.conn, ctx.item
     sha, revert_item = done.sha, item["kind"] == "revert"
-    into = worktree.current_branch(ctx.top) if ctx.top else None
+    into = ctx.target or (worktree.current_branch(ctx.top) if ctx.top else None)
     run = conn.execute("SELECT * FROM runs WHERE id = ?", (item["run_id"],)).fetchone()
     leftover = ""
     if ctx.top is not None:
@@ -709,7 +730,10 @@ def _finish_merged(ctx: Context, done: Done) -> None:
         body = f"`{branch}` had nothing that `{into or 'main'}` lacks, so nothing was merged."
     if done.note:
         body += f" {done.note}"
-    restarting = sha is not None and ctx.top is not None and changes_own_code(ctx.top, done.base, sha)
+    if ctx.target:
+        body += " It reaches main with the pull request of its epic."
+    restarting = (sha is not None and ctx.top is not None and not ctx.target
+                  and changes_own_code(ctx.top, done.base, sha))
     with db.tx(conn):
         _set(conn, item["id"], status="merged", step=None, merge_sha=sha, base_sha=done.base, into_branch=into,
              finished_at=db.now(), reason=None)
@@ -723,9 +747,12 @@ def _finish_merged(ctx: Context, done: Done) -> None:
             body += (" It changed VibeTrack's own code, so the daemon restarts on it once the agents that "
                      "work now have finished (restart --wait).")
         _note(conn, ctx.task["id"], body + leftover)
-        if (not revert_item and item["source"] != "auto" and not store.has_active_run(conn, ctx.task["id"])
+        if (not revert_item and (item["source"] != "auto" or ctx.target) and not store.has_active_run(conn, ctx.task["id"])
                 and store.get_task(conn, ctx.task["id"])["status"] in ("review", "in_progress")):
-            store.set_status(conn, ctx.task["id"], "done")
+            store.set_status(conn, ctx.task["id"], "done")  # a subtask in its epic's branch is done for the board
+        if ctx.target and not revert_item:
+            from vibetrack import delivery  # delivery builds on this module
+            delivery.landed(conn, ctx.task["id"])
 
 
 # --------------------------------------------------------------- the steps
@@ -792,6 +819,43 @@ def _move_main(ctx: Context, tip: str, branch: str | None = None) -> Done:
         if parked is not None and not note:
             note = "Your uncommitted changes were stashed for the merge and put back."
     return Done(None if before == tip else tip, note, before)
+
+
+def checked_out_at(top, branch: str) -> Path | None:
+    """The worktree that has `branch` checked out, if one has."""
+    listing = _git(top, "worktree", "list", "--porcelain", check=False).stdout
+    folder = None
+    for line in listing.splitlines():
+        if line.startswith("worktree "):
+            folder = Path(line[len("worktree "):])
+        elif line == f"branch refs/heads/{branch}" and folder is not None:
+            return folder
+    return None
+
+
+def _move_target(ctx: Context, tip: str, head: str) -> Done:
+    """Step e for an item with a target branch (an epic's): the branch moves
+    to `tip`. Where it is checked out (the epic's own worktree) that worktree
+    moves `--ff-only`, its uncommitted changes committed first; elsewhere the
+    ref moves only if it is still at `head`. MainMoved when it moved on."""
+    top = ctx.top
+    if _unit_busy(ctx.conn, ctx.task["id"]):
+        raise Defer()  # a run of the epic started meanwhile: the item waits in the queue (see next_item)
+    with worktree.repo_lock(top):
+        place = checked_out_at(top, ctx.target)
+        if place is not None:
+            worktree.save_changes(place, f"VibeTrack: work on {ctx.target} before merging {ctx.ref}")
+        now = _git(top, "rev-parse", "--verify", f"refs/heads/{ctx.target}").stdout.strip()
+        if now != head and not worktree.is_ancestor(top, now, tip):
+            raise MainMoved()
+        if place is not None:
+            moved = _git(place, "merge", "--ff-only", "--quiet", tip, check=False, timeout=worktree.ADD_TIMEOUT)
+        else:
+            moved = _git(top, "update-ref", f"refs/heads/{ctx.target}", tip, now, check=False)
+        if moved.returncode != 0:
+            raise Fail(f"Git refused to move {ctx.target} forward to the merged commit. Nothing was merged.",
+                       moved.stderr or moved.stdout)
+    return Done(None if now == tip else tip, "", now)
 
 
 def _what_came_in(ctx: Context, base: str, into: str) -> str:
@@ -909,10 +973,16 @@ def _merge(ctx: Context) -> None:
     for _ in range(MAX_LOOPS):
         ctx.step("prepare")
         with worktree.repo_lock(top):
-            into = _preflight(ctx, branch)
-            if ctx.dirty == "commit":
-                _save_dirty(ctx)  # step a
-            head = worktree.head_commit(top)
+            if ctx.target:  # the epic's branch: the working copy is not involved
+                if not worktree.branch_exists(top, ctx.target):
+                    raise Fail(f"The epic's branch {ctx.target} is gone, so the subtask cannot land in it.")
+                into = ctx.target
+                head = _git(top, "rev-parse", "--verify", f"refs/heads/{ctx.target}").stdout.strip()
+            else:
+                into = _preflight(ctx, branch)
+                if ctx.dirty == "commit":
+                    _save_dirty(ctx)  # step a
+                head = worktree.head_commit(top)
         _set(conn, item["id"], into_branch=into)
         ctx.item = item = get_item(conn, item["id"])
         _build(ctx, run, branch, head, into)  # steps b and c
@@ -925,10 +995,11 @@ def _merge(ctx: Context) -> None:
                                    paths.logs_dir() / f"merge-{item['id']}.log")
             if not ok:
                 _next_fix(ctx, check, output)
-        check_migrations(ctx, head, tip)  # step d2
+        if not ctx.target:  # the epic's branch reaches main only through its pull request
+            check_migrations(ctx, head, tip)  # step d2
         ctx.step("integrate")  # step e
         try:
-            raise _move_main(ctx, tip, branch)
+            raise _move_target(ctx, tip, head) if ctx.target else _move_main(ctx, tip, branch)
         except MainMoved:
             _set(conn, item["id"], loops=item["loops"] + 1)
             continue

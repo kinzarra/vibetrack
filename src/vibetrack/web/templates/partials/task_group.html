@@ -95,6 +95,7 @@
     </div>
     {% if t.parent_id %}<p class="card-parent">Subtask of <a href="/tasks/{{ t.parent_id }}">{{ t.key }}-{{ t.parent_number }}</a></p>{% endif %}
     <h3 id="task-title-{{ t.id }}"><a href="/tasks/{{ t.id }}">{{ t.title }}</a></h3>
+    {% if item.get("pr") %}<p class="card-pr is-{{ item.pr.tone }}" title="{{ item.pr.label }}"><span class="card-pr-dot" aria-hidden="true"></span>{{ item.pr.text }}</p>{% endif %}
     {% if item.waits and t.status != "todo" %}<p class="card-waits">Waits for {% for w in item.waits %}{{ w }}{{ ", " if not loop.last }}{% endfor %}</p>{% endif %}
     {% set human = t.assignee_kind == "human" %}
     {% set assigned = human or (t.eff_agent_id and not t.eff_agent_default and (not who or who.name != t.eff_agent_name)) %}

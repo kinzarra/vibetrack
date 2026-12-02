@@ -1,0 +1,17 @@
+<section id="project-edit-brief" class="project-panel" aria-labelledby="project-brief-title">
+  <h2 id="project-brief-title">About the project</h2>
+  <p class="muted">In your own words: what the system is and who it is for, how the folders fit together, what you are working towards, the rules every agent must follow. Rough notes are enough.</p>
+  <form method="post" action="/projects/{{ p.id }}/brief" hx-post="/projects/{{ p.id }}/brief"
+        hx-target="#project-edit-brief" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+    <label for="project-brief" class="sr">About the project</label>
+    <textarea id="project-brief" name="brief" rows="7" maxlength="8000" aria-describedby="project-brief-hint"
+              placeholder="A marketplace for local farmers: a public site, a seller's cabinet and one API behind both.&#10;Now: move payments to the new provider before March. Nothing else may change in checkout.&#10;Rules: never touch the legacy/ folder; every API change needs a migration and a test.">{{ p.brief or '' }}</textarea>
+    <div class="project-brief-foot">
+      <p id="project-brief-hint" class="hint">Agents get these notes with every task until the project has a guide. After you change them, ask Claude to update the guide.</p>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+  </form>
+  <div id="project-brief-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+</section>

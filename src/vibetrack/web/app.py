@@ -29,8 +29,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import vibetrack
 from vibetrack import (
-    about, access, actors, agents, attachments, db, folders, logos, mergequeue, paths, queries, runchanges, session,
-    spend, store, updates, users,
+    about, access, actors, agents, attachments, connections, db, delivery, folders, guide, logos, mergequeue, paths, prhost,
+    queries, runchanges, session, spend, store, updates, users,
 )
 from vibetrack.web import dashboard, runlog, views
 
@@ -457,7 +457,9 @@ def pages_router():
     def home(request: Request, conn=Depends(get_conn)):
         data = dashboard.home(conn, db.now())
         mq = mergequeue.overview(conn)
-        return page(request, conn, "home.html", nav="home", h=data, mq=mq,
+        prs = delivery.waiting_for_merge(conn)
+        return page(request, conn, "home.html", nav="home", h=data, mq=mq, prs=prs,
+                    v_prs=digest(request, "partials/home_pull_requests.html", prs=prs),
                     v_merge=digest(request, "partials/home_merge.html", mq=mq),
                     v_attention=digest(request, "partials/home_attention.html", attn=data["attention"]),
                     v_working=digest(request, "partials/home_working.html", live=data["working"]))
@@ -474,6 +476,10 @@ def pages_router():
     @router.get("/partials/home/merge")
     def home_merge(request: Request, conn=Depends(get_conn)):
         return poll(request, "partials/home_merge.html", mq=mergequeue.overview(conn))
+
+    @router.get("/partials/home/pull-requests")
+    def home_pull_requests(request: Request, conn=Depends(get_conn)):
+        return poll(request, "partials/home_pull_requests.html", prs=delivery.waiting_for_merge(conn))
 
     @router.get("/partials/home/working")
     def home_working(request: Request, conn=Depends(get_conn)):
@@ -573,14 +579,50 @@ def pages_router():
     @router.get("/projects/new")
     def project_new(request: Request, conn=Depends(get_conn)):
         return page(request, conn, "project_form.html", nav="projects",
-                    form={"name": "", "key": "", "repo": [], "label": []}, errors={})
+                    form={"name": "", "key": "", "repo": [], "label": [], "note": [], "brief": "",
+                          "write_guide": "1"}, errors={})
 
     @router.get("/projects/{project_id}/edit")
     def project_edit(request: Request, project_id: int, conn=Depends(get_conn)):
         card = views.project_card(conn, project_id)
         if card is None:
             raise not_found()
-        return page(request, conn, "project_edit.html", nav="projects", c=card, p=card["project"])
+        return page(request, conn, "project_edit.html", nav="projects", c=card, p=card["project"],
+                    dv=views.delivery_view(conn, project_id))
+
+    @router.get("/connections")
+    def connections_list(request: Request, host: str = "", kind: str = "", conn=Depends(get_conn)):
+        """Tokens for pull and merge requests, one per host. No network: the
+        state shown is what the last check found; Check is a POST."""
+        host = host.strip().lower()[:100]
+        known = {c["host"] for c in connections.listing(delivery.project_hosts(conn))} | set(connections.PUBLIC_HOSTS)
+        if host not in known:  # a link from elsewhere must not name the host a pasted token is sent to
+            host = ""
+        kind = kind if kind in prhost.KINDS else (connections.kind_of(host) if host else None) or "github"
+        return connections_page(request, conn, form={"host": host, "kind": kind})
+
+    @router.get("/partials/connections/howto")
+    def connections_howto(request: Request, kind: str = "github", host: str = ""):
+        return render(request, "partials/connections_howto.html", kind=kind if kind in prhost.KINDS else "github",
+                      howto=connections.HOWTO, token_page=connections.token_page, host=host[:200])
+
+    @router.get("/partials/project-guide/{project_id}")
+    def project_guide_panel(request: Request, project_id: int, conn=Depends(get_conn)):
+        """The guide panel of a project's page, polled while Claude writes."""
+        card = views.project_card(conn, project_id)
+        if card is None:
+            raise not_found()
+        return poll(request, "partials/project_edit_guide.html", c=card, p=card["project"])
+
+    @router.get("/projects/{project_id}/guide.md")
+    def project_guide_file(project_id: int, conn=Depends(get_conn)):
+        """The guide in use, as a Markdown file to keep or to put in a repository."""
+        found = guide.download(conn, project_id)
+        if found is None:
+            raise not_found()
+        name, body = found
+        return Response(body, media_type="text/markdown; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{name}"'})
 
     @router.get("/partials/key-hint")
     def key_hint(request: Request, name: str = ""):
@@ -588,7 +630,7 @@ def pages_router():
 
     @router.get("/partials/repo-input")
     def repo_input(request: Request):
-        return render(request, "partials/repo_input.html", value="", label="")
+        return render(request, "partials/repo_input.html", value="", label="", note="")
 
     @router.get("/partials/none")
     def nothing():
@@ -644,7 +686,7 @@ def pages_router():
                 prefill["name"] = folder
             if not (params.get("key") or "").strip():
                 prefill["key"] = store.suggest_key(name or folder)
-        return render(request, "partials/repo_pick.html", value=path, label="", prefill=prefill)
+        return render(request, "partials/repo_pick.html", value=path, label="", note="", prefill=prefill)
 
     @router.get("/tasks/new")
     def task_new(request: Request, kind: str = "recurring", project: str | None = None,
@@ -676,19 +718,32 @@ def pages_router():
         }
         return task_form_page(request, conn, kind=kind, form=form, errors={}, task=None)
 
+    @router.get("/partials/task-lookup")
+    def task_lookup(request: Request, project_id: int | None = None, q: str = "", exclude: int | None = None,
+                    open_only: int = 0, conn=Depends(get_conn)):
+        """Suggestions for the Parent task and Depends on fields: tasks of the
+        chosen project matching what was typed (a number, a ref or part of a title)."""
+        rows = store.lookup_tasks(conn, project_id, q[:80], exclude, bool(open_only)) if project_id else []
+        return render(request, "partials/task_lookup.html", tasks=views.related(rows), q=q.strip())
+
     @router.get("/partials/repo-field")
     def repo_field(request: Request, project_id: int | None = None, conn=Depends(get_conn)):
         repos = views.repos(conn, project_id) if project_id else []
-        return render(request, "partials/repo_field.html", repos=repos, selected=None)
+        html = render_text(request, "partials/repo_field.html", repos=repos, selected=None, only="")
+        if project_id:
+            # the Result choice names the project's way, so it follows the project too
+            html += render_text(request, "partials/delivery_field.html", oob=True, chosen="",
+                                project_way=views.project_way(conn, project_id), errors={})
+        return HTMLResponse(html)
 
     @router.get("/logos/{name}")
     def logo_file(name: str):
-        """A project logo: always a PNG we drew (logos.py), named by its
-        content, so the browser may keep it for good."""
+        """A project logo: a PNG we drew or an SVG we rebuilt (logos.py),
+        named by its content, so the browser may keep it for good."""
         path = logos.file_path(name)
         if path is None or not path.is_file():
             raise not_found()
-        return FileResponse(path, media_type="image/png",
+        return FileResponse(path, media_type=logos.media_type(name),
                             headers={"Cache-Control": "private, max-age=31536000, immutable"})
 
     @router.get("/attachments/{attachment_id}/{name}")
@@ -722,6 +777,8 @@ def pages_router():
         nav = "recurring" if detail["task"]["kind"] == "recurring" else "tasks"
         return page(
             request, conn, "task.html", nav=nav, d=detail, feed=feed,
+            v_pr=digest(request, "partials/pull_request.html", t=detail["task"], pr=detail["pull_request"],
+                        way=detail["delivery_way"]),
             v_feed=digest(request, "partials/feed.html", d=detail, feed=feed),
             v_runbox=digest(request, "partials/runbox.html", d=detail),
             v_composer=digest(request, "partials/composer_bar.html", d=detail),
@@ -759,6 +816,16 @@ def pages_router():
             raise not_found()
         return poll(request, "partials/runbox.html", d=detail)
 
+    @router.get("/partials/tasks/{task_id}/pull-request")
+    def pull_request_partial(request: Request, task_id: int, conn=Depends(get_conn)):
+        """The task's pull or merge request, polled while it is live (the stage moves by itself)."""
+        task = queries.task_row(conn, task_id)
+        if task is None:
+            raise not_found()
+        return poll(request, "partials/pull_request.html", t=task,
+                    pr=delivery.for_task(conn, task_id) if task["kind"] == "once" else None,
+                    way=delivery.way(conn, task))
+
     @router.get("/partials/tasks/{task_id}/merge")
     def merge_state_partial(request: Request, task_id: int, conn=Depends(get_conn)):
         """The task's place in the merge queue, polled while the queue works on it."""
@@ -779,10 +846,12 @@ def pages_router():
             "allowed_tools", "timeout_sec", "permission_mode")}
         form["project_id"], form["repo_id"] = task["project_id"], task["repo_id"]
         form["use_browser"] = task["use_browser"]
+        form["repo_only"] = "1" if task["repo_only"] else ""
         follows = agents.for_task(conn, task)
         form["assignee_id"] = task["assignee_id"] or (follows["actor_id"] if follows else None)
         form["agent_picked"] = task["assignee_id"] is not None
         form["reviewer_id"] = task["reviewer_id"] or ""
+        form["delivery"] = task["delivery"] or ""
         form["priority"] = str(task["priority"])
         form["due"] = due_input(task["due_at"])
         form["parent"] = store.ref_of(conn, task["parent_id"]) if task["parent_id"] else ""
@@ -896,6 +965,11 @@ def run_access_ctx(form: dict, modes=access.MODES) -> dict:
     }
 
 
+def connections_page(request: Request, conn, form=None, error=None, status: int = 200):
+    return page(request, conn, "connections.html", nav="connections", status=status, form=form or {},
+                error=error, **views.connections_ctx(conn))
+
+
 def task_form_page(request: Request, conn, *, kind, form, errors, task, status=200, error=None):
     all_projects = views.projects(conn)
     repos = views.repos(conn, int(form["project_id"])) if form.get("project_id") else []
@@ -908,6 +982,7 @@ def task_form_page(request: Request, conn, *, kind, form, errors, task, status=2
         form = {**form, "assignee_id": choices["agent_actor"].get(agent["id"]) if agent else None}
     return page(request, conn, "task_form.html", status=status, nav=nav, kind=kind, form=form,
                 errors=errors, task=task, projects=all_projects, repos=repos, error=error,
+                project_way=views.project_way(conn, int(form["project_id"])) if form.get("project_id") else "local",
                 run_access=run_access_ctx(form, TASK_MODES), **choices)
 
 

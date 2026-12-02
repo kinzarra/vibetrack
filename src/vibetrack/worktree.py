@@ -227,11 +227,12 @@ def is_worktree_of(root, repo_top) -> bool:
     return mine is not None and mine == theirs
 
 
-def create(repo_top, dest: Path, branch: str) -> Created:
-    """A new worktree at `dest` on a new `branch`, from the current HEAD."""
+def create(repo_top, dest: Path, branch: str, start: str | None = None) -> Created:
+    """A new worktree at `dest` on a new `branch`, from the current HEAD, or
+    from the commit `start` (a freshly fetched base, see delivery.py)."""
     dest = Path(dest)
     with repo_lock(repo_top):
-        base = head_commit(repo_top)
+        base = start or head_commit(repo_top)
         if dest.exists():
             raise WorktreeError(f"worktree folder already exists: {dest}")
         if branch_exists(repo_top, branch):

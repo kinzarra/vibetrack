@@ -15,13 +15,14 @@
           {% set who = r|run_agent if r.session_id else none %}{% if who %}<span class="ev-agent" title="Claude Code session {{ who.short }}">{{ face(who, "sm") }}{{ who.name }}<span class="muted">{{ " · continued (same session)" if who.continued else (" · started fresh" if r.resume_session else "") }}</span></span>{% endif %}
           {{ badge(r|run_state) }}
           <span class="why">{{ r|trigger_label }}</span>
+          {% set text = r.summary or r.error %}
           <span class="ev-when">{{ time(r.started_at or r.queued_at) }}{% if r.started_at %} · <span class="num">{{ r|run_duration }}</span>{% endif %}</span>
+          {% if text %}{{ copy(text, kind="ghost ev-copy") }}{% endif %}
         </div>
-        {% set text = r.summary or r.error %}
         {% if text %}
         <div class="md-fold">
           <div class="out md{{ ' err' if not r.summary }}{{ ' is-long' if text|length > 700 }}">{{ text|markdown }}</div>
-          {% if text|length > 700 %}<details><summary><span class="more">Show all</span><span class="less">Show less</span></summary></details>{% endif %}
+          {% if text|length > 700 %}<details data-fold="feed-run-{{ r.id }}"><summary><span class="more">Show all</span><span class="less">Show less</span></summary></details>{% endif %}
         </div>
         {% endif %}
       </div>
@@ -37,6 +38,7 @@
           {% if rv.run_id %}<a class="ev-sent" href="/runs/{{ rv.run_id }}" title="The review run">review run {{ rv.run_id }}</a>{% endif %}
           {% if rv.sent_run_id %}<a class="ev-sent" href="/runs/{{ rv.sent_run_id }}" title="The text went back to the assignee, which continued the task">sent back to the assignee</a>{% endif %}
           <span class="ev-when">{{ time(rv.created_at) }}</span>
+          {% if rv.body %}{{ copy(rv.body, kind="ghost ev-copy") }}{% endif %}
         </div>
         {% if rv.body %}<div class="body md">{{ rv.body|markdown }}</div>{% endif %}
       </div>
@@ -56,6 +58,7 @@
           {% if by_claude %}{% set who = c.session_id|agent %}<span class="who-claude" title="{{ ('Claude Code session ' ~ who.short) if who else 'Written by a Claude Code session' }}">{{ who.name if who else (author or "Claude") }}</span>{% else %}<span class="author">{{ author }}</span>{% endif %}
           {% if c.sent_run_id %}<a class="ev-sent" href="/runs/{{ c.sent_run_id }}" title="This comment went to the agent, which continued the task"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2.5 8h10M8.8 4.2 12.6 8l-3.8 3.8"/></svg>sent to {{ c.sent_agent or "the agent" }}</a>{% endif %}
           <span class="ev-when">{{ time(c.created_at) }}</span>
+          {% if c.body %}{{ copy(c.body, kind="ghost ev-copy") }}{% endif %}
         </div>
         <div class="body md">{{ c.body|markdown }}</div>
         {% if item.resume %}

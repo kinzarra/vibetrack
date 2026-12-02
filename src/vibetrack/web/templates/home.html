@@ -76,6 +76,7 @@
 </section>
 {% endif %}
 {% with attn=h.attention, v=v_attention %}{% include "partials/home_attention.html" %}{% endwith %}
+{% with v=v_prs %}{% include "partials/home_pull_requests.html" %}{% endwith %}
 <div class="home-grid">
   {% with live=h.working, v=v_working %}{% include "partials/home_working.html" %}{% endwith %}
   {% with v=v_merge %}{% include "partials/home_merge.html" %}{% endwith %}

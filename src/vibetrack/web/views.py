@@ -12,7 +12,8 @@ from urllib.parse import quote
 from markupsafe import Markup
 
 from vibetrack import (
-    access, actors, agents, attachments, db, folders, mergequeue, paths, plans, repolock, reviews, runchanges, runner,
+    access, actors, agents, attachments, connections, db, delivery, folders, guide, mergequeue, paths, plans, repolock, reviews,
+    prhost, runchanges, runner,
     queries, store, taskqueue, usage,
 )
 from vibetrack.web import markdown
@@ -130,7 +131,7 @@ def run_label(status: str) -> str:
 
 
 MERGE_LABELS = {"merge_conflict": "resolving merge conflict", "merge_checks": "fixing failed checks",
-                "merge_return": "fixing a failed merge"}
+                "merge_return": "fixing a failed merge", "pr_fix": "fixing failed pull request checks"}
 
 
 def trigger_label(run) -> str:
@@ -403,6 +404,11 @@ def once_group(conn, status: str, project_id: int | None = None, top: bool = Fal
         for item in items:
             row = merging.get(item["task"]["id"])
             item["merge"] = {"status": row["status"], "text": mergequeue.describe(conn, row)} if row else None
+    if status in ("todo", "in_progress", "blocked", "review") and items:
+        # a task with a live or failed pull request gets a small chip (one query for the lane)
+        chips = delivery.chips(conn, [item["task"]["id"] for item in items])
+        for item in items:
+            item["pr"] = chips.get(item["task"]["id"])
     if status == "blocked":
         for item in items:
             item["blocked"] = blocked_info(conn, item["task"])
@@ -494,6 +500,7 @@ def project_cards(conn) -> list[dict]:
             "escalate_choices": choices,
             "escalate": actors.get(conn, project["escalate_to"]),
             "escalate_owner": actors.owner(conn),
+            "guide": guide.view(conn, project),
         })
     return cards
 
@@ -507,6 +514,27 @@ def is_git_repo(path: str) -> bool:
         return any((p / ".git").exists() for p in (folder, *folder.parents))
     except OSError:
         return False
+
+
+def delivery_view(conn, project_id: int, readiness: dict | None = None) -> dict:
+    """The Delivery panel of a project: `delivery.readiness` (local git and the
+    connections file, no network) and what to call the request: "pull
+    request", "merge request", or both when the folders are on different or unknown providers."""
+    found = readiness or delivery.readiness(conn, project_id)
+    kinds = {r["provider"] for r in found["repos"] if r["provider"]}
+    word = prhost.WORDS[next(iter(kinds))] if len(kinds) == 1 else "pull or merge request"
+    return {**found, "word": word}
+
+
+def project_way(conn, project_id: int) -> str:
+    """"pr" or "local": how a project's tasks go unless a task says otherwise (for the task form)."""
+    return delivery.project_delivery(store.get_project(conn, project_id))
+
+
+def connections_ctx(conn) -> dict:
+    """The Connections page: every host with its state (no network), and how to get a token."""
+    return {"conns": connections.listing(delivery.project_hosts(conn)), "howto": connections.HOWTO,
+            "token_page": connections.token_page}
 
 
 def project_card(conn, project_id: int) -> dict | None:
@@ -543,6 +571,7 @@ def task_detail(conn, task_id: int) -> dict | None:
     run_repo = next((r for r in project_repos if r["id"] == row["repo_id"]), None)
     run_repo = run_repo or (project_repos[0] if project_repos else None)
     detail.update({
+        "repo_count": len(project_repos),
         "agent": agents.get(conn, row["eff_agent_id"]),
         # a person the task is assigned to: they move it by hand, nothing runs it
         "person": actors.get(conn, row["assignee_id"]) if row["assignee_kind"] == "human" else None,
@@ -567,6 +596,10 @@ def task_detail(conn, task_id: int) -> dict | None:
     detail["epic"] = plans.view(conn, row)
     detail["blocked"] = blocked_info(conn, row) if row["kind"] == "once" and row["status"] == "blocked" else None
     detail.update(task_plan(conn, row))
+    # the task's pull (or merge) request, see delivery.as_dict; None when it has none
+    detail["pull_request"] = delivery.for_task(conn, task_id) if row["kind"] == "once" else None
+    # which way its result goes and why ("pull request: project setting", ...), see delivery.way
+    detail["delivery_way"] = delivery.way(conn, store.get_task(conn, task_id))
     return detail
 
 

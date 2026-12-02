@@ -27,7 +27,6 @@ else
   echo "the first public release (origin has no main yet)"
 fi
 
-email="$(git config user.email)"
 # shellcheck disable=SC2086
 commit="$(git commit-tree "main^{tree}" $parent -m "VibeTrack $version")"
 git branch -f public "$commit"
@@ -37,6 +36,6 @@ else
   git tag -a "$tag" -m "VibeTrack $version" "$commit"
   echo "note: the tag is not signed (no user.signingkey); see docs/RELEASING.md"
 fi
-echo "public commit $commit by $email, tag $tag"
+echo "public commit $commit by $(git log -1 --format=%ae "$commit"), tag $tag"
 echo "check it, then publish:"
 echo "  git push origin public:main $tag"

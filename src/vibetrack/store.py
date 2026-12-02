@@ -17,6 +17,8 @@ NAME_MAX = 100
 COMMENT_MAX = 2000
 MESSAGE_MAX = 8000  # the notes a card moved back to In progress carries to its agent
 LABEL_MAX = 30
+NOTE_MAX = 300
+BRIEF_MAX = 8000
 LABEL_SUGGESTIONS = ("backend", "frontend", "service", "landing", "mobile", "infra", "docs", "shared")
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
 TIMEOUT_MIN, TIMEOUT_MAX = 60, 14400
@@ -29,9 +31,9 @@ STATUSES = ("backlog", "todo", "in_progress", "blocked", "review", "done", "canc
 BLOCKED_REASON_MAX = 2000
 BUSY = "The agent is working; send when it finishes."
 TASK_FIELDS = (
-    "project_id", "repo_id", "title", "prompt", "schedule",
+    "project_id", "repo_id", "repo_only", "title", "prompt", "schedule",
     "model", "allowed_tools", "timeout_sec", "max_budget_usd", "permission_mode",
-    "agent_id", "use_browser", "priority", "due_at", "parent_id", "assignee_id", "reviewer_id",
+    "agent_id", "use_browser", "priority", "due_at", "parent_id", "assignee_id", "reviewer_id", "delivery",
 )
 # Priority: 0 is the most urgent (P0), 3 the least (P3); new tasks get P2.
 PRIORITY_MIN, PRIORITY_MAX, DEFAULT_PRIORITY = 0, 3, 2
@@ -123,6 +125,32 @@ def clean_label(label: str | None) -> str | None:
     return text
 
 
+def clean_note(note: str | None) -> str | None:
+    """What a repository holds, in the owner's words ("the public API, FastAPI
+    and Postgres"). Like the label it ends up in the prompt of unattended
+    runs: one printable line, longer than a label."""
+    text = " ".join((note or "").split())
+    if not text:
+        return None
+    if len(text) > NOTE_MAX:
+        raise Invalid(f"the folder's description is longer than {NOTE_MAX} characters", "note")
+    if not text.isprintable():
+        raise Invalid("the folder's description must be a single line of printable characters", "note")
+    return text
+
+
+def clean_brief(brief: str | None) -> str | None:
+    """The owner's notes about a project: what the system is, its goals, its
+    rules. Free text of any shape; only its length is limited."""
+    text = (brief or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return None
+    if len(text) > BRIEF_MAX:
+        raise Invalid(f"the description is longer than {BRIEF_MAX} characters ({len(text)}); "
+                      "keep the notes short and put the detail in the project guide", "brief")
+    return text
+
+
 def get_project(conn, project_id: int):
     row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
     if row is None:
@@ -153,40 +181,50 @@ def next_run(spec: str, now: int | None = None) -> int:
 # --------------------------------------------------------------- projects
 
 
-def insert_repo(conn, project_id: int, path: str, label: str | None) -> int:
+def insert_repo(conn, project_id: int, path: str, label: str | None, note: str | None = None) -> int:
     return conn.execute(
-        "INSERT INTO repos (project_id, path, url, label) VALUES (?, ?, ?, ?)",
-        (project_id, path, folders.origin_url(path), label),
+        "INSERT INTO repos (project_id, path, url, label, note) VALUES (?, ?, ?, ?, ?)",
+        (project_id, path, folders.origin_url(path), label, note),
     ).lastrowid
 
 
 def create_project(
-    conn, name: str, key: str, repo_paths: list[str], labels: list[str | None] | None = None
+    conn, name: str, key: str, repo_paths: list[str], labels: list[str | None] | None = None,
+    brief: str | None = None, notes: list[str | None] | None = None,
 ) -> int:
-    """`labels[i]` is the role of `repo_paths[i]`; missing ones mean no label."""
+    """`labels[i]` is the role of `repo_paths[i]` and `notes[i]` what it holds;
+    missing ones mean none. `brief` is the owner's description of the project."""
     name = clean_name(name)
+    brief = clean_brief(brief)
+    notes = list(notes or [])
     key = (key or "").strip().upper()
     if not KEY_RE.fullmatch(key):
         raise Invalid(f"bad project key {key!r}: use 2-8 latin letters or digits", "key")
     labels = list(labels or [])
-    repos: dict[str, str | None] = {}
+    repos: dict[str, tuple[str | None, str | None]] = {}
     for index, raw in enumerate(repo_paths):
         if not (raw or "").strip():
             continue
         label = clean_label(labels[index] if index < len(labels) else None)
-        repos.setdefault(clean_path(raw), label)
+        note = clean_note(notes[index] if index < len(notes) else None)
+        repos.setdefault(clean_path(raw), (label, note))
     if not repos:
         raise Invalid("a project needs at least one repository", "repo")
     with db.tx(conn):
         if conn.execute("SELECT 1 FROM projects WHERE key = ?", (key,)).fetchone():
             raise KeyTaken(f"project key {key!r} is taken", "key")
         project_id = conn.execute(
-            "INSERT INTO projects (key, name, created_at) VALUES (?, ?, ?)",
-            (key, name, db.now()),
+            "INSERT INTO projects (key, name, brief, created_at) VALUES (?, ?, ?, ?)",
+            (key, name, brief, db.now()),
         ).lastrowid
-        for repo, label in repos.items():
-            insert_repo(conn, project_id, repo, label)
+        for repo, (label, note) in repos.items():
+            insert_repo(conn, project_id, repo, label, note)
     return project_id
+
+
+def set_project_brief(conn, project_id: int, brief: str | None) -> None:
+    get_project(conn, project_id)
+    conn.execute("UPDATE projects SET brief = ? WHERE id = ?", (clean_brief(brief), project_id))
 
 
 def update_project(conn, project_id: int, name: str) -> None:
@@ -245,6 +283,35 @@ def set_project_merge(conn, project_id: int, check_command: str | None, auto_mer
                  (command or None, auto, project_id))
 
 
+DELIVERIES = ("local", "pr")
+SUBTASK_DELIVERY = "a subtask has no delivery of its own: it goes the way of its epic"
+BRANCH_MAX = 200
+BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]+")
+
+
+def clean_branch(value) -> str | None:
+    """A branch name as git allows it (a plain subset: letters, digits, `._/-`); None when empty."""
+    name = str(value or "").strip()
+    if not name:
+        return None
+    if (len(name) > BRANCH_MAX or not BRANCH_RE.fullmatch(name) or name.startswith(("-", "/", "."))
+            or name.endswith(("/", ".", ".lock")) or ".." in name or "//" in name or "/." in name):
+        raise Invalid(f"{name[:BRANCH_MAX]!r} is not a branch name git accepts", "pr_base")
+    return name
+
+
+def set_project_delivery(conn, project_id: int, delivery: str, pr_base=None) -> None:
+    """How the project's finished work leaves VibeTrack (see delivery.py):
+    `local` merges it into the person's working copy through the merge queue,
+    `pr` pushes the run's branch and opens a pull request. `pr_base` is the
+    branch pull requests go to; empty means the remote's default branch."""
+    get_project(conn, project_id)
+    if delivery not in DELIVERIES:
+        raise Invalid("delivery is 'local' (merge here) or 'pr' (open a pull request)", "delivery")
+    conn.execute("UPDATE projects SET delivery = ?, pr_base = ? WHERE id = ?",
+                 (delivery, clean_branch(pr_base), project_id))
+
+
 def add_repo(conn, project_id: int, path: str, label: str | None = None) -> int:
     get_project(conn, project_id)
     path = clean_path(path)
@@ -261,6 +328,12 @@ def set_repo_label(conn, repo_id: int, label: str | None) -> None:
     """Sets or, with an empty label, clears a repository's role."""
     label = clean_label(label)
     if conn.execute("UPDATE repos SET label = ? WHERE id = ?", (label, repo_id)).rowcount == 0:
+        raise NotFound(f"no repository {repo_id}")
+
+
+def set_repo_note(conn, repo_id: int, note: str | None) -> None:
+    updated = conn.execute("UPDATE repos SET note = ? WHERE id = ?", (clean_note(note), repo_id))
+    if updated.rowcount == 0:
         raise NotFound(f"no repository {repo_id}")
 
 
@@ -344,6 +417,16 @@ def clean_task_fields(conn, fields: dict, kind: str) -> dict:
         out["agent_id"] = check_agent(conn, fields["agent_id"])
     if "use_browser" in fields:
         out["use_browser"] = flag(fields["use_browser"])
+    if "repo_only" in fields:
+        out["repo_only"] = flag(fields["repo_only"])
+    if "delivery" in fields:
+        # NULL: the project's setting (see delivery.way)
+        value = fields["delivery"] or None
+        if value is not None and value not in DELIVERIES:
+            raise Invalid("delivery is the project's setting, 'local' or 'pr'", "delivery")
+        if value is not None and kind != "once":
+            raise Invalid("a recurring task opens no pull request: its runs are not delivered", "delivery")
+        out["delivery"] = value
     if "reviewer_id" in fields:
         reviewer = check_reviewer(conn, fields["reviewer_id"])
         if reviewer is not None and kind != "once":
@@ -562,9 +645,12 @@ def create_task(
     depends_on: list[int] | None = None,
     assignee_id: int | None = None,
     reviewer_id: int | None = None,
+    repo_only: bool = False,
+    delivery: str | None = None,
 ) -> int:
     """`status` is where a one-off task starts: To do queues it for an agent,
-    Backlog keeps it as a draft. `assignee_id` (an actor: an agent or a
+    Backlog keeps it as a draft. `repo_only` limits the run's changes to the
+    task's repository folder (`repo_id`, else the project's first). `assignee_id` (an actor: an agent or a
     person) is who does it; `agent_id` picks an agent the older way, when
     no assignee is given. `parent_id` makes it a subtask (same project,
     one-off); `depends_on` are the tasks it waits for (see `add_dependency`).
@@ -579,7 +665,7 @@ def create_task(
         "model": model, "allowed_tools": allowed_tools, "timeout_sec": timeout_sec,
         "max_budget_usd": max_budget_usd, "permission_mode": permission_mode,
         "agent_id": agent_id, "use_browser": use_browser, "priority": priority, "due_at": due_at,
-        "reviewer_id": reviewer_id,
+        "reviewer_id": reviewer_id, "repo_only": repo_only, "delivery": delivery,
     }, kind)
     fields["repo_id"] = check_repo(conn, project_id, repo_id)
     if (parent_id not in (None, "") or depends_on) and kind != "once":
@@ -591,20 +677,22 @@ def create_task(
                                 else {"agent_id": fields["agent_id"]})
         fields["assignee_id"], fields["agent_id"] = assignment(conn, None, project_id, kind, actor)
         fields["parent_id"] = check_parent(conn, None, project_id, parent_id)
+        if fields["parent_id"] is not None and fields["delivery"] is not None:
+            raise Invalid(SUBTASK_DELIVERY, "delivery")
         now = db.now()
         next_run_at = next_run(fields["schedule"], now) if kind == "recurring" else None
         task_id = conn.execute(
             "INSERT INTO tasks (project_id, repo_id, kind, title, prompt, schedule, next_run_at, "
             "model, allowed_tools, timeout_sec, max_budget_usd, permission_mode, agent_id, use_browser, "
-            "status, created_at, updated_at, parent_id, priority, due_at, number, assignee_id, reviewer_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "status, created_at, updated_at, parent_id, priority, due_at, number, assignee_id, reviewer_id, "
+            "repo_only, delivery) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 fields["project_id"], fields["repo_id"], kind, fields["title"], fields["prompt"],
                 fields["schedule"], next_run_at, fields["model"], fields["allowed_tools"],
                 fields["timeout_sec"], fields["max_budget_usd"], fields["permission_mode"],
                 fields["agent_id"], fields["use_browser"], status if kind == "once" else "todo", now, now,
                 fields["parent_id"], fields["priority"], fields["due_at"], number, fields["assignee_id"],
-                fields["reviewer_id"],
+                fields["reviewer_id"], fields["repo_only"], fields["delivery"],
             ),
         ).lastrowid
         for depends_on_id in dict.fromkeys(depends_on or []):
@@ -634,6 +722,9 @@ def update_task(conn, task_id: int, **fields) -> None:
             clean["parent_id"] = check_parent(conn, task_id, project_id, fields["parent_id"])
         elif project_id != task["project_id"] and task["parent_id"] is not None:
             raise Invalid("a subtask stays in its parent's project; clear the parent first", "project_id")
+        parent = clean["parent_id"] if "parent_id" in clean else task["parent_id"]
+        if parent is not None and (clean["delivery"] if "delivery" in clean else task["delivery"]) is not None:
+            raise Invalid(SUBTASK_DELIVERY, "delivery")
         if project_id != task["project_id"] and conn.execute(
                 "SELECT 1 FROM tasks WHERE parent_id = ?", (task_id,)).fetchone():
             raise Invalid("this task has subtasks in its project; it cannot move to another one", "project_id")
@@ -1545,6 +1636,25 @@ def dependency_choices(conn, task, limit: int = 200) -> list:
         RELATED + "WHERE t.project_id = ? AND t.kind = 'once' AND t.id != ? AND t.status NOT IN ('done', 'canceled') "
         "AND t.id NOT IN (SELECT depends_on_id FROM task_deps WHERE task_id = ?) ORDER BY t.id DESC LIMIT ?",
         (task["project_id"], task["id"], task["id"], limit)).fetchall()
+
+
+def lookup_tasks(conn, project_id: int, query: str = "", exclude_id: int | None = None,
+                 open_only: bool = False, limit: int = 8) -> list:
+    """One-off tasks of a project whose title or ref (`LAND-12`) contains `query`,
+    newest first: what the Parent task and Depends on fields suggest while typing.
+    `open_only` leaves out done and canceled tasks (nothing waits for those)."""
+    escaped = query.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    needle = f"%{escaped}%"
+    where = "WHERE t.project_id = ? AND t.kind = 'once' "
+    args: list = [project_id]
+    if exclude_id is not None:
+        where += "AND t.id != ? "
+        args.append(exclude_id)
+    if open_only:
+        where += "AND t.status NOT IN ('done', 'canceled') "
+    where += ("AND (lower(t.title) LIKE ? ESCAPE '\\' OR lower(p.key || '-' || t.number) LIKE ? ESCAPE '\\') "
+              "ORDER BY t.id DESC LIMIT ?")
+    return conn.execute(RELATED + where, (*args, needle, needle, limit)).fetchall()
 
 
 def dependencies(conn, task_id: int) -> list:

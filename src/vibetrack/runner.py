@@ -13,7 +13,7 @@ from collections import deque
 from pathlib import Path
 
 from vibetrack import (
-    access, actors, agents, attachments, db, mergequeue, paths, plans, repolock, reviews, router, store, taskqueue,
+    access, actors, agents, attachments, db, delivery, mergequeue, paths, plans, repolock, reviews, router, store, taskqueue,
     usage, worktree,
 )
 
@@ -185,6 +185,66 @@ def repos_note(repos: list[tuple[str, str | None]]) -> str | None:
     return "\n".join(lines)
 
 
+def other_folders(rows, place, root) -> list[tuple[str, str | None]]:
+    """The project's folders after the working directory, as (path, label),
+    the way the run gets them (`--add-dir`). A folder inside the git
+    repository the run's worktree was made from (`place.top`; a monorepo with
+    `backend` and `web` registered apart) is taken from the worktree `root`:
+    the run then changes its own checkout, never the user's folder, and all
+    of its work is in one branch. A folder below it that is a repository of
+    its own (a submodule, a nested clone) is not in the worktree: it is used
+    where it is, and held like that (`repolock.same_repository`)."""
+    top = os.path.realpath(place.top) if place is not None and root is not None else None
+    out: list[tuple[str, str | None]] = []
+    for row in rows:
+        path = row["path"]
+        real = os.path.realpath(path)
+        if top is not None and repolock.same_repository(real, top):
+            path = os.path.normpath(os.path.join(str(root), os.path.relpath(real, top)))
+        if all(path != seen for seen, _ in out):
+            out.append((path, row["label"]))
+    return out
+
+
+SCOPE_NOTE = (
+    "This task is limited to the working directory. Change, create and delete files only inside it. "
+    "The project's other folders are given to you to read (an API, shared types, how something is "
+    "built): leave them exactly as they are. If the task cannot be finished without a change outside "
+    "the working directory, do not make that change: finish what belongs here, and say in your result "
+    "exactly what is needed elsewhere and in which folder."
+)
+
+
+def scope_rules(cwd, root, others) -> list[str]:
+    """Deny rules of a task limited to its own folder (`tasks.repo_only`):
+    nothing outside the working directory may be edited. Inside the run's
+    worktree `root` every entry beside the path down to `cwd` is denied by
+    name (a rule for the whole worktree would deny `cwd` too: a deny rule
+    beats any allow rule); the other folders are denied whole. Best effort,
+    like `deny_rules`: a shell command can still write anywhere."""
+    here = Path(cwd)
+    rules: list[str] = []
+    fenced = root is not None and Path(root) in here.parents
+    if fenced:
+        level = Path(root)
+        for part in here.relative_to(root).parts:
+            for entry in sorted(level.iterdir(), key=lambda e: e.name):
+                if entry.name == part or set(entry.name) & set("()"):
+                    continue
+                rules.append(f"Edit(/{entry})")
+                if entry.is_dir() and not entry.is_symlink():
+                    rules.append(f"Edit(/{entry}/**)")
+            level = level / part
+    for folder in others:
+        path = Path(folder)
+        if path == here or path in here.parents or here in path.parents:
+            continue
+        if fenced and (path == Path(root) or Path(root) in path.parents):
+            continue  # inside the worktree: denied above
+        rules.append(f"Edit(/{path}/**)")
+    return rules
+
+
 def worktree_note(root: Path, branch: str, base: str) -> str:
     return (
         f"You are working in an isolated git worktree, {json.dumps(str(root))}, on the branch "
@@ -290,6 +350,9 @@ def run_input(conn, run, task, resume: bool, files_note: str, reused: bool = Fal
         if resume:
             return LIMIT_RESUME_NOTE
         return task["prompt"] + files_note + (LIMIT_FRESH_WORKTREE_NOTE if reused else LIMIT_FRESH_NOTE)
+    fixing = delivery.run_message(run, task, resume, files_note)
+    if fixing is not None:
+        return fixing  # the pull request watcher asks the agent to fix failing checks
     message = agents.field(run, "message")
     if mergequeue.is_merge_run(run) and message:
         # the merge queue asks the agent that did the task to settle something in its worktree
@@ -322,8 +385,8 @@ def run_input(conn, run, task, resume: bool, files_note: str, reused: bool = Fal
 
 def deny_rules(task_id: int | None = None) -> list[str]:
     """Best-effort rules that keep an unattended run away from VibeTrack's own
-    data and dashboard: the database, the login secret, run logs, other tasks'
-    attachments, and shell commands that name the dashboard's address.
+    data and dashboard: the database, the login secret, the tokens of the
+    connections (connections.py), run logs, other tasks' attachments, and shell commands that name the dashboard's address.
 
     These are Claude Code permission rules, not a sandbox: an agent with
     Shell can still reach the same files by another route (a script, a
@@ -335,6 +398,8 @@ def deny_rules(task_id: int | None = None) -> list[str]:
     rules = [
         f"Read({root}/vibetrack.db*)",
         f"Read({root}/secret*)",
+        f"Read({root}/connections.json*)",  # the tokens for pull requests (connections.py)
+        f"Read({root}/.connections-*)",  # one being written
         f"Read({root}/*.log)",
         f"Read({root}/*.log.*)",  # daemon.log.1, kept by housekeeping
         f"Read({root}/*.lock)",
@@ -345,7 +410,8 @@ def deny_rules(task_id: int | None = None) -> list[str]:
     # the whole folder would lock the agent out of its own checkout. Each
     # entry is denied by name instead, plus the files that appear while a run
     # is going (a rotated daemon log, the settings file, the logs folder).
-    fixed = ("vibetrack.db*", "secret*", "*.log", "*.log.*", "*.lock", "settings.json*", "logs/**", "attachments/**")
+    fixed = ("vibetrack.db*", "secret*", "connections.json*", ".connections-*", "*.log", "*.log.*", "*.lock",
+             "settings.json*", "logs/**", "attachments/**")
     rules += [f"Edit({root}/{pattern})" for pattern in fixed]
     for entry in sorted(home.iterdir(), key=lambda e: e.name):
         if entry.name == WORKTREES:
@@ -373,10 +439,11 @@ def deny_rules(task_id: int | None = None) -> list[str]:
     return rules
 
 
-def run_settings(task_id: int | None = None) -> str:
+def run_settings(task_id: int | None = None, deny: list[str] | None = None) -> str:
     """The `--settings` JSON of a run. Claude Code merges its deny list with
-    the user's and the repository's, and a deny rule beats any allow rule."""
-    return json.dumps({"permissions": {"deny": deny_rules(task_id)}}, separators=(",", ":"))
+    the user's and the repository's, and a deny rule beats any allow rule.
+    `deny` are the run's own rules on top (see `scope_rules`)."""
+    return json.dumps({"permissions": {"deny": deny_rules(task_id) + list(deny or [])}}, separators=(",", ":"))
 
 
 def pick_model(conn, task, run, settings: dict, planning: bool) -> tuple[dict, str | None, str | None]:
@@ -399,10 +466,11 @@ def pick_model(conn, task, run, settings: dict, planning: bool) -> tuple[dict, s
 
 def build_command(
     claude: str, task, session_id: str, extra_dirs: list[str], note: str | None = None,
-    resume: bool = False, settings: dict | None = None,
+    resume: bool = False, settings: dict | None = None, deny: list[str] | None = None,
 ) -> list[str]:
     """`settings` are the effective run settings from `agents.resolve`;
-    without them the task's own settings are used.
+    without them the task's own settings are used. `deny` are permission
+    rules of this run on top of the usual ones.
 
     Values that come from the user go after `=` (`--model=x`), so a value can
     never be read as another flag; they are validated in `store` as well."""
@@ -423,7 +491,7 @@ def build_command(
         # Always explicit: without it a run would inherit `defaultMode` from
         # the user's or the repository's settings, possibly looser than ours.
         f"--permission-mode={access.cli_mode(settings['permission_mode'])}",
-        f"--settings={run_settings(task['id'])}",
+        f"--settings={run_settings(task['id'], deny)}",
     ]
     if settings["model"]:
         cmd.append(f"--model={settings['model']}")
@@ -562,7 +630,9 @@ def isolate(conn, run, task, project, place, prior, resume: bool, reuse: bool = 
             resume = False
     if created is None:
         branch = worktree.branch_name(project["key"], task["number"], run["id"])
-        created = worktree.create(place.top, worktree.run_dir(run["id"]), branch)
+        # a `pr` project starts from the freshly fetched base (None: from HEAD, as before)
+        created = worktree.create(place.top, worktree.run_dir(run["id"]), branch,
+                                  delivery.fresh_start(conn, task, place.top))
     if prior is not None and (prior.get("merge") or prior.get("shared")) and not created.fresh:
         # The merge worktree is the queue's: the run records the folder it
         # worked in, not a branch of its own (Review keeps showing the task's
@@ -576,11 +646,16 @@ def isolate(conn, run, task, project, place, prior, resume: bool, reuse: bool = 
     return worktree.cwd_in(created.root, place.prefix), created, resume
 
 
-def discard_worktree(created) -> None:
+def discard_worktree(conn, run_id: int, created) -> None:
+    """Remove the worktree and the branch a run made for itself and take them
+    off its record: a run that only read (a plan, a review) or never started
+    has no changes to show, accept or merge in Review."""
     try:
         worktree.remove(created.root, branch=created.branch)
     except worktree.WorktreeError:
         pass
+    conn.execute("UPDATE runs SET worktree = NULL, branch = NULL, base_commit = NULL WHERE id = ? AND branch = ?",
+                 (run_id, created.branch))
 
 
 def settle_empty(created, place, outcome: str | None) -> str | None:
@@ -623,8 +698,15 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     prior = prior_worktree(conn, wanted, place)
     merging = mergequeue.is_merge_run(run)
     reviewing = run["trigger"] == reviews.TRIGGER
-    if merging or reviewing:
-        target = queue_worktree(conn, run, task["id"], place)
+    # a task with a live pull request keeps working on its branch (delivery.py)
+    keeping = not (merging or reviewing) and place is not None and delivery.continues_branch(conn, run, task)
+    if keeping:
+        # a branch kept after its pull request was merged starts again from the fresh base first (delivery.py)
+        delivery.restart_kept(conn, task, place)
+    if merging or reviewing or keeping:
+        # an epic with a live pull request works on its integration branch (delivery.py)
+        target = (delivery.unit_worktree(conn, task, place) if keeping else None) or queue_worktree(
+            conn, run, task["id"], place)
         if target is not None and target.get("merge") and wanted and prior is not None:
             # Claude Code keeps a session under the folder it ran in: a copy
             # lets the agent continue it in the merge worktree.
@@ -645,7 +727,8 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     # transaction (see repolock.py): the first repository is isolated when it
     # is in git (a worktree is made of it below), the others are changed in
     # place. A run that collides with another run stays queued for a later tick.
-    lock = repolock.arrange(repos, place.top if place is not None else None)
+    only = bool(agents.field(task, "repo_only", 0)) and len(repos) > 1
+    lock = repolock.arrange(repos, place.top if place is not None else None, only)
     with db.tx(conn):
         if repolock.blocker(run_id, (run["queued_at"], run_id), lock, repolock.holds(conn)) is not None:
             claimed = conn.execute("SELECT 1 FROM runs WHERE id = ? AND status = 'queued'", (run_id,)).fetchone()
@@ -678,8 +761,9 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         try:
             # a run after the usage limit goes back to the worktree even when its
             # session is gone; a run of the merge queue always works where the merge is
-            again = prior if resume or merging or reviewing or run["trigger"] == "limit" else None
-            cwd, created, resume = isolate(conn, run, task, project, place, again, resume, reuse=merging)
+            again = prior if resume or merging or reviewing or keeping or run["trigger"] == "limit" else None
+            fixing = agents.field(run, "purpose") == delivery.PURPOSE
+            cwd, created, resume = isolate(conn, run, task, project, place, again, resume, reuse=merging or fixing)
             if reviewing and created is not None and created.fresh:
                 # the work's branch is gone: read in a throwaway folder, which leaves no branch of its own
                 conn.execute("UPDATE runs SET branch = NULL, base_commit = NULL WHERE id = ?", (run_id,))
@@ -698,17 +782,30 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     # Only the first repository is isolated. The others (`--add-dir` below) stay
     # the user's own folders, writable by the agent: a run has one worktree
     # record, and the other repositories are usually read for reference.
+    # A folder of the first one's git repository comes from the worktree
+    # instead (`other_folders`), and a task limited to its own folder may
+    # change nothing else (`SCOPE_NOTE`, `scope_rules`).
     # `repos_note` tells the agent which folder is which.
-    labels = [(r["path"], r["label"]) for r in repo_rows]
-    note = repos_note([(str(cwd), labels[0][1])] + labels[1:])
+    others = other_folders(repo_rows[1:], place, created.root if created is not None else None)
+    note = repos_note([(str(cwd), repo_rows[0]["label"])] + others)
+    deny = None
+    if only:
+        note = "\n\n".join(filter(None, [note, SCOPE_NOTE]))
+        deny = scope_rules(cwd, created.root if created is not None else None, [path for path, _ in others])
     if created is not None:
         note = "\n\n".join(filter(None, [note, worktree_note(created.root, created.branch, created.base)]))
+    # What the project is: its guide, or the owner's notes until there is one
+    # (see guide.py). Every run gets it, a planning or a review run as well.
+    from vibetrack import guide  # guide builds on runner
+
+    note = "\n\n".join(filter(None, [note, guide.prompt_note(conn, task["project_id"])])) or None
     # Attached screenshots and files: the agent gets their paths in the prompt
     # and read access to the folder that holds them (other tasks' files in it
     # are denied by `deny_rules`).
     files_note = attachments.prompt_note(conn, task["id"])
-    extra_dirs = repos[1:] + ([str(attachments.root())] if attachments.live_rows(conn, task["id"]) else [])
-    cmd = build_command(claude, task, session_id, extra_dirs, note, resume, settings)
+    extra_dirs = [path for path, _ in others if path != str(cwd)]
+    extra_dirs += [str(attachments.root())] if attachments.live_rows(conn, task["id"]) else []
+    cmd = build_command(claude, task, session_id, extra_dirs, note, resume, settings, deny)
     try:
         log = RunLog(paths.open_private(log_path, "w"))
         proc = subprocess.Popen(
@@ -725,7 +822,7 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         )
     except OSError as exc:
         if created is not None and created.fresh:
-            discard_worktree(created)
+            discard_worktree(conn, run_id, created)
         return finish(conn, run, task, "failed", error=f"cannot start claude: {exc}")
 
     registry.add(run_id, proc)
@@ -805,14 +902,14 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         if status == "ok":
             outcome, summary = plans.ingest(conn, task, run_id, (result or {}).get("result"))
         if created is not None and created.fresh:
-            discard_worktree(created)
+            discard_worktree(conn, run_id, created)
     elif reviewing:
         # the reviewer only reads too: a throwaway checkout goes, the work's own worktree stays
         if created is not None and created.fresh:
-            discard_worktree(created)
+            discard_worktree(conn, run_id, created)
     elif status == "ok" and created is not None and not merging:
         outcome = settle_empty(created, place, outcome)
-    return finish(
+    ended = finish(
         conn,
         run,
         task,
@@ -824,6 +921,13 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         cost_usd=(result or {}).get("total_cost_usd"),
         said_blocked=said_blocked,
     )
+    if ended == "ok":
+        try:
+            # a `pr` project: the daemon pushes the work and opens (or updates) the pull request
+            delivery.after_run(conn, run_id)
+        except Exception as exc:  # noqa: BLE001 - delivery must never fail the run that is recorded already
+            print(f"run {run_id}: could not queue its pull request: {exc!r}", flush=True)
+    return ended
 
 
 def record_usage(conn, event) -> None:

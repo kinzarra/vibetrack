@@ -4,8 +4,6 @@ A step-by-step guide for people who are not professional developers. You need
 a Mac, about 15 minutes, and a Claude subscription. Every command below is
 copied into the **Terminal** app and run with Return.
 
-> Русская версия: [GETTING_STARTED.ru.md](GETTING_STARTED.ru.md)
-
 ## What you get
 
 VibeTrack is a task board on your Mac. You write tasks in plain words, and

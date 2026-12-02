@@ -39,11 +39,21 @@
     <a class="pstat st-done" href="/tasks?project={{ p.key }}"><strong>{{ c.done }}</strong><span>Done</span></a>
     <a class="pstat st-recurring" href="/recurring?project={{ p.key }}"><strong>{{ c.recurring }}</strong><span>Recurring{% if c.recurring and c.scheduled < c.recurring %} · {{ c.scheduled }} on{% endif %}</span></a>
   </nav>
+  {% if c.agent or c.guide.state != "none" %}
+  <div class="pcard-meta">
   {% if c.agent %}
   <p class="pcard-agent">
     <span class="pcard-agent-label">Agent</span>
     <a href="/agents#agent-{{ c.agent.id }}">{{ face(c.agent|agent_face, "sm") }}{{ c.agent.name }}{% if c.agent.role %}<span class="muted"> · {{ c.agent.role }}</span>{% endif %}</a>
   </p>
+  {% endif %}
+  {% if c.guide.state != "none" %}
+  <p class="pcard-agent">
+    <span class="pcard-agent-label">Guide</span>
+    <a href="/projects/{{ p.id }}/edit#project-edit-guide">{% if c.guide.state == "writing" %}Claude is writing it{% elif c.guide.state == "draft" %}A draft waits for you{% else %}In use{% endif %}{% if c.guide.state != "writing" %}<span class="muted"> · {{ c.guide.words }} words</span>{% endif %}</a>
+  </p>
+  {% endif %}
+  </div>
   {% endif %}
   <p class="sr">{{ c.recurring }} recurring, {{ c.open }} open task{{ "" if c.open == 1 else "s" }}</p>
 

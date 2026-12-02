@@ -280,7 +280,8 @@ def layout(conn, task, cache: dict) -> repolock.Layout:
     """Which folders a run of `task` isolates and which it changes in place
     (see repolock.py). A task picks one repository of its project, which
     comes first (as in the runner); the project's others are added with `--add-dir`."""
-    return repolock.project_layout(conn, task["project_id"], agents.field(task, "repo_id"), cache)
+    return repolock.project_layout(conn, task["project_id"], agents.field(task, "repo_id"), cache,
+                                   bool(agents.field(task, "repo_only", 0)))
 
 
 def order_by(conn) -> str:

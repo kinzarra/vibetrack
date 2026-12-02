@@ -8,17 +8,17 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from vibetrack import (
-    access, actors, agents, attachments, db, housekeeping, mergequeue, plans, queries, restart, reviews, runchanges,
+    access, actors, agents, attachments, connections, db, delivery, guide, housekeeping, mergequeue, plans, queries, restart, reviews, runchanges,
     runner, settings, store, taskqueue,
 )
 from vibetrack.web import views
 from vibetrack.web.app import (
-    current_actor_id, get_conn, is_htmx, not_found, page, render, render_text, require_token,
+    connections_page, current_actor_id, get_conn, is_htmx, not_found, page, render, render_text, require_token,
     task_board_version, task_form_page, tasks_ctx,
 )
 
 router = APIRouter(dependencies=[Depends(require_token)])
-LIST_FIELDS = ("repo", "label", "tool_preset")
+LIST_FIELDS = ("repo", "label", "note", "tool_preset")
 
 
 async def form_data(request: Request) -> dict:
@@ -167,15 +167,26 @@ def plan_revise(request: Request, task_id: int, form: dict = Depends(form_data),
 def project_create(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
     repo_paths = form.get("repo") or []
     labels = form.get("label") or []
+    notes = form.get("note") or []
     key = form.get("key", "").strip() or store.suggest_key(form.get("name", ""))
     try:
-        store.create_project(conn, form.get("name", ""), key, repo_paths, labels)
+        project_id = store.create_project(conn, form.get("name", ""), key, repo_paths, labels,
+                                          brief=form.get("brief"), notes=notes)
     except store.Invalid as exc:
         values = {"name": form.get("name", ""), "key": form.get("key", ""),
-                  "repo": repo_paths, "label": labels}
+                  "repo": repo_paths, "label": labels, "note": notes, "brief": form.get("brief", ""),
+                  "write_guide": form.get("write_guide", "")}
         return page(request, conn, "project_form.html", status=422, nav="projects",
                     form=values, errors={exc.field or "_": str(exc)})
-    return RedirectResponse("/projects", status_code=303)
+    if form.get("write_guide") != "1":
+        return RedirectResponse("/projects", status_code=303)
+    # Claude drafts the guide while the owner looks at the new project's page.
+    # The project is made either way: a guide that cannot start says why there.
+    try:
+        guide.start(conn, project_id)
+    except store.Invalid:
+        pass
+    return RedirectResponse(f"/projects/{project_id}/edit#project-edit-guide", status_code=303)
 
 
 def card_response(request: Request, conn, project_id: int, form: dict):
@@ -187,7 +198,7 @@ def card_response(request: Request, conn, project_id: int, form: dict):
     return fragment(request, "partials/project_card.html", c=card)
 
 
-def project_edit_response(request, conn, project_id, form, section, saved, error=None):
+def project_edit_response(request, conn, project_id, form, section, saved, error=None, extra=None):
     edit_url = f"/projects/{project_id}/edit"
     if form.get("next") != edit_url:
         if error is not None:
@@ -205,7 +216,8 @@ def project_edit_response(request, conn, project_id, form, section, saved, error
     card = views.project_card(conn, project_id)
     if card is None:
         raise not_found()
-    return fragment(request, f"partials/project_edit_{section}.html", c=card, p=card["project"], saved=saved)
+    return fragment(request, f"partials/project_edit_{section}.html", c=card, p=card["project"], saved=saved,
+                    **(extra or {}))
 
 
 @router.post("/projects/{project_id}")
@@ -243,11 +255,16 @@ def repo_label(request: Request, repo_id: int, form: dict = Depends(form_data), 
     if repo is None:
         raise not_found()
     labels = form.get("label") or [""]
+    notes = form.get("note")
     try:
-        store.set_repo_label(conn, repo_id, labels[-1])
+        with db.tx(conn):
+            store.set_repo_label(conn, repo_id, labels[-1])
+            if notes is not None:
+                store.set_repo_note(conn, repo_id, notes[-1])
     except store.Invalid as exc:
         return project_edit_response(request, conn, repo["project_id"], form, "repos", None, error=exc)
-    return project_edit_response(request, conn, repo["project_id"], form, "repos", "Repository label saved.")
+    return project_edit_response(request, conn, repo["project_id"], form, "repos",
+                                 "Repository label saved." if notes is None else "Repository saved.")
 
 
 @router.post("/repos/{repo_id}/delete")
@@ -281,8 +298,14 @@ def task_fields(form: dict, kind: str) -> dict:
         fields["agent_id"] = form["agent_id"]
     if "reviewer_id" in form:
         fields["reviewer_id"] = form["reviewer_id"]
+    # "" is the project's way; only forms that show the choice send it
+    if "delivery" in form:
+        fields["delivery"] = form["delivery"] or None
     if "permission_mode" in form:
         fields["use_browser"] = "browser" in (form.get("tool_preset") or [])
+    # The checkbox is shown with the repository picker (a project with several folders).
+    if "repo_scope" in form:
+        fields["repo_only"] = form.get("repo_only") == "1"
     try:
         fields["project_id"] = int(fields["project_id"])
     except (TypeError, ValueError):
@@ -751,6 +774,41 @@ def project_agent(request: Request, project_id: int, form: dict = Depends(form_d
     return project_edit_response(request, conn, project_id, form, "agent", "Default agent saved.")
 
 
+@router.post("/projects/{project_id}/brief")
+def project_brief(request: Request, project_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    try:
+        store.set_project_brief(conn, project_id, form.get("brief"))
+    except store.Invalid as exc:
+        return project_edit_response(request, conn, project_id, form, "brief", None, error=exc)
+    return project_edit_response(request, conn, project_id, form, "brief", "Description saved.")
+
+
+GUIDE_ACTIONS = {
+    # what the owner did -> (the store call, what the panel says after)
+    "write": (lambda conn, pid, form: guide.start(conn, pid, form.get("request")), None),
+    "stop": (lambda conn, pid, form: guide.stop(conn, pid), "Stopped."),
+    "approve": (lambda conn, pid, form: guide.approve(conn, pid), "Guide approved: every run of this project gets it."),
+    "discard": (lambda conn, pid, form: guide.discard(conn, pid), "Draft discarded."),
+    "save": (lambda conn, pid, form: guide.save(conn, pid, form.get("body")), "Guide saved: every run of this project gets it."),
+    "remove": (lambda conn, pid, form: guide.remove(conn, pid), "Guide removed. Runs get your description instead."),
+}
+
+
+@router.post("/projects/{project_id}/guide/{action}")
+def project_guide(request: Request, project_id: int, action: str, form: dict = Depends(form_data),
+                  conn=Depends(get_conn)):
+    """The project guide (see guide.py): Claude writes a draft, the owner
+    approves, edits or drops it."""
+    if action not in GUIDE_ACTIONS:
+        raise not_found()
+    act, saved = GUIDE_ACTIONS[action]
+    try:
+        act(conn, project_id, form)
+    except store.Invalid as exc:
+        return project_edit_response(request, conn, project_id, form, "guide", None, error=exc)
+    return project_edit_response(request, conn, project_id, form, "guide", saved)
+
+
 def logo_response(request: Request, conn, project_id: int, saved: str | None = None,
                   error: store.Invalid | None = None):
     """The General panel again (its header shows the logo too), or the error
@@ -821,6 +879,107 @@ def project_merge(request: Request, project_id: int, form: dict = Depends(form_d
     except store.Invalid as exc:
         return project_edit_response(request, conn, project_id, form, "merge", None, error=exc)
     return project_edit_response(request, conn, project_id, form, "merge", "Merge settings saved.")
+
+
+def delivery_ctx(conn, project_id: int, readiness: dict | None = None) -> dict:
+    return {"dv": views.delivery_view(conn, project_id, readiness)}
+
+
+@router.post("/projects/{project_id}/delivery")
+def project_delivery(request: Request, project_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """How the project's finished work leaves VibeTrack: merged here, or a pull request."""
+    try:
+        store.set_project_delivery(conn, project_id, form.get("delivery", ""), form.get("pr_base"))
+    except store.Invalid as exc:
+        return project_edit_response(request, conn, project_id, form, "delivery", None, error=exc)
+    saved = ("Saved. Finished work now goes to a pull or merge request." if form.get("delivery") == "pr"
+             else "Saved. Finished work is merged here, as before.")
+    return project_edit_response(request, conn, project_id, form, "delivery", saved,
+                                 extra=delivery_ctx(conn, project_id))
+
+
+@router.post("/projects/{project_id}/delivery/check")
+def project_delivery_check(request: Request, project_id: int, form: dict = Depends(form_data),
+                           conn=Depends(get_conn)):
+    """Test the connections the project's repositories need (the only place a
+    page of the project goes to the network, and only on this click)."""
+    try:
+        found = delivery.check_readiness(conn, project_id)
+    except store.Invalid as exc:
+        return project_edit_response(request, conn, project_id, form, "delivery", None, error=exc)
+    return project_edit_response(request, conn, project_id, form, "delivery", "Connection checked.",
+                                 extra=delivery_ctx(conn, project_id, found))
+
+
+@router.post("/pull-requests/{pr_id}/retry")
+def pull_request_retry(request: Request, pr_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """Try a failed delivery again; the daemon pushes on its next pass."""
+    try:
+        row = delivery.retry(conn, pr_id)
+    except store.Invalid as exc:
+        return failed(request, conn, exc, local_path(form.get("next"), "/"))
+    task = queries.task_row(conn, row["task_id"])
+    if not is_htmx(request) or task is None:
+        return back(form, f"/tasks/{row['task_id']}")
+    return fragment(request, "partials/pull_request.html", t=task, pr=delivery.for_task(conn, row["task_id"]),
+                    way=delivery.way(conn, task), v="")
+
+
+# ------------------------------------------------------------ connections
+
+
+def connections_response(request: Request, conn, saved: str | None = None, error: store.Invalid | None = None,
+                         form: dict | None = None, reset: bool = False):
+    """The Connections section again after an action; an error shows under the form.
+    The token is never part of what comes back, whatever went wrong."""
+    if error is not None and not is_htmx(request):
+        return connections_page(request, conn, form={"host": (form or {}).get("host", ""),
+                                                     "kind": (form or {}).get("kind", "")},
+                                error=error, status=422)
+    if error is not None:
+        return render(request, "partials/flash.html", status=422, message=str(error), oob=False,
+                      headers={"HX-Retarget": "#connections-status", "HX-Reswap": "innerHTML"})
+    if not is_htmx(request):
+        return RedirectResponse("/connections", status_code=303)
+    ctx = views.connections_ctx(conn)
+    html = render_text(request, "partials/connections_list.html", **ctx, saved=saved)
+    if reset:
+        # the form comes back empty: the pasted token does not stay in the page
+        html += render_text(request, "partials/connections_form.html", **ctx, oob=True, form={}, error=None)
+    return HTMLResponse(html + render_text(request, "partials/flash.html", message=None, oob=True))
+
+
+@router.post("/connections")
+def connection_save(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """Keep a token for a host, then test it right away so the page says whether it works."""
+    try:
+        host = connections.save(form.get("host"), form.get("kind"), form.get("token"))
+    except store.Invalid as exc:
+        return connections_response(request, conn, error=exc, form=form)
+    found = connections.check(host)
+    saved = (f"Connected to {host} as @{found['login']}." if found["ok"] and found["login"]
+             else f"Saved the token for {host}, but it does not work yet: {found['error'] or 'the host did not answer'}")
+    return connections_response(request, conn, saved=saved, reset=True)
+
+
+@router.post("/connections/check")
+def connection_check(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    try:
+        found = connections.check(form.get("host"))
+    except store.Invalid as exc:
+        return connections_response(request, conn, error=exc, form=form)
+    return connections_response(request, conn, saved=(
+        f"Connected to {found['host']} as @{found['login']}." if found["ok"] and found["login"]
+        else f"{found['host']}: {found['error'] or 'the host did not answer'}"))
+
+
+@router.post("/connections/remove")
+def connection_remove(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    try:
+        connections.remove(form.get("host"))
+    except store.Invalid as exc:
+        return connections_response(request, conn, error=exc, form=form)
+    return connections_response(request, conn, saved="Token removed.")
 
 
 # ----------------------------------------------------------------- agents

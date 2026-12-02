@@ -1,5 +1,6 @@
 {# An epic's plan: the Product Owner's proposal, to approve, adjust or send back. #}
 {% from "macros.html" import time %}
+{% from "partials/task_choice.html" import task_choice %}
 {% set e = d.epic %}
 <section class="epic-panel" aria-labelledby="h-epic">
   <h2 id="h-epic">Epic plan</h2>
@@ -13,7 +14,7 @@
     {% else %}<p class="hint">Planning now…</p>{% endif %}
   {% elif e.row.status == "draft" %}
     {% set plan = e.plan %}
-    {% if plan.summary %}<p>{{ plan.summary }}</p>{% endif %}
+    {% if plan.summary %}<p class="epic-summary">{{ plan.summary }}</p>{% endif %}
     <p class="epic-counts">
       <span class="tag">{{ plan.subtasks|length }} subtasks</span>
       <span class="tag">{{ plan.waves }} waves</span>
@@ -21,38 +22,43 @@
     </p>
     <form method="post" action="/tasks/{{ t.id }}/plan/approve">
       <input type="hidden" name="_token" value="{{ token }}">
-      <table class="epic-plan">
-        <thead><tr><th scope="col">Keep</th><th scope="col">Subtask</th><th scope="col">Agent</th><th scope="col">Model</th><th scope="col">Wave</th></tr></thead>
-        <tbody>
+      <p class="epic-plan-head" aria-hidden="true"><span>Subtask</span><span>Agent</span><span>Model</span></p>
+      <ol class="epic-plan">
         {% for s in plan.subtasks %}
-        <tr>
-          <td><input type="checkbox" name="keep_{{ s.key }}" value="1" checked aria-label="Keep {{ s.title }}"></td>
-          <td>
+        <li class="epic-row">
+          <input type="checkbox" name="keep_{{ s.key }}" value="1" checked aria-label="Keep {{ s.title }}" title="Keep this subtask in the plan">
+          <div class="epic-what">
             <details>
-              <summary>{{ s.title }} <span class="muted">· {{ s.size }}</span></summary>
+              <summary><span class="epic-key">{{ s.key }}</span> {{ s.title }}</summary>
               <pre class="prompt">{{ s.prompt }}</pre>
               {% if s.acceptance %}<p class="muted">Done when: {{ s.acceptance|join("; ") }}</p>{% endif %}
               {% if s.areas %}<p class="muted">Changes: {% for a in s.areas %}<code>{{ a }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
             </details>
-            {% if s.depends_on %}<p class="muted">After {{ s.depends_on|join(", ") }}{% if s.get("auto_deps") %} ({{ s.auto_deps|join(", ") }} because they change the same files){% endif %}</p>{% endif %}
-          </td>
-          <td>
+            <p class="epic-meta">
+              <span class="tag">Wave {{ s.wave or "–" }}</span>
+              <span class="tag" title="Size">{{ s.size }}</span>
+              {% if s.depends_on %}<span class="muted">after {{ s.depends_on|join(", ") }}{% if s.get("auto_deps") %} ({{ s.auto_deps|join(", ") }} because they change the same files){% endif %}</span>{% endif %}
+            </p>
+          </div>
+          <div class="epic-pick">
+            {% call task_choice("agent") %}
             <select name="agent_{{ s.key }}" aria-label="Agent for {{ s.title }}">
               <option value=""{% if not s.agent %} selected{% endif %}>Project's agent</option>
               {% for a in e.agents %}<option value="{{ a.id }}"{% if s.agent == a.name %} selected{% endif %}>{{ a.name }}</option>{% endfor %}
             </select>
-          </td>
-          <td>
+            {% endcall %}
+          </div>
+          <div class="epic-pick">
+            {% call task_choice("project") %}
             <select name="model_{{ s.key }}" aria-label="Model for {{ s.title }}">
               {% for m in e.models %}<option value="{{ m }}"{% if s.model == m %} selected{% endif %}>{{ m }}</option>{% endfor %}
             </select>
-            {% if s.model_reason %}<p class="muted">{{ s.model_reason }}</p>{% endif %}
-          </td>
-          <td>{{ s.wave or "–" }}</td>
-        </tr>
+            {% endcall %}
+          </div>
+          {% if s.model_reason %}<p class="epic-reason">{{ s.model_reason }}</p>{% endif %}
+        </li>
         {% endfor %}
-        </tbody>
-      </table>
+      </ol>
       <div class="epic-actions">
         <button class="btn primary" type="submit">Approve: create the subtasks</button>
       </div>
@@ -64,6 +70,21 @@
     </form>
   {% elif e.row.status == "approved" %}
     <p class="hint">Plan approved {{ time(e.row.decided_at) }}: the subtasks below go to their agents in order. The epic comes back to Review when they are all closed.</p>
+    {% set g = e.progress %}
+    {% if g and g.total %}
+    <p class="epic-counts">
+      <span class="tag">{{ g.closed }} of {{ g.total }} closed</span>
+      {% if g.working %}<span class="tag">{{ g.working }} in progress</span>{% endif %}
+      {% if g.waiting %}<span class="tag">{{ g.waiting|length }} waiting for you</span>{% endif %}
+    </p>
+    {% for w in g.waiting %}
+    <div class="epic-offer">
+      <span class="epic-offer-text"><strong>{{ w.ref }} {{ "is blocked" if w.status == "blocked" else "waits for your review" }}</strong>
+        <span>{{ w.title }}. The subtasks after it start once it is {{ "answered" if w.status == "blocked" else "accepted" }}.</span></span>
+      <a class="btn primary" href="/tasks/{{ w.id }}">{{ "Open" if w.status == "blocked" else "Review" }}</a>
+    </div>
+    {% endfor %}
+    {% endif %}
   {% else %}
     <p class="hint">The last plan was {{ e.row.status }}.</p>
     {% if not d.active %}

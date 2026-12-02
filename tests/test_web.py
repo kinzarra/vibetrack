@@ -248,6 +248,33 @@ def test_finished_run_page_does_not_poll(client, conn, data):
     assert f"/partials/runs/{data['run']}/head" in page and f"/partials/runs/{data['run']}/log" in page
 
 
+def test_feed_entries_have_copy_buttons_and_keep_their_fold(client, conn, data):
+    long = "Answer with <b>markup</b> " + "word " * 200
+    conn.execute("UPDATE runs SET summary = ? WHERE id = ?", (long, data["run"]))
+    page = client.get(f"/tasks/{data['recurring']}").text
+    feed = page.split('id="feed"', 1)[1]
+    # the button copies the answer as written, escaped inside the attribute
+    assert 'data-copy="Answer with &lt;b&gt;markup&lt;/b&gt; word' in feed
+    # the poll redraws the feed; the fold is keyed so the script can reopen it
+    assert f'<details data-fold="feed-run-{data["run"]}">' in feed
+    notes = client.get(f"/tasks/{data['once']}").text.split('id="feed"', 1)[1]
+    assert 'data-copy="on it"' in notes
+
+
+def test_run_log_steps_have_copy_buttons_and_keyed_folds(client, data):
+    page = client.get(f"/runs/{data['run']}").text
+    log = page.split('id="run-log"', 1)[1]
+    assert 'class="btn sm copy ghost h-copy" data-copy="all good"' in log
+    assert 'data-copy="npm outdated --json"' in log and 'data-copy="File does not exist."' in log
+    assert f'data-fold="log-{data["run"]}-3"' in log and f'data-fold="log-{data["run"]}-5" open' in log
+
+
+def test_polls_keep_open_folds_and_selections():
+    script = (Path(__file__).parent.parent / "src" / "vibetrack" / "web" / "static" / "app.js").read_text()
+    assert "details[data-fold]" in script and "detail.serverResponse = page.innerHTML" in script
+    assert "selection.isCollapsed" in script and "shouldSwap = false" in script
+
+
 def test_scheduler_indicator(client, conn):
     page = client.get("/recurring").text
     assert "Scheduler stopped" in page and "Scheduler is not running" in page
@@ -373,6 +400,32 @@ def test_task_board_dialog_creates_in_the_selected_lane(client, conn, token, dat
     response = client.get("/tasks/new?kind=once&status=in_progress&project=SITE")
     assert '<span class="page-h1-text">New active task</span>' in response.text
     assert 'name="start_active" value="1"' in response.text
+
+
+def test_task_lookup_suggests_tasks_of_the_project(client, conn, data):
+    project = conn.execute("SELECT project_id FROM tasks WHERE id = ?", (data["once"],)).fetchone()[0]
+    other = store.create_task(conn, project, "Write the 100% report", "go")
+    store.create_task(conn, project, "Old chore", "go", status="done")
+
+    def lookup(**params):
+        return client.get("/partials/task-lookup", params={"project_id": project, **params}).text
+
+    page = lookup()
+    assert 'data-ref="SITE-' in page and "Fix the footer" in page and "Write the 100% report" in page
+    assert "Fix the footer" in lookup(q="footer") and "Write the" not in lookup(q="footer")
+    ref = conn.execute("SELECT 'SITE-' || number FROM tasks WHERE id = ?", (other,)).fetchone()[0]
+    assert f'data-ref="{ref}"' in lookup(q=ref.lower())
+    assert "Write the" in lookup(q="100%") and "Fix the footer" not in lookup(q="100%")
+    assert "Old chore" in lookup() and "Old chore" not in lookup(open_only=1)
+    assert "Write the" not in lookup(exclude=other)
+    assert "No task matches" in lookup(q="zzz")
+    assert "No tasks" in client.get("/partials/task-lookup").text
+
+
+def test_task_form_offers_the_lookup_and_a_styled_epic_option(client, data):
+    page = client.get("/tasks/new?kind=once&project=SITE").text
+    assert page.count("data-task-lookup") == 2 and 'name="parent"' in page and 'name="depends_on"' in page
+    assert 'class="guide-opt"' in page and 'name="is_epic"' in page
 
 
 def no_agents(conn):
@@ -629,6 +682,7 @@ def test_get_never_changes_data(client, conn, data):
         f"/tasks/{data['recurring']}", f"/tasks/{data['once']}", f"/runs/{data['run']}",
         f"/tasks/{data['recurring']}/run", f"/tasks/{data['once']}/delete", f"/projects/{data['project']}/delete",
         f"/partials/tasks/{data['once']}/feed", "/partials/key-hint?name=Site", f"/partials/repo-field?project_id={data['project']}",
+        f"/partials/task-lookup?project_id={data['project']}&q=fix",
     ]
     for url in urls:
         client.get(url)
@@ -1284,7 +1338,9 @@ def test_the_subtasks_list_follows_new_subtasks(client, conn, data):
 
 def test_priority_and_due_date_share_the_editor_controls_style(client, data):
     css = (Path(__file__).parent.parent / "src" / "vibetrack" / "web" / "static" / "app.css").read_text()
-    assert '.plan-fields :is(select, input[type="date"])' in css
+    # the two are .task-choice controls like Project and Assignee; a rule that resets
+    # `appearance` on them would bring back the browser's own menu
+    assert '.plan-fields :is(select' not in css and '.field.bad .task-choice :is(select, input[type="date"])' in css
     form = client.get("/tasks/new?kind=once").text
     assert 'class="field-row plan-fields"' in form and 'name="due" type="date"' in form
 

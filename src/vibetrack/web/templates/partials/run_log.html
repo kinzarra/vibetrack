@@ -1,8 +1,9 @@
+{% from "macros.html" import copy with context %}
 {% set run = r.run %}
 <div id="run-log" class="run-body"{% if r.active %} hx-get="/partials/runs/{{ run.id }}/log?v={{ v }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
   {% if run.summary or run.error %}
   <section aria-labelledby="h-result">
-    <h2 id="h-result">{{ "Result" if run.summary else "Error" }}</h2>
+    <h2 id="h-result">{{ "Result" if run.summary else "Error" }}{{ copy(run.summary or run.error, kind="ghost h-copy") }}</h2>
     {% if run.summary %}
     <div class="result-card{{ ' is-blocked' if (run|run_state) == 'blocked' }}"><div class="out md">{{ run.summary|markdown }}</div></div>
     {% endif %}
@@ -30,18 +31,19 @@
       {% if e.kind == "text" %}
       <li class="step step-text">
         <span class="step-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" focusable="false"><path d="M8 1.2l1.5 4.1a2 2 0 0 0 1.2 1.2L14.8 8l-4.1 1.5a2 2 0 0 0-1.2 1.2L8 14.8l-1.5-4.1a2 2 0 0 0-1.2-1.2L1.2 8l4.1-1.5a2 2 0 0 0 1.2-1.2z"/></svg></span>
-        <div class="step-body md">{{ e.text|without_verdict|markdown }}</div>
+        <div class="step-body md">{{ copy(e.text|without_verdict, kind="ghost step-copy") }}{{ e.text|without_verdict|markdown }}</div>
       </li>
       {% elif e.kind == "tool" %}
       <li class="step step-tool">
         <span class="step-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="m3 5 3 3-3 3M8.5 11.5h4.5"/></svg></span>
-        <div class="step-body"><span class="tool-name">{{ e.name }}</span>{% if e.input %}<code class="tool-input">{{ e.input }}</code>{% endif %}</div>
+        <div class="step-body"><span class="tool-name">{{ e.name }}</span>{% if e.input %}<code class="tool-input">{{ e.input }}</code>{{ copy(e.input, kind="ghost step-copy") }}{% endif %}</div>
       </li>
       {% elif e.kind == "tool_result" %}
       <li class="step step-out{{ ' err' if e.is_error }}">
         <span class="step-mark" aria-hidden="true"></span>
-        <details class="step-body"{% if e.is_error %} open{% endif %}>
+        <details class="step-body" data-fold="log-{{ run.id }}-{{ loop.index }}"{% if e.is_error %} open{% endif %}>
           <summary>{{ "Error output" if e.is_error else "Output" }}<span class="muted"> · {{ (((e.text or "")|length) ~ " chars") if e.text else "no text" }}</span></summary>
+          {% if e.text %}{{ copy(e.text, kind="ghost step-copy") }}{% endif %}
           <pre>{{ e.text or "(empty)" }}</pre>
         </details>
       </li>
@@ -54,7 +56,7 @@
         </div>
       </li>
       {% else %}
-      <li class="step step-raw"><span class="step-mark" aria-hidden="true"></span><pre class="step-body">{{ e.text }}</pre></li>
+      <li class="step step-raw"><span class="step-mark" aria-hidden="true"></span><div class="step-body">{{ copy(e.text, kind="ghost step-copy") }}<pre>{{ e.text }}</pre></div></li>
       {% endif %}
     {% else %}
       <li class="log-empty">{{ "Nothing logged yet." if r.active else "The log has no readable events." }}</li>

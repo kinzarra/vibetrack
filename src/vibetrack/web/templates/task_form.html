@@ -76,8 +76,16 @@
       </div>
       {% endif %}
 
-      {% with selected=form.repo_id %}{% include "partials/repo_field.html" %}{% endwith %}
+      {% with selected=form.repo_id, only=form.get("repo_only", "") %}{% include "partials/repo_field.html" %}{% endwith %}
       {{ field_error("repo_id") }}
+
+      {% if not recurring and not (task and task.parent_id) %}
+      {% with chosen=form.get("delivery", ""), oob=False %}{% include "partials/delivery_field.html" %}{% endwith %}
+      {% endif %}
+
+      {% if not recurring and not (task and task.parent_id) %}
+      {% with chosen=form.get("delivery", ""), oob=False %}{% include "partials/delivery_field.html" %}{% endwith %}
+      {% endif %}
 
       {% if not recurring %}
       <div class="field-row plan-fields">
@@ -102,20 +110,31 @@
       </div>
       <div class="field narrow{{ ' bad' if errors.get('parent_id') }}">
         <label for="f-parent">Parent task</label>
-        <input id="f-parent" name="parent" value="{{ form.get('parent') or '' }}" class="mono" placeholder="LAND-12" autocomplete="off"{{ aria("parent_id") }}>
-        <p class="hint">Makes this a subtask. The parent is in the same project.</p>
+        <div class="lookup">
+          <input id="f-parent" name="parent" value="{{ form.get('parent') or '' }}" class="mono" placeholder="Type a number or a title" autocomplete="off"
+                 data-task-lookup{% if task %} data-exclude="{{ task.id }}"{% endif %} role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="lookup-parent"{{ aria("parent_id") }}>
+          <div class="lookup-list" id="lookup-parent" role="listbox" aria-label="Matching tasks" hidden></div>
+        </div>
+        <p class="hint">Makes this a subtask. Pick one from the list or type its id, like LAND-12. The parent is in the same project.</p>
         {{ field_error("parent_id") }}
       </div>
       {% if not task %}
       <div class="field narrow{{ ' bad' if errors.get('depends_on') }}">
         <label for="f-deps">Depends on</label>
-        <input id="f-deps" name="depends_on" value="{{ form.get('depends_on') or '' }}" class="mono" placeholder="LAND-3, LAND-4" autocomplete="off"{{ aria("depends_on") }}>
-        <p class="hint">Agents start it only once these tasks are closed. Change them later on the task page.</p>
+        <div class="lookup">
+          <input id="f-deps" name="depends_on" value="{{ form.get('depends_on') or '' }}" class="mono" placeholder="Type a number or a title" autocomplete="off"
+                 data-task-lookup data-multiple data-open-only role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="lookup-deps"{{ aria("depends_on") }}>
+          <div class="lookup-list" id="lookup-deps" role="listbox" aria-label="Matching tasks" hidden></div>
+        </div>
+        <p class="hint">Pick tasks from the list or type ids like LAND-3, LAND-4. Agents start it only once these tasks are closed. Change them later on the task page.</p>
         {{ field_error("depends_on") }}
       </div>
       <div class="field">
-        <label class="check"><input type="checkbox" name="is_epic" value="1"{% if form.get('is_epic') == '1' %} checked{% endif %}> Epic: a Product Owner plans it into subtasks for the team</label>
-        <p class="hint">For big work. The Product Owner agent (an agent named or titled "Product Owner", else this task's agent) reads the project and proposes subtasks with an agent and a model each; you approve the plan before anything is built.</p>
+        <label class="guide-opt">
+          <input type="checkbox" name="is_epic" value="1"{% if form.get('is_epic') == '1' %} checked{% endif %}>
+          <span><strong>Epic: a Product Owner plans it into subtasks for the team</strong>
+          <small>For big work. The Product Owner agent (an agent named or titled "Product Owner", else this task's agent) reads the project and proposes subtasks with an agent and a model each; you approve the plan before anything is built.</small></span>
+        </label>
       </div>
       {% endif %}
       {% endif %}

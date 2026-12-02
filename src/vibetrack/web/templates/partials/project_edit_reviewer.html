@@ -1,14 +1,20 @@
-<section id="project-edit-reviewer" class="project-panel" aria-labelledby="project-reviewer-title">
-  <h2 id="project-reviewer-title">Reviewer</h2>
+<section id="project-edit-reviewer" class="project-panel project-recipient" aria-labelledby="project-reviewer-title">
   <form method="post" action="/projects/{{ p.id }}/reviewer" hx-post="/projects/{{ p.id }}/reviewer"
-        hx-target="#project-edit-reviewer" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
+        hx-target="#project-edit-reviewer" hx-swap="outerHTML" hx-disabled-elt="find button" class="recipient-form">
     <input type="hidden" name="_token" value="{{ token }}">
     <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
-    <label for="project-reviewer">Who reviews this project's tasks <span>(a task can pick another; an agent reviews in a run of its own)</span></label>
-    <div class="project-field-row">
-      {% with select_id="project-reviewer", agents=c.agents, people=c.people, agent_actor=c.agent_actor, selected=(c.reviewer.id if c.reviewer else ""), default_label="The owner of the board" %}{% include "partials/reviewer_select.html" %}{% endwith %}
-      <button class="btn primary" type="submit">Save reviewer</button>
+    <div class="recipient-description">
+      <h2 id="project-reviewer-title">Reviewer</h2>
+      <label for="project-reviewer">Default reviewer for project tasks</label>
     </div>
+    <div class="recipient-controls">
+      {% with select_id="project-reviewer", agents=c.agents, people=c.people, agent_actor=c.agent_actor, selected=(c.reviewer.id if c.reviewer else ""), default_label="The owner of the board" %}{% include "partials/reviewer_select.html" %}{% endwith %}
+      <button class="btn" type="submit" aria-label="Save reviewer">Save</button>
+    </div>
+    <details class="project-setting-help">
+      <summary>How reviews work</summary>
+      <p>Each task can have a different reviewer. An agent reviews the task in a separate run.</p>
+    </details>
   </form>
   <div id="project-reviewer-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
 </section>

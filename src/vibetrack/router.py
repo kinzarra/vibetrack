@@ -26,21 +26,24 @@ LADDER = ("haiku", "sonnet", "opus")
 DEFAULT = "sonnet"
 WINDOW_SEC = 24 * 3600
 
+# Tasks are also written in Russian. The escaped words in the three patterns below are the Russian for the
+# English ones beside them (migration, schema, security, architecture; documentation, typo, translation; code,
+# function, test, bug, template, component).
 RISKY = re.compile(
     r"\b(migrat\w*|schema|database|sqlite|postgres|security|secur\w*|auth\w*|permission\w*|"
     r"concurren\w*|race condition|deadlock|lock(ing|s)?|architect\w*|refactor\w*|redesign|"
-    r"миграц\w*|схем\w*|баз\w* данных|безопасн\w*|авториз\w*|прав\w* доступа|"
-    r"архитектур\w*|рефактор\w*|гонк\w*|блокировк\w*)\b",
+    r"\u043c\u0438\u0433\u0440\u0430\u0446\w*|\u0441\u0445\u0435\u043c\w*|\u0431\u0430\u0437\w* \u0434\u0430\u043d\u043d\u044b\u0445|\u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\w*|\u0430\u0432\u0442\u043e\u0440\u0438\u0437\w*|\u043f\u0440\u0430\u0432\w* \u0434\u043e\u0441\u0442\u0443\u043f\u0430|"
+    r"\u0430\u0440\u0445\u0438\u0442\u0435\u043a\u0442\u0443\u0440\w*|\u0440\u0435\u0444\u0430\u043a\u0442\u043e\u0440\w*|\u0433\u043e\u043d\u043a\w*|\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u043a\w*)\b",
     re.IGNORECASE,
 )
 TEXT_ONLY = re.compile(
     r"\b(readme|docs?|documentation|changelog|release notes|typo\w*|copy ?writ\w*|wording|"
-    r"translat\w*|spelling|документац\w*|опечатк\w*|перевод\w*|текст\w*|формулировк\w*)\b",
+    r"translat\w*|spelling|\u0434\u043e\u043a\u0443\u043c\u0435\u043d\u0442\u0430\u0446\w*|\u043e\u043f\u0435\u0447\u0430\u0442\u043a\w*|\u043f\u0435\u0440\u0435\u0432\u043e\u0434\w*|\u0442\u0435\u043a\u0441\u0442\w*|\u0444\u043e\u0440\u043c\u0443\u043b\u0438\u0440\u043e\u0432\u043a\w*)\b",
     re.IGNORECASE,
 )
 CODE_HINT = re.compile(
     r"\b(code|function|endpoint|api|test\w*|bug|css|html|template|component|query|"
-    r"код\w*|функци\w*|тест\w*|баг\w*|верстк\w*|вёрстк\w*|шаблон\w*|компонент\w*)\b",
+    r"\u043a\u043e\u0434\w*|\u0444\u0443\u043d\u043a\u0446\u0438\w*|\u0442\u0435\u0441\u0442\w*|\u0431\u0430\u0433\w*|\u0432\u0435\u0440\u0441\u0442\u043a\w*|\u0432\u0451\u0440\u0441\u0442\u043a\w*|\u0448\u0430\u0431\u043b\u043e\u043d\w*|\u043a\u043e\u043c\u043f\u043e\u043d\u0435\u043d\u0442\w*)\b",
     re.IGNORECASE,
 )
 LONG_PROMPT = 6000

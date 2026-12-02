@@ -185,7 +185,8 @@ def test_the_owner_database_upgrades_with_every_row_and_reference(tmp_path):
     assert sorted(set(keys) - set(later_keys)) == old_tasks[1]
     assert sorted(set(indexes) - set(later_indexes)) == old_tasks[2]
     assert [c[1] for c in columns[len(old_tasks[0]):]] == [
-        "closed_at", "parent_id", "priority", "due_at", "number", "assignee_id", "is_epic", "reviewer_id", "blocked_reason"]
+        "closed_at", "parent_id", "priority", "due_at", "number", "assignee_id", "is_epic", "reviewer_id", "blocked_reason", "repo_only",
+        "delivery"]
     assert sorted((k[0], k[2], k[4]) for k in later_keys) == [("actors", "id", "SET NULL"), ("actors", "id", "SET NULL"), ("tasks", "id", "SET NULL")]
     sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'tasks'").fetchone()[0]
     assert "'review'" in sql and "tasks_new" not in sql

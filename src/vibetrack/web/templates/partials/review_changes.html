@@ -57,7 +57,8 @@
     <form class="inline" method="post" action="/tasks/{{ t.id }}/accept" hx-post="/tasks/{{ t.id }}/accept"
           hx-confirm="Accept these changes? They join the merge queue: the daemon brings the latest main into the branch, settles conflicts with the agent, runs the project's check and merges. You do not merge anything yourself.">
       <input type="hidden" name="_token" value="{{ token }}">
-      <button class="btn primary" type="submit">Accept (merge)</button>
+      {% set via_pr = d.pull_request and d.pull_request.stage not in ("merged", "closed") %}
+      <button class="btn{{ '' if via_pr else ' primary' }}" type="submit"{% if via_pr %} title="Merge this branch into your own working copy instead of the {{ d.pull_request.kind }}"{% endif %}>{{ "Merge locally instead" if via_pr else "Accept (merge)" }}</button>
     </form>
     <form class="inline" method="post" action="/tasks/{{ t.id }}/discard" hx-post="/tasks/{{ t.id }}/discard"
           hx-confirm="Discard the agent's changes? The worktree and the branch {{ ch.branch }} are deleted for good. Your working copy is not touched, and the task stays in Review.">

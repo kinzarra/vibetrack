@@ -597,8 +597,7 @@ def test_a_database_at_the_previous_version_gets_the_source_column(tmp_path):
     old = sqlite3.connect(path, isolation_level=None)
     previous = len(db.MIGRATIONS) - 1
     for script in db.MIGRATIONS[:previous]:
-        for statement in db.split_statements(script):
-            old.execute(statement)
+        db.apply_migration(old, script)
     old.execute(f"PRAGMA user_version = {previous}")
     old.execute("INSERT INTO agents (name, created_at, updated_at) VALUES ('Old', 1, 1)")
     old.close()

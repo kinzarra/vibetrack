@@ -23,7 +23,7 @@
           <input type="hidden" name="_token" value="{{ token }}">
           <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
           <div class="attach project-logo-drop" data-attach data-attach-auto>
-            <input class="attach-input" type="file" name="files" id="project-logo-file" accept="image/png,image/jpeg,image/gif,image/webp">
+            <input class="attach-input" type="file" name="files" id="project-logo-file" accept="image/png,image/jpeg,image/gif,image/webp,image/svg+xml,.svg">
             <label class="attach-drop" for="project-logo-file">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M8 10.5V2.8M5 5.6 8 2.6l3 3M2.8 10v1.7c0 .9.7 1.6 1.6 1.6h7.2c.9 0 1.6-.7 1.6-1.6V10"/></svg>
               <span><strong>{{ "Replace the logo" if has_logo else "Upload a logo" }}</strong>: drop an image or <u>browse</u></span>
@@ -34,7 +34,7 @@
         </form>
       </div>
       <div class="project-logo-foot">
-        <p class="hint" id="project-logo-hint">PNG, JPG, GIF or WebP, up to 5 MB. Square images with some padding look best. Without a logo the project shows its first letter.</p>
+        <p class="hint" id="project-logo-hint">PNG, JPG, GIF, WebP or SVG, up to 5 MB. Square images with some padding look best. Without a logo the project shows its first letter.</p>
         {% if has_logo %}
         <form method="post" action="/projects/{{ p.id }}/logo/delete" hx-post="/projects/{{ p.id }}/logo/delete" hx-disabled-elt="find button">
           <input type="hidden" name="_token" value="{{ token }}">

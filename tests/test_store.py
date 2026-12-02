@@ -1143,7 +1143,7 @@ def old_database_with_runs(tmp_path, monkeypatch):
 
 
 def test_blocked_runs_waiting_in_review_move_to_blocked_and_nothing_else_changes(tmp_path, monkeypatch):
-    every = db.MIGRATIONS
+    every = db.MIGRATIONS[:BLOCKED + 1]  # up to the Blocked migration (later ones come after)
     path, ids = old_database_with_runs(tmp_path, monkeypatch)
     monkeypatch.setattr(db, "MIGRATIONS", every)
     before = sqlite3.connect(path)
@@ -1295,7 +1295,7 @@ def dump(path):
 
 
 def test_the_blocked_migration_can_run_again_and_changes_nothing(tmp_path, monkeypatch):
-    every = db.MIGRATIONS
+    every = db.MIGRATIONS[:BLOCKED + 1]  # up to the Blocked migration (later ones come after)
     path, ids = old_database_with_runs(tmp_path, monkeypatch)
     monkeypatch.setattr(db, "MIGRATIONS", every)
     db.connect(path).close()  # the real upgrade
@@ -1318,7 +1318,7 @@ def test_the_blocked_migration_can_run_again_and_changes_nothing(tmp_path, monke
 def test_the_blocked_migration_on_a_database_that_already_has_the_changes(tmp_path, monkeypatch):
     """The live database case: the columns and the CHECK are there (added by an earlier copy of
     this code), `user_version` is not. Tasks that look blocked are left alone: the move ran then."""
-    every = db.MIGRATIONS
+    every = db.MIGRATIONS[:BLOCKED + 1]  # up to the Blocked migration (later ones come after)
     path, ids = old_database_with_runs(tmp_path, monkeypatch)
     prepared = sqlite3.connect(path, isolation_level=None)
     prepared.row_factory = sqlite3.Row
@@ -1340,7 +1340,7 @@ def test_the_blocked_migration_on_a_database_that_already_has_the_changes(tmp_pa
 
 
 def test_the_blocked_migration_finishes_a_database_that_has_only_part_of_it(tmp_path, monkeypatch):
-    every = db.MIGRATIONS
+    every = db.MIGRATIONS[:BLOCKED + 1]  # up to the Blocked migration (later ones come after)
     path, ids = old_database_with_runs(tmp_path, monkeypatch)
     part = sqlite3.connect(path, isolation_level=None)
     # only the escalation columns were added; tasks has neither the column nor the status
@@ -1358,8 +1358,8 @@ def test_the_blocked_migration_finishes_a_database_that_has_only_part_of_it(tmp_
     conn.close()
 
 
-def test_the_blocked_migration_is_the_last_one_and_is_hashed_like_the_others(conn):
-    assert isinstance(db.MIGRATIONS[-1], db.Procedure) and "blocked_reason" in db.MIGRATIONS[-1]
+def test_the_blocked_migration_is_hashed_like_the_others(conn):
+    assert isinstance(db.MIGRATIONS[BLOCKED], db.Procedure)
     assert db.schema_drift(conn) == [] and len(db.stored_hashes(conn)) == len(db.MIGRATIONS)
 
 
@@ -1367,7 +1367,7 @@ def test_the_blocked_rebuild_keeps_every_column_index_and_trigger_made_before_it
     """`tasks` is rebuilt from its own definition, so what migrations before this
     one added (epics' `is_epic`, reviews' `reviewer_id`, any index or trigger)
     survives with its values."""
-    every = db.MIGRATIONS
+    every = db.MIGRATIONS[:BLOCKED + 1]  # up to the Blocked migration (later ones come after)
     path, ids = old_database_with_runs(tmp_path, monkeypatch)
     old = sqlite3.connect(path, isolation_level=None)
     old.execute("UPDATE tasks SET is_epic = 1 WHERE id = ?", (ids["stuck"],))

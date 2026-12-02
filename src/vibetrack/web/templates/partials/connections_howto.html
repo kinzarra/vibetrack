@@ -1,0 +1,10 @@
+{# How to get a token with the fewest rights, for the chosen provider (connections.HOWTO). #}
+{% set h = howto[kind] %}
+<div id="connections-howto" class="conn-howto">
+  <h3>{{ h.title }}</h3>
+  <ol class="conn-steps">
+    {% for step in h.steps %}<li>{{ step }}</li>{% endfor %}
+  </ol>
+  <p><a class="btn primary sm" href="{{ token_page(kind, host|default("")) }}" target="_blank" rel="noopener noreferrer">Open the token page, rights already chosen</a></p>
+  <p class="hint">{{ h.note }}</p>
+</div>

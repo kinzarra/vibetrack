@@ -1,0 +1,59 @@
+{# The task's pull (or merge) request: where it is, what to do next. `pr` is delivery.for_task (None when there is none), `way` delivery.way, `t` the task. The slot polls itself while the request is live, or while one is still to come; app.js and htmx leave it alone when nothing changed. #}
+{% set done = pr and pr.stage in ("merged", "closed") %}
+{% set expected = not pr and way.way == "pr" and t.status in ("todo", "in_progress", "blocked", "review") %}
+<div id="pull-request" class="pr-slot"{% if (pr and not done) or expected %} hx-get="/partials/tasks/{{ t.id }}/pull-request?v={{ v }}" hx-trigger="every 8s" hx-swap="outerHTML" hx-sync="this:abort"{% endif %}>
+{% if pr %}
+{% set mark = "!" if pr.kind == "merge request" else "#" %}
+{% set name = pr.kind ~ ((" " ~ mark ~ pr.number) if pr.number else "") %}
+{% set linked = pr.url and pr.url.startswith(("https://", "http://")) %}
+{% set at = {"opening": 0, "checks_running": 1, "checks_failed": 1, "changes_requested": 2, "waiting_for_merge": 2, "merged": 4}.get(pr.stage, -1) %}
+{% set bad = pr.stage in ("checks_failed", "changes_requested", "failed") %}
+<section class="pr-block st-{{ pr.stage }}" aria-labelledby="h-pr">
+  <header class="pr-head">
+    <h2 id="h-pr"><span class="pr-mark" aria-hidden="true"></span>{{ pr.kind|capitalize }}</h2>
+    <span class="pr-status {{ 'is-bad' if bad else ('is-go' if pr.stage == 'waiting_for_merge' else ('is-done' if pr.stage == 'merged' else ('is-closed' if pr.stage == 'closed' else ''))) }}">{{ pr.label }}</span>
+    {% if linked and pr.stage != "waiting_for_merge" %}<a class="pr-link" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer">{{ name|capitalize }}<span class="sr"> (opens in a new tab)</span></a>{% endif %}
+  </header>
+  {% if pr.unit_task_id != t.id %}<p class="pr-note muted">This task's work goes into the {{ pr.kind }} of <a href="/tasks/{{ pr.unit_task_id }}">{{ pr.ref }}</a>{% if pr.title %}, {{ pr.title }}{% endif %}.</p>{% endif %}
+  {% if at >= 0 %}
+  <ol class="pr-steps" aria-label="Where the {{ pr.kind }} is">
+    {% for step in ("Opened", "Checks", "Your merge", "Merged") %}
+    <li class="{{ 'is-done' if loop.index0 < at }}{{ 'is-current' if loop.index0 == at }}{{ ' is-bad' if bad and loop.index0 == at }}"{% if loop.index0 == at %} aria-current="step"{% endif %}><span class="pr-step-dot" aria-hidden="true"></span>{{ step }}</li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  <p class="pr-text">
+    {%- if pr.stage == "collecting" %}Waiting for the other subtasks: the {{ pr.kind }} opens when all of them are in.
+    {%- elif pr.stage == "opening" %}VibeTrack is pushing the branch and opening the {{ pr.kind }}. This takes a moment.
+    {%- elif pr.stage == "checks_running" %}The host is running its checks. Nothing to do yet.
+    {%- elif pr.stage == "checks_failed" %}The checks failed.{% if pr.fixes < pr.max_fixes %} The agent is asked to fix them.{% else %} The agent has tried {{ pr.max_fixes }} times: look at the checks on the host, or reply to the agent below.{% endif %}
+    {%- elif pr.stage == "changes_requested" %}A reviewer asked for changes. The agent gets their comments.
+    {%- elif pr.stage == "waiting_for_merge" %}Checks passed. Review it and merge it there; VibeTrack sees the merge and closes this task.
+    {%- elif pr.stage == "merged" %}Merged{% if pr.merge_sha %} as <code>{{ pr.merge_sha[:7] }}</code>{% endif %}. The task is closed.
+    {%- elif pr.stage == "closed" %}Closed on the host without merging. The task stays in Review: reply to the agent, or merge it here.
+    {%- elif pr.stage == "failed" %}VibeTrack could not deliver this. Fix what the message says, then try again. Merging here still works.
+    {%- endif %}</p>
+  {% if pr.stage == "collecting" and pr.total %}
+  <p class="pr-progress"><progress class="subtasks-progress" max="{{ pr.total }}" value="{{ pr.landed }}" aria-label="Subtasks in">{{ pr.landed }} of {{ pr.total }}</progress> <span class="muted">{{ pr.landed }} of {{ pr.total }} subtasks in</span></p>
+  {% endif %}
+  {% if pr.fixes %}<p class="pr-note muted">Fix attempts: {{ pr.fixes }} of {{ pr.max_fixes }}.</p>{% endif %}
+  {% if pr.error %}<p class="pr-error" role="alert">{{ pr.error }}</p>{% endif %}
+  {% if pr.base_note %}<p class="pr-note">{{ pr.base_note }}</p>{% endif %}
+  {% if pr.can_retry or (pr.stage == "waiting_for_merge" and linked) %}
+  <div class="pr-actions">
+    {% if pr.stage == "waiting_for_merge" and linked %}
+    <a class="btn primary" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer">Open {{ name }}<span class="sr"> (opens in a new tab)</span></a>
+    {% endif %}
+    {% if pr.can_retry %}
+    <form class="inline" method="post" action="/pull-requests/{{ pr.id }}/retry" hx-post="/pull-requests/{{ pr.id }}/retry"
+          hx-target="#pull-request" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="next" value="/tasks/{{ t.id }}">
+      <button class="btn primary" type="submit">Retry</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+</div>

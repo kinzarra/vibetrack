@@ -1,0 +1,14 @@
+{% from "partials/task_choice.html" import task_choice %}
+{# The task form's "Result" choice: how this one task's work leaves VibeTrack. `project_way` is the project's setting, `chosen` the task's own ("" follows the project). Re-rendered, out of band, when the project changes (like repo_field.html). #}
+<div id="delivery-field" class="field narrow{{ ' bad' if errors.get('delivery') }}"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %}>
+  <label for="f-delivery">Result</label>
+  {% call task_choice("project") %}
+  <select id="f-delivery" name="delivery" aria-describedby="f-delivery-hint">
+    <option value=""{% if not chosen %} selected{% endif %}>As the project ({{ "pull request" if project_way == "pr" else "merge locally" }})</option>
+    <option value="pr"{% if chosen == "pr" %} selected{% endif %}>Pull request</option>
+    <option value="local"{% if chosen == "local" %} selected{% endif %}>Merge locally</option>
+  </select>
+  {% endcall %}
+  <p class="hint" id="f-delivery-hint">{% if project_way == "pr" %}This project opens a pull or merge request when the work is finished.{% else %}This project merges finished work here. Pick Pull request to open one for this task instead.{% endif %}</p>
+  {% if errors.get("delivery") %}<p class="err" id="e-delivery">{{ errors["delivery"] }}</p>{% endif %}
+</div>

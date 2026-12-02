@@ -24,7 +24,8 @@ TITLE_MAX = 200
 PROMPT_MAX = 8000
 SIZES = ("S", "M", "L")
 MODEL_CHOICES = ("auto", "haiku", "sonnet", "opus")
-PO_HINT = re.compile(r"product\s*owner|\bPO\b|продакт|владел", re.IGNORECASE)
+# the escaped words are Russian for "product" and "owner": tasks are also written in Russian
+PO_HINT = re.compile(r"product\s*owner|\bPO\b|\u043f\u0440\u043e\u0434\u0430\u043a\u0442|\u0432\u043b\u0430\u0434\u0435\u043b", re.IGNORECASE)
 # Read-only: the Product Owner looks, it does not change anything.
 PO_TOOLS = "Read,Glob,Grep,LS"
 PO_MODE = "default"  # Locked
@@ -298,7 +299,7 @@ def approve(conn, task_id: int, keep: list[str] | None = None, overrides: dict |
             body += f"\n\n(Part of the epic {store.ref_of(conn, task_id)}: {epic['title']})"
             created[item["key"]] = store.create_task(
                 conn, epic["project_id"], item["title"], body,
-                repo_id=epic["repo_id"], agent_id=agent_id,
+                repo_id=epic["repo_id"], repo_only=bool(epic["repo_only"]), agent_id=agent_id,
                 model=model,
                 parent_id=task_id, priority=epic["priority"], status="todo",
                 depends_on=[created[d] for d in item["depends_on"] if d in kept],
@@ -388,4 +389,16 @@ def view(conn, task) -> dict | None:
         plan["waves"] = len(waves)
     po = po_agent(conn, task)
     return {"row": row, "plan": plan, "po": po, "agents": agents.all_agents(conn),
-            "models": MODEL_CHOICES}
+            "models": MODEL_CHOICES, "progress": progress(conn, task["id"])}
+
+
+def progress(conn, epic_id: int) -> dict:
+    """Where the epic's subtasks stand, and which of them wait for the owner
+    (in Review or Blocked): nothing after those starts until they are answered."""
+    rows = conn.execute(
+        "SELECT t.id, t.title, t.status, p.key || '-' || t.number AS ref FROM tasks t "
+        "JOIN projects p ON p.id = t.project_id WHERE t.parent_id = ? ORDER BY t.id", (epic_id,)).fetchall()
+    return {"total": len(rows),
+            "closed": sum(1 for r in rows if r["status"] in ("done", "canceled")),
+            "working": sum(1 for r in rows if r["status"] == "in_progress"),
+            "waiting": [dict(r) for r in rows if r["status"] in ("review", "blocked")]}
