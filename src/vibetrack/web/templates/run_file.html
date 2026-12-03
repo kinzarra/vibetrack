@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head, tag with context %}
+{% block title %}{{ f.name if f else path }} · {{ r.ref }}{% endblock %}
+{% block kind %}detail{% endblock %}
+{% block content %}
+{% set t = r.task %}
+{% set back = ("/tasks/" ~ t.id, r.ref ~ " · " ~ t.title) %}
+{% set here = "/runs/" ~ r.run.id ~ "/files/" ~ ((f.path if f else path)|urlencode) %}
+{% set meta %}<span class="ref">{{ r.ref }}</span><span class="kind">File of run {{ r.run.id }}</span>{{ tag(r.repo.label if r.repo else none) }}{% endset %}
+{% call page_head(f.name if f else "File not found", none, "run", back, meta) %}
+  {% if f and f.kind == "markdown" %}
+  <a class="btn" href="{{ here }}{{ '' if source else '?view=source' }}">{{ "Show as a document" if source else "Show the source" }}</a>
+  {% endif %}
+  {% if f and f.text %}<button type="button" class="btn copy" data-copy="{{ f.text }}">Copy text</button>{% endif %}
+  <a class="btn" href="/tasks/{{ t.id }}">Open task</a>
+{% endcall %}
+<div class="task-view file-view">
+<div class="panel file-card">
+  {% if not f %}
+  <p class="rc-note warn">{{ problem }}</p>
+  {% else %}
+  {% set base = "/runs/" ~ r.run.id ~ "/files/" %}
+  <p class="file-where"><code class="file-crumbs"><a href="{{ base }}">{{ r.repo.label or "repository" if r.repo else "repository" }}</a>
+    {%- set ns = namespace(at="") -%}
+    {%- for part in (f.path.split("/") if f.path else []) -%}
+      {%- set ns.at = ns.at ~ ("/" if ns.at else "") ~ part -%}
+      <span class="muted">/</span>{% if loop.last %}{{ part }}{% else %}<a href="{{ base }}{{ ns.at|urlencode }}">{{ part }}</a>{% endif %}
+    {%- endfor %}</code><span class="muted">{% if f.kind == "folder" %}{{ f.size }} item{{ "" if f.size == 1 else "s" }}{% else %}{{ f.size|filesize }}{% endif %} · from {{ f.label }}</span></p>
+  {% set raw = "/runs/" ~ r.run.id ~ "/raw/" ~ (f.path|urlencode) %}
+  {% if f.kind == "folder" %}
+  <ul class="file-list">
+    {% for name, path, is_dir in f.entries %}
+    <li><a href="{{ base }}{{ path|urlencode }}"><span class="file-kind" aria-hidden="true">{{ "▸" if is_dir else "" }}</span>{{ name }}{{ "/" if is_dir }}</a></li>
+    {% endfor %}
+  </ul>
+  {% elif f.kind == "image" %}
+  <a class="file-media" href="{{ raw }}"><img src="{{ raw }}" alt="{{ f.name }}"></a>
+  {% elif f.kind == "video" %}
+  <video class="file-media" src="{{ raw }}" controls preload="metadata"></video>
+  {% elif f.kind == "audio" %}
+  <audio class="file-audio" src="{{ raw }}" controls preload="metadata"></audio>
+  {% elif f.kind == "binary" %}
+  <p class="rc-note">This is not a text file, so it cannot be shown here.</p>
+  {% elif f.kind == "markdown" and not source %}
+  <div class="file-doc md" tabindex="0">{{ f.text|markdown(files) }}</div>
+  {% else %}
+  <pre class="file-text" tabindex="0">{{ f.text }}</pre>
+  {% endif %}
+  {% if f.cut %}<p class="rc-note warn">The file is long: only its beginning is shown.</p>{% endif %}
+  {% endif %}
+</div>
+</div>
+{% endblock %}

@@ -25,7 +25,7 @@
   {% else %}
   <ul class="rc-stat">
     {% for f in c.files %}
-    <li><span class="rc-path">{{ f.path }}</span>{% if f.binary %}<span class="rc-bin">binary</span>{% else %}<span class="rc-nums"><span class="d-add-n">+{{ f.added }}</span> <span class="d-del-n">&minus;{{ f.deleted }}</span></span>{% endif %}</li>
+    <li><a class="rc-path" href="/runs/{{ ch.run.id }}/files/{{ f.path|urlencode }}" title="Open the file">{{ f.path }}</a>{% if f.binary %}<span class="rc-bin">binary</span>{% else %}<span class="rc-nums"><span class="d-add-n">+{{ f.added }}</span> <span class="d-del-n">&minus;{{ f.deleted }}</span></span>{% endif %}</li>
     {% endfor %}
     {% if ch.hidden %}<li class="rc-more">… and {{ ch.hidden }} more file{{ "" if ch.hidden == 1 else "s" }}</li>{% endif %}
   </ul>

@@ -23,7 +23,7 @@ RETRY_BACKOFF_SEC = 120
 # limit, so a scheduler that keeps crashing cannot restart the agent forever.
 MAX_CONTINUATIONS = 3
 KILL_GRACE_SEC = 10
-SUMMARY_LIMIT = 4000
+SUMMARY_LIMIT = 20000
 BLOCKED_NO_REASON = "The agent reported it is blocked and gave no reason. Open the run to see what it did."
 WORKTREES = paths.WORKTREES  # the data folder's sub-folder for run worktrees (paths.worktrees_dir)
 # How long `cancel_run` waits for the process that owns a run to record the end.

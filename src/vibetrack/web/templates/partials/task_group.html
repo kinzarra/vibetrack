@@ -113,7 +113,7 @@
     {% if item.get("blocked") %}
     {% set b = item.blocked %}
     <div class="card-blocked">
-      <p class="card-blocked-reason" title="{{ b.reason or '' }}"><span class="card-blocked-label">Blocked:</span> {{ (b.reason or "The agent gave no reason. Open the task to see what it did.")|truncate(160) }}</p>
+      <p class="card-blocked-reason" title="{{ (b.reason or '')|truncate(600) }}"><span class="card-blocked-label">Blocked:</span> {{ (b.reason or "The agent gave no reason. Open the task to see what it did.")|truncate(160) }}</p>
       {% if b.to %}<p class="card-blocked-to" title="Escalated to {{ b.to.name }}">Escalated to {% if b.face %}{{ face(b.face, "sm") }}{% endif %}<strong class="card-escalate-name">{{ b.to.name }}</strong></p>{% endif %}
     </div>
     {% endif %}

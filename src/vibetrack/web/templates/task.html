@@ -36,7 +36,7 @@
     {% if d.review %}{% include "partials/review_panel.html" %}{% elif d.blocked %}{% include "partials/blocked_panel.html" %}{% endif %}
     {% if d.epic %}{% include "partials/epic_panel.html" %}{% endif %}
     <section aria-labelledby="h-prompt">
-      <h2 id="h-prompt">Prompt</h2>
+      <h2 id="h-prompt">Prompt<button type="button" class="btn sm copy ghost h-copy" data-copy="{{ t.prompt }}">Copy text</button></h2>
       {% if d.prompt_long %}
       <div class="fold">
         <pre class="prompt">{{ t.prompt }}</pre>

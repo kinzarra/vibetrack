@@ -381,6 +381,28 @@ def test_a_persons_approve_with_a_note_keeps_the_note_when_the_work_is_queued(co
     assert store.get_task(conn, sub)["status"] == "done"
 
 
+def test_an_approved_subtask_says_it_is_merging_and_a_second_approve_changes_nothing(conn, repo, stub, client):  # noqa: F811
+    project = pr_project(conn, repo)
+    epic = make_epic(conn, project)
+    sub = run_sub(conn, epic, project, "Part one")
+    before = client.get(f"/tasks/{sub}").text
+    assert 'value="approve"' in before and "Approved: merging" not in before
+    with pytest.raises(store.Queued):
+        store.submit_review(conn, sub, "approve")
+    page = client.get(f"/tasks/{sub}").text
+    # the page no longer offers Approve: it says the work is being merged
+    assert "Approved: merging" in page and "nothing more to press" in page
+    assert 'value="approve"' not in page and "Approved: its changes are being merged" in page
+    # a second press (an old page) records nothing and closes nothing
+    with pytest.raises(store.Queued) as said:
+        store.submit_review(conn, sub, "approve")
+    assert "in the merge queue already" in str(said.value)
+    assert conn.execute("SELECT COUNT(*) FROM reviews WHERE task_id = ?", (sub,)).fetchone()[0] == 1
+    assert store.get_task(conn, sub)["status"] == "review"
+    merge_all(conn)
+    assert store.get_task(conn, sub)["status"] == "done"
+
+
 def test_checking_out_the_runs_own_branch_does_not_make_its_work_landed(conn, env, repo, stub):  # noqa: F811
     project = store.create_project(conn, "Site", "SITE", [str(repo)])
     task, _ = run_task(conn, project)

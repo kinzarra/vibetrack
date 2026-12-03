@@ -13,7 +13,7 @@ from markupsafe import Markup
 
 from vibetrack import (
     access, actors, agents, attachments, connections, db, delivery, folders, guide, mergequeue, paths, plans, repolock, reviews,
-    prhost, runchanges, runner,
+    prhost, runchanges, runfiles, runner,
     queries, store, taskqueue, trust, usage,
 )
 from vibetrack.web import markdown
@@ -265,6 +265,7 @@ FILTERS = {
     "tag_class": tag_class,
     "run_state": run_state,
     "markdown": markdown.render,
+    "filesize": attachments.size_label,
     "abs_time": abs_time,
     "clock_time": clock_time,
     "rel_time": rel_time,
@@ -620,6 +621,8 @@ def task_detail(conn, task_id: int) -> dict | None:
     if detail["blocked"] is not None:
         detail["blocked"]["refused"] = refused_info(conn, detail)
     detail.update(task_plan(conn, row))
+    # its agent may not change files: who may take it over (Hand over, in the composer)
+    detail["handover"] = store.handover(conn, row)
     # the task's pull (or merge) request, see delivery.as_dict; None when it has none
     detail["pull_request"] = delivery.for_task(conn, task_id) if row["kind"] == "once" else None
     # which way its result goes and why ("pull request: project setting", ...), see delivery.way
@@ -742,6 +745,8 @@ def review(conn, detail: dict) -> dict | None:
     # a queued or running run is still at work in its worktree
     found["changes"] = None if detail["active"] else run_changes(conn, task["id"])
     found["merge"] = merge_state(conn, task["id"], found["changes"])
+    # Approve would be refused while the changes sit on the run's branch: the panel offers Accept there
+    found["must_accept"] = bool(found["changes"]) and runchanges.must_accept(conn, task["id"])
     return found
 
 
@@ -817,7 +822,8 @@ def feed(conn, task_id: int, limit: int = FEED_PAGE) -> dict:
     items += [{"type": "comment", "at": c["created_at"], "comment": c,
                "resume": resume_command(c["session_id"])} for c in comments]
     items.sort(key=lambda item: (item["at"] or 0, item["type"] == "run"), reverse=True)
-    return {"entries": items[:limit], "more": len(items) > limit, "limit": limit}
+    return {"entries": items[:limit], "more": len(items) > limit, "limit": limit,
+            "files": runfiles.linker(conn, task_id)}
 
 
 def review_entries(conn, task_id: int, limit: int) -> list[dict]:

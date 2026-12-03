@@ -50,7 +50,7 @@ def test_the_banner_shows_until_it_is_fixed(conn, tmp_path, monkeypatch):
     fake(tmp_path, monkeypatch, "echo '{\"loggedIn\": false}'")
     assert claudecheck.check(conn) == "signed_out" and claudecheck.due(conn) is False
     page = client.get("/tasks").text
-    assert "Claude Code is not signed in" in page and "Check again" in page and "/login" in page
+    assert "Claude Code is not signed in" in page and "Check again" in page and "claude auth login" in page
     monkeypatch.setattr(runner, "find_claude", lambda: None)
     response = client.post("/claude/check", data={"_token": client.app.state.token, "next": "/tasks"},
                            follow_redirects=False)

@@ -21,7 +21,7 @@
         </div>
         {% if text %}
         <div class="md-fold">
-          <div class="out md{{ ' err' if not r.summary }}{{ ' is-long' if text|length > 700 }}">{{ text|markdown }}</div>
+          <div class="out md{{ ' err' if not r.summary }}{{ ' is-long' if text|length > 700 }}">{{ text|markdown(feed.files) }}</div>
           {% if text|length > 700 %}<details data-fold="feed-run-{{ r.id }}"><summary><span class="more">Show all</span><span class="less">Show less</span></summary></details>{% endif %}
         </div>
         {% endif %}
@@ -40,7 +40,7 @@
           <span class="ev-when">{{ time(rv.created_at) }}</span>
           {% if rv.body %}{{ copy(rv.body, kind="ghost ev-copy") }}{% endif %}
         </div>
-        {% if rv.body %}<div class="body md">{{ rv.body|markdown }}</div>{% endif %}
+        {% if rv.body %}<div class="body md">{{ rv.body|markdown(feed.files) }}</div>{% endif %}
       </div>
     </li>
     {% else %}
@@ -60,7 +60,7 @@
           <span class="ev-when">{{ time(c.created_at) }}</span>
           {% if c.body %}{{ copy(c.body, kind="ghost ev-copy") }}{% endif %}
         </div>
-        <div class="body md">{{ c.body|markdown }}</div>
+        <div class="body md">{{ c.body|markdown(feed.files) }}</div>
         {% if item.resume %}
         <div class="cmd-row ev-resume"><code class="cmd" title="Resume the session that wrote this">{{ item.resume }}</code>{{ copy(item.resume) }}</div>
         {% endif %}

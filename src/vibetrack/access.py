@@ -37,6 +37,8 @@ PRESETS = (
     ("shell", "Shell", ("Bash",)),
     ("web", "Web", ("WebSearch", "WebFetch")),
 )
+# The tools that change files: the "Edit files" sticker.
+FILE_TOOLS = next(rules for key, _, rules in PRESETS if key == "files")
 CONNECTOR_NAME = re.compile(r"[A-Za-z0-9_-]{1,60}")
 OWN_SERVER = "vibetrack"
 
@@ -78,6 +80,17 @@ def split(allowed_tools: str | None, names: list[str] | None = None) -> tuple[se
             checked.add(key)
             rest = [t for t in rest if t not in rules]
     return checked, " ".join(rest)
+
+
+def can_change_files(mode: str | None, allowed_tools: str | None) -> bool:
+    """May a run with this mode and allow-list (as `agents.resolve` gives
+    them) change files? Auto and Edits only may. Locked (and an unknown mode,
+    which runs Locked: `cli_mode`) only with a file tool on the allow-list,
+    whole or narrowed (`Edit(docs/**)`). Allow rules in the repository's own
+    settings are not seen here."""
+    if (mode or DEFAULT_MODE) in ("auto", "acceptEdits"):
+        return True
+    return any(token.split("(", 1)[0] in FILE_TOOLS for token in tokens(allowed_tools))
 
 
 def join(keys, custom: str | None, names: list[str] | None = None) -> str:

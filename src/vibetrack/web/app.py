@@ -29,8 +29,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import vibetrack
 from vibetrack import (
-    about, access, actors, agents, attachments, claudecheck, connections, db, delivery, folders, guide, logos, mergequeue, paths, prhost,
-    queries, runchanges, session, spend, store, updates, users,
+    about, access, actors, agents, attachments, claudesetup, connections, db, delivery, folders, guide, logos, mergequeue, paths, prhost,
+    queries, runchanges, runfiles, session, spend, store, updates, users,
 )
 from vibetrack.web import dashboard, runlog, views
 
@@ -134,6 +134,7 @@ env = Environment(
 )
 env.filters.update(views.FILTERS)
 env.globals["VERSION"] = vibetrack.__version__
+env.globals["PROMPT_MAX"] = store.PROMPT_MAX
 
 
 def asset(name: str) -> str:
@@ -196,7 +197,7 @@ def page(request: Request, conn, name: str, status: int = 200, **ctx) -> HTMLRes
     sched = views.scheduler_state(conn)
     v_sched = digest(request, "partials/scheduler.html", sched=sched, oob=True)
     ctx.setdefault("about_update", about.has_update(conn))
-    ctx.setdefault("claude", claudecheck.notice(conn))
+    ctx.setdefault("claude", claudesetup.view(conn))
     upd = updates.banner(conn)
     v_update = digest(request, "partials/update_banner.html", upd=upd)
     return render(request, name, status=status, sched=sched, v_sched=v_sched, upd=upd, v_update=v_update, **ctx)
@@ -872,6 +873,46 @@ def pages_router():
             v_head=digest(request, "partials/run_head.html", r=detail),
             v_log=digest(request, "partials/run_log.html", r=detail, log=log),
         )
+
+    @router.get("/runs/{run_id}/files/{path:path}")
+    def run_file_page(request: Request, run_id: int, path: str, view: str = "", conn=Depends(get_conn)):
+        """A file of the run, shown in the dashboard: Markdown as a document,
+        text as text, a picture, a video or a sound in the page."""
+        detail = views.run_detail(conn, run_id)
+        if detail is None:
+            raise not_found()
+        found, problem = None, None
+        try:
+            found = runfiles.read(conn, detail["run"], path)
+        except runfiles.NotThere as exc:
+            problem = str(exc)
+        nav = "recurring" if detail["task"]["kind"] == "recurring" else "tasks"
+        return page(request, conn, "run_file.html", status=200 if found else 404, nav=nav, r=detail,
+                    f=found, problem=problem, path=path, source=view == "source",
+                    files=runfiles.linker(conn, detail["task"]["id"]))
+
+    @router.get("/runs/{run_id}/raw/{path:path}")
+    def run_file_raw(run_id: int, path: str, conn=Depends(get_conn)):
+        """The bytes of a picture, a video or a sound of the run, for the page
+        above. Nothing else is sent as it is: an HTML or SVG file written by
+        an agent can never run in the dashboard's origin."""
+        run = queries.run_view(conn, run_id)
+        if run is None:
+            raise not_found()
+        try:
+            local, data, mime = runfiles.raw(conn, run, path)
+        except runfiles.NotThere:
+            raise not_found() from None
+        if local is not None:
+            return FileResponse(local, media_type=mime)
+        return Response(data, media_type=mime)
+
+    @router.get("/partials/claude-banner")
+    def claude_banner(request: Request, next: str = "/", conn=Depends(get_conn)):
+        """The banner about Claude Code, polled while it is being installed or signed in."""
+        back_to = next if next.startswith("/") and not next.startswith(("//", "/\\")) else "/"
+        return render(request, "partials/claude_banner.html", claude=claudesetup.view(conn), claude_polled=True,
+                      next_path=back_to)
 
     @router.get("/partials/runs/{run_id}/head")
     def run_head(request: Request, run_id: int, conn=Depends(get_conn)):

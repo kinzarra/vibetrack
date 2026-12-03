@@ -126,7 +126,7 @@ def test_create_tasks_of_both_kinds(conn, project):
         ({"title": "   "}, "title"),
         ({"title": "x" * 201}, "title"),
         ({"prompt": " \n "}, "prompt"),
-        ({"prompt": "x" * 20001}, "prompt"),
+        ({"prompt": "x" * (store.PROMPT_MAX + 1)}, "prompt"),
         ({"schedule": "sometimes"}, "schedule"),
         ({"schedule": "every 10s"}, "schedule"),
         ({"timeout_sec": 59}, "timeout_sec"),
@@ -148,7 +148,7 @@ def test_create_task_rejects_bad_fields(conn, project, fields, field):
 
 
 def test_create_task_limits_are_inclusive(conn, project):
-    store.create_task(conn, project, "x" * 200, "p" * 20000, timeout_sec=60)
+    store.create_task(conn, project, "x" * 200, "p" * store.PROMPT_MAX, timeout_sec=60)
     store.create_task(conn, project, "t", "p", timeout_sec=14400, max_budget_usd=0.01)
 
 
@@ -1202,7 +1202,7 @@ def test_a_task_in_blocked_keeps_its_reason_until_it_moves_on(conn, project):
     assert task_row(conn, task_id)["blocked_reason"] is None
     store.set_status(conn, task_id, "blocked")  # by hand, with no reason
     assert task_row(conn, task_id)["blocked_reason"] is None
-    store.set_status(conn, task_id, "blocked", "x" * 5000)
+    store.set_status(conn, task_id, "blocked", "x" * (store.BLOCKED_REASON_MAX + 50))
     assert len(task_row(conn, task_id)["blocked_reason"]) == store.BLOCKED_REASON_MAX
     with pytest.raises(store.Invalid, match="cannot start Blocked"):
         store.create_task(conn, project, "new", "p", status="blocked")

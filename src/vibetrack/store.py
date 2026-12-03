@@ -14,7 +14,7 @@ from vibetrack import (
 )
 
 TITLE_MAX = 200
-PROMPT_MAX = 20000
+PROMPT_MAX = 100000
 NAME_MAX = 100
 COMMENT_MAX = 2000
 MESSAGE_MAX = 8000  # the notes a card moved back to In progress carries to its agent
@@ -30,7 +30,7 @@ KEY_RE = re.compile(r"[A-Z0-9]{2,8}")
 # Blocked: the agent (or a session) said it cannot go on; `blocked_reason` says why and
 # `actors.escalation` who has to hear about it.
 STATUSES = ("backlog", "todo", "in_progress", "blocked", "review", "done", "canceled")
-BLOCKED_REASON_MAX = 2000
+BLOCKED_REASON_MAX = 20000
 BUSY = "The agent is working; send when it finishes."
 # what the agent hears when the owner allows the actions its last run was refused
 ALLOWED_REPLY = ("I allowed the actions your last run was refused: they are in this project's trusted "
@@ -1412,6 +1412,11 @@ def submit_review(conn, task_id: int, verdict: str, body: str | None = None, *,
     verdict, text = check_verdict(verdict, body)
     if verdict == reviews.APPROVE and not run_id:
         person = review_actor(conn, get_task(conn, task_id), reviewer_id)  # checked before anything is queued
+        from vibetrack import mergequeue  # mergequeue builds on this module
+        if mergequeue.active_item(conn, task_id) is not None:
+            # approved a moment ago (a second press): the merge queue has it, nothing more to record
+            raise Queued(f"{ref_of(conn, task_id)} is in the merge queue already: it closes by itself "
+                         "once its changes are merged.")
         try:
             guard_done(conn, task_id, "done")  # a person approves: the task would close
         except Queued:
@@ -2088,6 +2093,90 @@ def set_task_assignee(conn, task_id: int, assignee_id=None, *, agent_id=None) ->
         assignee, agent = assignment(conn, task_id, task["project_id"], task["kind"], actor)
         conn.execute("UPDATE tasks SET assignee_id = ?, agent_id = ?, updated_at = ? WHERE id = ?",
                      (assignee, agent, db.now(), task_id))
+
+
+HANDOVER_STATUSES = ("blocked", "review")
+HANDOVER_MESSAGE = ("The task was handed to you because the previous agent may not change files. Apply the "
+                    "changes from its report above, check each against the current code first, run the "
+                    "project's checks and say what you did.")
+
+
+def epic_work_agents(conn, parent_id: int, task_id: int) -> list[int]:
+    """The agents of the finished runs on the epic `parent_id` and its other
+    subtasks, newest first, once each: who did the epic's work. Reviews and
+    plans are left out: they only read."""
+    rows = conn.execute(
+        "SELECT r.agent_id, max(r.finished_at) AS at FROM runs r JOIN tasks t ON t.id = r.task_id "
+        "WHERE (t.parent_id = ? OR t.id = ?) AND t.id != ? AND r.agent_id IS NOT NULL "
+        "AND r.finished_at IS NOT NULL AND r.trigger != 'review' AND r.purpose IS NULL "
+        "GROUP BY r.agent_id ORDER BY at DESC, r.agent_id", (parent_id, parent_id, task_id)).fetchall()
+    return [row["agent_id"] for row in rows]
+
+
+def handover(conn, task) -> dict | None:
+    """What the task page offers when the task waits for a person and its
+    agent may not change files (`agents.can_change_files`): `from`, that
+    agent; `to`, the agents that may (for this task), and `pick`, the one
+    chosen first: on a subtask the latest agent that worked on its epic and
+    may change files, else the project's agent, else the first. None when
+    there is nothing to offer: a recurring task, an epic (its replies go to
+    the Product Owner), a person's task, another status, a run going, an
+    agent that may change files, or no agent that may."""
+    if (task["kind"] != "once" or agents.field(task, "is_epic", 0) or task["status"] not in HANDOVER_STATUSES
+            or has_active_run(conn, task["id"])):
+        return None
+    current = agents.for_task(conn, task)
+    if current is None or agents.can_change_files(conn, task, current["id"]):
+        return None
+    able = [a for a in agents.all_agents(conn)
+            if a["id"] != current["id"] and agents.can_change_files(conn, task, a["id"])]
+    if not able:
+        return None
+    by_id = {a["id"]: a for a in able}
+    wanted = epic_work_agents(conn, task["parent_id"], task["id"]) if agents.field(task, "parent_id") else []
+    project = agents.for_project(conn, task["project_id"])
+    wanted.append(project["id"] if project is not None else None)
+    pick = next((by_id[i] for i in wanted if i in by_id), able[0])
+    return {"from": current, "to": able, "pick": pick}
+
+
+def hand_over(conn, task_id: int, to_actor, body: str | None, actor_id: int | None = None) -> int:
+    """Give a task its agent may not change files in to an agent that may,
+    and send it the reply (`body`, or `HANDOVER_MESSAGE` when empty) as
+    Answer the agent does: one transaction, so a refusal changes nothing.
+    `to_actor` is the new agent's actor id. A system note in the feed says
+    who handed the task to whom. Returns the run."""
+    text = (body or "").strip()
+    text = clean_comment(text) if text else HANDOVER_MESSAGE
+    with db.tx(conn):
+        task = get_task(conn, task_id)
+        offer = handover(conn, task)
+        if offer is None:
+            raise Invalid("This task cannot be handed over now: only a one-off task in Blocked or Review whose "
+                          "agent may not change files, with no run going, can.")
+        actor = check_assignee(conn, to_actor)
+        if actor is None:
+            raise Invalid("choose the agent to hand the task to", "handover_to")
+        if actor["kind"] != "agent":
+            raise Invalid(f"{actor['name']} is a person, not an agent: assign the task to them in the "
+                          "Assignee field instead.", "handover_to")
+        agent = actors.agent_of(conn, actor["id"])
+        if agent is None:
+            raise Invalid("this agent does not exist", "handover_to")
+        if agent["id"] not in {a["id"] for a in offer["to"]}:
+            raise Invalid(f"{agent['name']} may not change files in this task either: its access settings "
+                          "(or the task's) are Locked without Edit files. Choose another agent, or allow Edit "
+                          "files on the agent's page (Agents) or in Edit task.", "handover_to")
+        assignee, agent_id = assignment(conn, task_id, task["project_id"], task["kind"], actor)
+        conn.execute("UPDATE tasks SET assignee_id = ?, agent_id = ?, updated_at = ? WHERE id = ?",
+                     (assignee, agent_id, db.now(), task_id))
+        before = offer["from"]["name"]
+        conn.execute(
+            "INSERT INTO comments (task_id, actor_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            (task_id, actors.system_id(conn), actors.SYSTEM_NAME,
+             f"Handed over from {before} to {agent['name']}: {before} may not change files.", db.now()),
+        )
+        return reply_to_agent(conn, get_task(conn, task_id), text, actor_id)
 
 
 # ----------------------------------------------------------------- people
