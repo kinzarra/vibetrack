@@ -2,9 +2,11 @@
 
 The text is model output or free user input, so it is never trusted: every
 character is HTML-escaped first, and only a fixed set of tags is added on top
-(paragraphs, lists, headings, bold, italic, code, http(s) links and bare
-http(s) addresses). Nothing from the input can become a tag or an attribute
-other than a checked link target.
+(paragraphs, lists, headings, tables, bold, italic, code, http(s) links and
+bare http(s) addresses). Nothing from the input can become a tag or an
+attribute other than a checked link target. A code span that names a file of
+the task's run becomes a link to it when the caller passes `files`
+(runfiles.linker): the address it gives is escaped here.
 
 Every pattern runs in linear time (no part of a match can scan past the
 character that would start the next attempt), and very long text is shown as
@@ -21,6 +23,9 @@ HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 BULLET = re.compile(r"^\s*[-*+]\s+(.*)$")
 NUMBERED = re.compile(r"^\s*\d{1,3}[.)]\s+(.*)$")
 RULE = re.compile(r"^\s*([-*_])\s*(\1\s*){2,}$")
+# The line under a table's head: cells of dashes, with colons for alignment.
+TABLE_RULE = re.compile(r"^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?$")  # matched against a stripped line
+TABLE_COLUMNS = 30
 
 # Above this many characters the text is shown as is, without formatting.
 PLAIN_LIMIT = 40000
@@ -60,17 +65,24 @@ def autolink(match: re.Match[str]) -> str:
     return f'<a href="{url}" rel="noopener noreferrer" target="_blank">{url}</a>{tail}'
 
 
-def inline(text: str) -> str:
+def inline(text: str, files=None) -> str:
     """Escape, then add inline markup. Code spans and links are set aside
     first so nothing inside them is formatted twice."""
     kept: list[str] = []
+
+    def code(match: re.Match[str]) -> str:
+        span = f"<code>{match.group(1)}</code>"
+        target = files(html.unescape(match.group(1))) if files else None
+        if not target:
+            return keep(span)
+        return keep(f'<a class="file-link" href="{html.escape(target, quote=True)}">{span}</a>')
 
     def keep(markup: str) -> str:
         kept.append(markup)
         return f"\x00{len(kept) - 1}\x00"
 
     text = html.escape(text.replace("\x00", ""), quote=True)
-    text = CODE.sub(lambda m: keep(f"<code>{m.group(1)}</code>"), text)
+    text = CODE.sub(code, text)
     text = LINK.sub(
         lambda m: keep(
             f'<a href="{m.group(2)}" rel="noopener noreferrer" target="_blank">{m.group(1)}</a>'
@@ -83,7 +95,29 @@ def inline(text: str) -> str:
     return STASH.sub(lambda m: kept[int(m.group(1))], text)
 
 
-def render(text: str | None) -> Markup:
+def cells(line: str) -> list[str]:
+    """The cells of one table row. `\\|` is a bar inside a cell."""
+    line = line.strip()
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|") and not line.endswith("\\|"):
+        line = line[:-1]
+    return [cell.replace("\x01", "|").strip() for cell in line.replace("\\|", "\x01").split("|")]
+
+
+def table(head: list[str], rows: list[list[str]], files=None) -> str:
+    width = len(head)
+    out = ["<div class=\"md-table\"><table><thead><tr>"]
+    out += [f"<th>{inline(cell, files)}</th>" for cell in head]
+    out.append("</tr></thead><tbody>")
+    for row in rows:
+        row = (row + [""] * width)[:width]
+        out.append("<tr>" + "".join(f"<td>{inline(cell, files)}</td>" for cell in row) + "</tr>")
+    out.append("</tbody></table></div>")
+    return "".join(out)
+
+
+def render(text: str | None, files=None) -> Markup:
     if text and len(text) > PLAIN_LIMIT:
         return Markup("<pre><code>" + html.escape(text, quote=True) + "</code></pre>")
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n")
@@ -95,7 +129,7 @@ def render(text: str | None) -> Markup:
     def flush() -> None:
         nonlocal list_tag
         if paragraph:
-            out.append("<p>" + "<br>".join(inline(line) for line in paragraph) + "</p>")
+            out.append("<p>" + "<br>".join(inline(line, files) for line in paragraph) + "</p>")
             paragraph.clear()
         if items:
             out.append(f"<{list_tag}>" + "".join(f"<li>{item}</li>" for item in items) + f"</{list_tag}>")
@@ -118,6 +152,17 @@ def render(text: str | None) -> Markup:
         if not line.strip():
             flush()
             continue
+        if "|" in line and index < len(lines) and "|" in lines[index] and TABLE_RULE.match(lines[index].strip()):
+            head = cells(line)
+            if 1 < len(head) <= TABLE_COLUMNS and len(cells(lines[index])) == len(head):
+                flush()
+                index += 1
+                rows = []
+                while index < len(lines) and "|" in lines[index] and lines[index].strip():
+                    rows.append(cells(lines[index]))
+                    index += 1
+                out.append(table(head, rows, files))
+                continue
         if RULE.match(line):
             flush()
             out.append("<hr>")
@@ -126,7 +171,7 @@ def render(text: str | None) -> Markup:
         if heading:
             flush()
             level = min(len(heading.group(1)) + 2, 5)  # never larger than the page's own h2
-            out.append(f"<h{level}>{inline(heading.group(2).strip())}</h{level}>")
+            out.append(f"<h{level}>{inline(heading.group(2).strip(), files)}</h{level}>")
             continue
         bullet, numbered = BULLET.match(line), NUMBERED.match(line)
         if bullet or numbered:
@@ -134,10 +179,10 @@ def render(text: str | None) -> Markup:
             if paragraph or (items and list_tag != tag):
                 flush()
             list_tag = tag
-            items.append(inline((bullet or numbered).group(1)))
+            items.append(inline((bullet or numbered).group(1), files))
             continue
         if items and line.startswith((" ", "\t")):
-            items[-1] += "<br>" + inline(line.strip())  # a wrapped list item
+            items[-1] += "<br>" + inline(line.strip(), files)  # a wrapped list item
             continue
         if items:
             flush()

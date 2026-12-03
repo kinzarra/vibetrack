@@ -1,5 +1,5 @@
 {# A task in Blocked: why the agent stopped, who it is escalated to, and the way forward (a reply). #}
-{% from "macros.html" import face with context %}
+{% from "macros.html" import copy, face with context %}
 {% set t = d.task %}
 {% set b = d.blocked %}
 <section id="blocked" class="blocked-panel" aria-labelledby="h-blocked">
@@ -8,7 +8,15 @@
     {% if b.to %}<span class="blocked-to">Escalated to {% if b.face %}{{ face(b.face, "sm") }}{% endif %}<strong>{{ b.to.name }}</strong></span>{% endif %}
   </header>
   <p class="blocked-lead">The agent could not go on and needs an answer. Reply so it can continue (the task goes back to In progress), or close the task.</p>
-  <p class="blocked-reason">{{ b.reason or "The agent gave no reason. Open its last run to see what it did." }}</p>
+  {% if b.reason %}
+  <div class="md-fold blocked-reason">
+    {{ copy(b.reason, "Copy text", "text-copy") }}
+    <div class="out md{{ ' is-long' if b.reason|length > 1500 }}">{{ b.reason|markdown(feed.files if feed is defined else none) }}</div>
+    {% if b.reason|length > 1500 %}<details data-fold="blocked-{{ t.id }}"><summary><span class="more">Show all</span><span class="less">Show less</span></summary></details>{% endif %}
+  </div>
+  {% else %}
+  <p class="blocked-reason">The agent gave no reason. Open its last run to see what it did.</p>
+  {% endif %}
   {% if b.refused %}
   {% set r = b.refused %}
   {% set many = r.lines|length > 1 %}

@@ -37,7 +37,7 @@
 
       <div class="field{{ ' bad' if errors.get('prompt') }}">
         <label for="f-prompt">Prompt</label>
-        <textarea id="f-prompt" name="prompt" rows="10" maxlength="20000" placeholder="Describe the work, relevant context, and what done looks like." required{{ aria("prompt") }}>{{ form.prompt }}</textarea>
+        <textarea id="f-prompt" name="prompt" rows="10" maxlength="{{ PROMPT_MAX }}" placeholder="Describe the work, relevant context, and what done looks like." required{{ aria("prompt") }}>{{ form.prompt }}</textarea>
         <p class="hint">Claude runs unattended. Include any constraints and how to verify the result.</p>
         {{ field_error("prompt") }}
       </div>

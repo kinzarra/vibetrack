@@ -227,6 +227,13 @@ def resolve(conn, task, agent_id: int | None = None) -> dict:
     return with_browser_tools(settings)
 
 
+def can_change_files(conn, task, agent_id: int | None = None) -> bool:
+    """Would a run of `task` by this agent (default: the task's own) be
+    allowed to change files? Worked out from the settings the run would get."""
+    settings = resolve(conn, task, agent_id)
+    return access.can_change_files(settings["permission_mode"], settings["allowed_tools"])
+
+
 def role_note(settings: dict) -> str | None:
     """The agent's working rules as a delimited block for the system prompt."""
     agent = settings.get("agent")

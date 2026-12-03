@@ -11,7 +11,20 @@
       {% if rv.state %}{% if rv.run %}<a class="plain" href="/runs/{{ rv.run.id }}" aria-label="Run {{ rv.run.id }}: {{ rv.state|run_label }}">{{ badge(rv.state) }}</a>{% else %}{{ badge(rv.state) }}{% endif %}{% endif %}
       {% if rv.who %}<span class="review-who">{{ face(rv.who, "sm") }}{{ rv.who.name }}{% if rv.at %} <span class="muted">· {{ time(rv.at) }}</span>{% endif %}</span>{% endif %}
     </div>
-    {% if not unmerged %}
+    {% if not unmerged and rv.merge and rv.merge.active %}
+    {# approved or accepted already: the merge queue has the changes, and the task closes when they land #}
+    <span class="review-queued" role="status" title="{{ rv.merge.text }}"><span class="agent-dot" aria-hidden="true"></span>Approved: merging{% if rv.merge.into %} into <code>{{ rv.merge.into }}</code>{% endif %}</span>
+    {% elif not unmerged and rv.must_accept is defined and rv.must_accept %}
+    {# the changes are on the run's branch: approving is accepting them (Approve alone would be refused) #}
+    <form class="inline" method="post" action="/tasks/{{ t.id }}/accept" hx-post="/tasks/{{ t.id }}/accept"
+          hx-confirm="Approve and merge these changes? They join the merge queue, and the task closes once they are merged. You do not merge anything yourself.">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn primary review-done" type="submit" title="Approve: the changes are merged and the task closes">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3.5 8.5l3 3 6-7"/></svg>
+        Approve and merge
+      </button>
+    </form>
+    {% elif not unmerged %}
     <form class="inline" method="post" action="/tasks/{{ t.id }}/review">
       <input type="hidden" name="_token" value="{{ token }}">
       <input type="hidden" name="next" value="/tasks/{{ t.id }}">
@@ -28,11 +41,13 @@
     {%- if unmerged %}Closed, but its changes were never merged. Accept puts them in the merge queue (the task stays Done); Discard throws them away.
     {%- elif rv.state == "blocked" %}The agent could not finish and needs you. Read why, then request changes so it can continue, or close the task.
     {%- elif rv.state in ("failed", "timeout") %}The run {{ "timed out" if rv.state == "timeout" else "failed" }}. Check what happened, then request changes to send the assignee back to work, or close the task.
+    {%- elif rv.merge and rv.merge.active %}Approved. Its changes are in the merge queue, and the task closes by itself once they are merged: nothing more to press.
     {%- else %}The agent finished. Check the result, then approve the task or request changes with a reply.
     {%- endif %}</p>
   {% if rv.text %}
   <div class="md-fold review-result">
-    <div class="out md{{ ' err' if rv.state in ('failed', 'timeout') }}{{ ' is-long' if rv.text|length > 700 }}">{{ rv.text|markdown }}</div>
+    <button type="button" class="btn sm copy text-copy" data-copy="{{ rv.text }}">Copy text</button>
+    <div class="out md{{ ' err' if rv.state in ('failed', 'timeout') }}{{ ' is-long' if rv.text|length > 700 }}">{{ rv.text|markdown(feed.files if feed is defined else none) }}</div>
     {% if rv.text|length > 700 %}<details><summary><span class="more">Show all</span><span class="less">Show less</span></summary></details>{% endif %}
   </div>
   {% endif %}

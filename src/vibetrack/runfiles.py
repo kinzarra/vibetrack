@@ -1,0 +1,420 @@
+"""The files of a run, read for the dashboard: an agent's report names files
+(`docs/brief.md`), and the user opens them in the browser instead of an editor.
+
+A file is read from the run's worktree while it is there (so what the agent
+has not committed shows too), then from the user's own working copy (an agent
+often leaves renders and other ignored media there), else from the run's
+branch, else from the commit the user's repository stands on (the branch is
+gone once its changes landed). Nothing is ever written, and nothing outside
+the repository is read: a path is checked against the list of files git
+itself gives, and a file git ignores is opened only when it is media.
+"""
+
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote
+
+from vibetrack import runchanges, store, worktree
+
+# The largest file shown as text, and the largest one sent to the browser.
+TEXT_LIMIT = 1_000_000
+BLOB_LIMIT = 64_000_000
+LIST_LIMIT = 8_000_000  # bytes of file names read from git
+LIST_TTL_SEC = 30
+READ_TIMEOUT = 30
+
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+               ".webp": "image/webp"}
+VIDEO_TYPES = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".m4v": "video/mp4"}
+AUDIO_TYPES = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg"}
+MEDIA_TYPES = {**IMAGE_TYPES, **VIDEO_TYPES, **AUDIO_TYPES}
+MARKDOWN = (".md", ".markdown")
+
+_lists: dict[tuple, tuple[float, frozenset]] = {}
+
+
+class NotThere(Exception):
+    """The file cannot be shown; the text says why, for the page."""
+
+
+@dataclass(frozen=True)
+class Source:
+    """Where the files of a run are read from: its worktree `root` when it is
+    still there, and the git `ref` in the repository `top`."""
+    top: Path
+    ref: str
+    root: Path | None
+    label: str  # for the page: which copy the user is looking at
+
+
+@dataclass(frozen=True)
+class Found:
+    path: str
+    kind: str  # markdown, text, image, video, audio, binary, folder
+    size: int
+    text: str = ""
+    cut: bool = False  # the text is longer than TEXT_LIMIT and shown in part
+    label: str = ""
+    entries: tuple = ()  # of a folder: (name, path, is a folder), folders first
+
+    @property
+    def name(self) -> str:
+        return PurePosixPath(self.path).name if self.path else "Files"
+
+
+def clean(path: str) -> str | None:
+    """`path` as a relative path inside the repository, or None when it is
+    not one (absolute, climbing out, or something git would read as an option)."""
+    path = (path or "").strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    if not path or "\0" in path or path.startswith(("/", "-", "~")) or len(path) > 1000:
+        return None
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts) or parts[0] == ".git":
+        return None
+    return path
+
+
+def kind_of(path: str) -> str:
+    suffix = PurePosixPath(path).suffix.lower()
+    if suffix in MARKDOWN:
+        return "markdown"
+    for kind, types in (("image", IMAGE_TYPES), ("video", VIDEO_TYPES), ("audio", AUDIO_TYPES)):
+        if suffix in types:
+            return kind
+    return "text"
+
+
+def media_type(path: str) -> str | None:
+    return MEDIA_TYPES.get(PurePosixPath(path).suffix.lower())
+
+
+def source(conn, run) -> Source:
+    """Raises NotThere when the run has no repository to read from."""
+    try:
+        top = runchanges.repo_top(conn, run["task_id"])
+    except store.Invalid as exc:
+        raise NotThere(str(exc)) from None
+    root = Path(run["worktree"]) if run["worktree"] else None
+    try:
+        if root is not None and root.is_dir() and worktree.is_worktree_of(root, top):
+            return Source(top, "HEAD", root, "the run's working folder")
+        branch = run["branch"] or ""
+        if branch and worktree.branch_exists(top, branch):
+            return Source(top, branch, None, f"branch {branch}")
+    except worktree.WorktreeError as exc:
+        raise NotThere(str(exc)) from None
+    return Source(top, "HEAD", None, "your repository")
+
+
+def _names(folder, *args: str) -> list[str]:
+    raw, _ = worktree._capped_git(folder, *args, limit=LIST_LIMIT, timeout=READ_TIMEOUT)
+    return [name for name in raw.split("\0") if name]
+
+
+def listing(src: Source) -> frozenset[str]:
+    """Every file the source holds: what git tracks at the ref and, in a
+    worktree, new files that are not ignored. Remembered for a few seconds."""
+    key = (str(src.top), src.ref, str(src.root))
+    seen = _lists.get(key)
+    if seen is not None and time.monotonic() - seen[0] < LIST_TTL_SEC:
+        return seen[1]
+    try:
+        if src.root is not None:
+            names = _names(src.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        else:
+            names = _names(src.top, "ls-tree", "-r", "-z", "--name-only", src.ref)
+    except worktree.WorktreeError:
+        names = []
+    files = frozenset(names)
+    if len(_lists) > 64:
+        _lists.clear()
+    _lists[key] = (time.monotonic(), files)
+    return files
+
+
+def folder_of(files: frozenset[str], path: str) -> str | None:
+    """The folder a mention like `studio/briefs/show` names: the path itself
+    when files lie under it, or the only folder whose path ends with it."""
+    if any(name.startswith(path + "/") for name in files):
+        return path
+    inside = "/" + path + "/"
+    found = {name[:name.index(inside) + len(inside) - 1] for name in files if inside in name}
+    return found.pop() if len(found) == 1 else None
+
+
+def match(files: frozenset[str], text: str) -> str | None:
+    """The file a mention like `docs/brief.md`, `brief.md:12` or `./a/b.py`
+    names: the path itself, or the only file whose path ends with it. A
+    mention with a slash may name a folder (`studio/briefs/show/`)."""
+    text = text.strip().strip("\"'")
+    if "/" in text.strip("/") or text.endswith("/"):
+        folder = clean(text.rstrip("/"))
+        if folder and " " not in folder and folder not in files:
+            found = folder_of(files, folder)
+            if found:
+                return found
+    head, _, tail = text.rpartition(":")
+    if head and tail.replace("-", "").isdigit():
+        text = head  # a line number, or a range of them
+    path = clean(text)
+    if path is None or " " in path:
+        return None
+    if path in files:
+        return path
+    if "." not in PurePosixPath(path).name:
+        return None  # a bare word or a folder: too loose to guess from
+    ending = "/" + path
+    found = [name for name in files if name.endswith(ending)]
+    return found[0] if len(found) == 1 else None
+
+
+def disk_listing(root: Path) -> frozenset[str]:
+    """The files of a working copy that git tracks or would add (not the
+    ignored ones). Remembered for a few seconds."""
+    key = ("disk", str(root))
+    seen = _lists.get(key)
+    if seen is not None and time.monotonic() - seen[0] < LIST_TTL_SEC:
+        return seen[1]
+    try:
+        files = frozenset(_names(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
+    except worktree.WorktreeError:
+        files = frozenset()
+    _lists[key] = (time.monotonic(), files)
+    return files
+
+
+def roots(src: Source) -> list[tuple[Path, str]]:
+    """The folders on disk a file may be read from, the run's own first."""
+    found = [(src.root, "the run's working folder")] if src.root is not None else []
+    return found + [(src.top, "your repository")]
+
+
+def _inside(root: Path, path: str) -> Path | None:
+    """`path` under `root`, or None if a link leads it out of there."""
+    base = root.resolve()
+    target = (base / path).resolve()
+    return target if target.is_relative_to(base) else None
+
+
+def is_folder(src: Source, path: str) -> bool:
+    return any((place := _inside(root, path)) is not None and place.is_dir() for root, _ in roots(src))
+
+
+SKIPPED_FOLDERS = ("node_modules", "__pycache__")
+CONTEXT_DEPTH = 24
+
+
+def on_disk(src: Source, text: str, contexts: list[str]) -> str | None:
+    """The file or folder on disk a mention names, read the way a person
+    reads a report: `full.png` after `characters/grok/art/` is the file in
+    that folder, and `sketches/show/stage.png` after `cartoon/` lies under
+    `cartoon`. `contexts` are the folders named so far, the latest first."""
+    text = text.strip().strip("\"'")
+    folder_part, slash, last = text.rpartition("/")
+    if slash and any(mark in last for mark in "{*"):
+        text = folder_part + "/"  # `voice/lines/take-{2..11}.mp3` names many files: their folder
+    wants_folder = "/" in text.strip("/") or text.endswith("/")
+    text = text.rstrip("/")
+    head, _, tail = text.rpartition(":")
+    if head and tail.replace("-", "").isdigit():
+        text = head
+    path = clean(text)
+    if path is None or " " in path:
+        return None
+    is_file_name = "." in PurePosixPath(path).name
+    if not is_file_name and not wants_folder:
+        return None
+    bases, seen = [""], {""}
+    for context in contexts:
+        parts = context.split("/")
+        for depth in range(len(parts), 0, -1):
+            base = "/".join(parts[:depth])
+            if base not in seen and len(bases) < CONTEXT_DEPTH:
+                seen.add(base)
+                bases.append(base)
+    for base in bases:
+        candidate = f"{base}/{path}" if base else path
+        if is_file_name and _local(src, candidate) is not None:
+            return candidate
+        if wants_folder and is_folder(src, candidate):
+            return candidate
+    return None
+
+
+def href(run_id: int, path: str) -> str:
+    return f"/runs/{run_id}/files/{quote(path)}"
+
+
+def linker(conn, task_id: int):
+    """For the Markdown renderer: turns the text of a code span into the
+    address of the file it names, or None. Git is asked only when the first
+    span that looks like a file comes by."""
+    state: dict = {}
+    contexts: list[str] = []  # folders named so far in this text, the latest first
+
+    def link(text: str) -> str | None:
+        if "." not in text and "/" not in text:
+            return None
+        if "files" not in state:
+            state["files"], state["run"], state["src"] = frozenset(), None, None
+            run = runchanges.latest_run(conn, task_id)
+            if run is not None:
+                try:
+                    state["src"] = source(conn, run)
+                    state["files"], state["run"] = listing(state["src"]), run["id"]
+                except NotThere:
+                    pass
+        if state["run"] is None:
+            return None
+        src, files = state["src"], state["files"]
+        try:
+            path = match(files, text) or on_disk(src, text, contexts)
+            if not path:
+                return None
+            is_file = path in files or _local(src, path) is not None
+        except OSError:
+            return None
+        folder_named = path if not is_file else str(PurePosixPath(path).parent)
+        if folder_named not in ("", "."):
+            if folder_named in contexts:
+                contexts.remove(folder_named)
+            contexts.insert(0, folder_named)
+        return href(state["run"], path)
+
+    return link
+
+
+def _where(src: Source, path: str) -> tuple[Path, str] | None:
+    """The file on disk and which copy it is, the run's worktree first, then
+    the user's working copy. It must be a plain file inside that folder. An
+    ignored file is shown only when it is media (a rendered video is ignored
+    on purpose; a secrets file is too, and stays closed)."""
+    for root, label in roots(src):
+        if root is not src.root and path in listing(src):
+            continue  # the run's own version of the file is the one to show, not the user's copy of it
+        target = _inside(root, path)
+        if target is None or not target.is_file():
+            continue
+        if media_type(path) or path in disk_listing(root):
+            return target, label
+    return None
+
+
+def _local(src: Source, path: str) -> Path | None:
+    found = _where(src, path)
+    return found[0] if found else None
+
+
+def _blob(src: Source, path: str) -> bytes:
+    if path not in listing(src):
+        raise NotThere(f"{path} is not in {src.label}.")
+    binary = shutil.which("git")
+    if binary is None:
+        raise NotThere("git not found in PATH")
+    try:
+        done = subprocess.run([binary, "-C", str(src.top), "cat-file", "blob", f"{src.ref}:{path}"],
+                              capture_output=True, timeout=READ_TIMEOUT, env=worktree.git_env(),
+                              stdin=subprocess.DEVNULL)
+    except (subprocess.TimeoutExpired, OSError):
+        raise NotThere(f"{path} could not be read from git.") from None
+    if done.returncode != 0:
+        raise NotThere(f"{path} is not in {src.label}.")
+    return done.stdout
+
+
+def locate(conn, run, path: str) -> tuple[Source, str, Path | None]:
+    """The source, the checked path and the file on disk (None: read from git)."""
+    checked = clean(path)
+    if checked is None:
+        raise NotThere("This is not a path inside the repository.")
+    src = source(conn, run)
+    return src, checked, _local(src, checked)
+
+
+def folder(src: Source, path: str) -> Found | None:
+    """What lies in the folder `path` ("" is the top of the repository), or
+    None when there is no such folder. In a worktree the media files git
+    ignores are listed too (a render), like `_local` opens them."""
+    prefix = path + "/" if path else ""
+    names: dict[str, bool] = {}
+    for name in listing(src):
+        if name.startswith(prefix):
+            head, slash, _ = name[len(prefix):].partition("/")
+            names[head] = names.get(head, False) or bool(slash)
+    for root, _ in roots(src):
+        for name in disk_listing(root):
+            if name.startswith(prefix):
+                head, slash, _ = name[len(prefix):].partition("/")
+                names[head] = names.get(head, False) or bool(slash)
+        place = _inside(root, path) if path else root.resolve()
+        if place is None or not place.is_dir():
+            continue
+        try:
+            for item in place.iterdir():
+                if item.name in names or item.name.startswith(".") or item.name in SKIPPED_FOLDERS:
+                    continue
+                if item.is_dir():
+                    names[item.name] = True
+                elif media_type(item.name) and item.is_file():
+                    names[item.name] = False
+        except OSError:
+            pass
+    if not names:
+        return None
+    order = sorted(names.items(), key=lambda pair: (not pair[1], pair[0].lower()))
+    entries = tuple((name, prefix + name, is_dir) for name, is_dir in order)
+    return Found(path, "folder", len(entries), label=src.label, entries=entries)
+
+
+def raw(conn, run, path: str) -> tuple[Path | None, bytes, str]:
+    """A media file for the browser: (the file on disk or None, its bytes when
+    it comes from git, its media type). Only images, video and sound: any
+    other file is shown as escaped text on a page, never sent as it is."""
+    src, checked, local = locate(conn, run, path)
+    mime = media_type(checked)
+    if mime is None:
+        raise NotThere("Only images, video and sound are sent as files.")
+    if local is not None:
+        return local, b"", mime
+    data = _blob(src, checked)
+    if len(data) > BLOB_LIMIT:
+        raise NotThere("The file is too large to show from git.")
+    return None, data, mime
+
+
+def read(conn, run, path: str) -> Found:
+    path = (path or "").strip().rstrip("/")
+    if not path:
+        found = folder(source(conn, run), "")
+        if found is None:
+            raise NotThere("There are no files to show.")
+        return found
+    src, checked, local = locate(conn, run, path)
+    if local is None and checked not in listing(src):
+        found = folder(src, checked)
+        if found is not None:
+            return found
+    kind = kind_of(checked)
+    where = _where(src, checked)
+    label = where[1] if where else src.label
+    if kind in ("image", "video", "audio"):
+        if local is not None:
+            return Found(checked, kind, local.stat().st_size, label=label)
+        return Found(checked, kind, len(_blob(src, checked)), label=src.label)
+    if local is not None:
+        size = local.stat().st_size
+        with local.open("rb") as handle:
+            data = handle.read(TEXT_LIMIT + 1)
+    else:
+        data = _blob(src, checked)
+        size = len(data)
+    if b"\0" in data[:8000]:
+        return Found(checked, "binary", size, label=label)
+    cut = len(data) > TEXT_LIMIT
+    text = data[:TEXT_LIMIT].decode("utf-8", errors="replace")
+    return Found(checked, kind, size, text=text, cut=cut, label=label)

@@ -633,3 +633,60 @@ def test_the_cli_takes_a_task_by_its_project_and_number(conn, repo, capsys):
     assert [r["task_id"] for r in conn.execute("SELECT task_id FROM runs")] == [other]
     with pytest.raises(SystemExit):
         cli.main(["run", "NOPE-1"])
+
+
+# ------------------------------------------------- files opened in the dashboard
+
+
+def test_a_file_of_the_run_opens_in_the_dashboard(client, conn, repo):
+    task, run, root = worked(conn, repo)
+    (root / "docs").mkdir()
+    (root / "docs" / "brief.md").write_text("# Brief\n\n| a | b |\n|---|---|\n| 1 | <i>2</i> |\n")
+    (root / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (root / "page.html").write_text("<script>alert(1)</script>")
+    store.add_comment(conn, task, "Read `brief.md` and `app.py:1`, not `nothing.md`.", actors.system_id(conn))
+    page = client.get(f"/tasks/{task}").text
+    # the changes list and the mentions in the feed link to the file
+    assert f'href="/runs/{run["id"]}/files/docs/brief.md" title="Open the file">docs/brief.md</a>' in page
+    assert f'<a class="file-link" href="/runs/{run["id"]}/files/docs/brief.md"><code>brief.md</code></a>' in page
+    assert f'href="/runs/{run["id"]}/files/app.py"><code>app.py:1</code></a>' in page
+    assert "<code>nothing.md</code>" in page
+    doc = client.get(f"/runs/{run['id']}/files/docs/brief.md")
+    assert doc.status_code == 200 and "<th>a</th>" in doc.text and "&lt;i&gt;2&lt;/i&gt;" in doc.text
+    source = client.get(f"/runs/{run['id']}/files/docs/brief.md?view=source").text
+    assert '<pre class="file-text"' in source and "| a | b |" in source
+    # a picture is shown in the page and served as a picture; HTML never as HTML
+    assert f'<img src="/runs/{run["id"]}/raw/shot.png"' in client.get(f"/runs/{run['id']}/files/shot.png").text
+    raw = client.get(f"/runs/{run['id']}/raw/shot.png")
+    assert raw.status_code == 200 and raw.headers["content-type"] == "image/png"
+    assert "&lt;script&gt;" in client.get(f"/runs/{run['id']}/files/page.html").text
+    assert client.get(f"/runs/{run['id']}/raw/page.html").status_code == 404
+    # a folder lists what lies in it, and the top of the repository too
+    store.add_comment(conn, task, "All of it is in `docs/`.", actors.system_id(conn))
+    assert f'href="/runs/{run["id"]}/files/docs"><code>docs/</code></a>' in client.get(f"/tasks/{task}").text
+    listed = client.get(f"/runs/{run['id']}/files/docs").text
+    assert f'href="/runs/{run["id"]}/files/docs/brief.md"' in listed and "1 item" in listed
+    top = client.get(f"/runs/{run['id']}/files/").text
+    assert f'href="/runs/{run["id"]}/files/docs"' in top and "shot.png" in top
+    for bad in ("../repo/app.py", "nothing.md", ".git/config", "nodir/"):
+        assert client.get(f"/runs/{run['id']}/files/{bad}").status_code == 404
+
+
+def test_a_file_is_read_from_the_branch_when_the_worktree_is_gone(client, conn, repo):
+    task, run, root = worked(conn, repo)
+    (root / "later.txt").write_text("kept\n")
+    worktree.save_changes(root, "kept before cleanup")
+    worktree.remove(root)
+    page = client.get(f"/runs/{run['id']}/files/later.txt")
+    assert page.status_code == 200 and "kept" in page.text and f"branch {run['branch']}" in page.text
+
+
+def test_review_offers_approve_and_merge_when_approve_alone_would_be_refused(client, conn, repo, token):
+    task, run, root = worked(conn, repo)
+    page = client.get(f"/tasks/{task}").text
+    head = page.split('id="review"', 1)[1].split("</header>", 1)[0]
+    assert "Approve and merge" in head and f'action="/tasks/{task}/accept"' in head
+    assert f'action="/tasks/{task}/review"' not in head
+    assert runchanges.must_accept(conn, task)
+    post(client, token, task, "accept")
+    assert not runchanges.must_accept(conn, task)  # in the merge queue now

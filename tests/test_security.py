@@ -543,7 +543,9 @@ def test_a_prompt_never_becomes_a_claude_flag(client, conn, data):
 
 
 ADVERSARIAL = ["**x " * 50000, "[a" * 100000, "[a](http://x" * 20000, "http://a" + ")" * 200000,
-               "http://a" + ";" * 200000, "*x " * 70000, "`a " * 70000, "- " * 100000 + "x"]
+               "http://a" + ";" * 200000, "*x " * 70000, "`a " * 70000, "- " * 100000 + "x",
+               "a|b\n" + "|-" * 19000, "a|b\n---" + " " * 30000 + "x", "|" * 30000 + "\n|---|---|",
+               "a|b\n|-|-|\n" + "|x" * 19000]
 
 
 @pytest.mark.parametrize("text", ADVERSARIAL, ids=range(len(ADVERSARIAL)))

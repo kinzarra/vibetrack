@@ -24,7 +24,10 @@
   <span class="composer-actions">
     <button class="btn sm" type="submit" name="send" value="note"{% if not in_review and not answer %} data-default-send{% endif %}
             title="A note on the task. Nothing runs.">Just comment</button>
-    {% if in_review %}
+    {% set merging = d.review and d.review.merge and d.review.merge.active %}
+    {% if in_review and merging %}
+    <span class="composer-busy">Approved: its changes are being merged</span>
+    {% elif in_review %}
     <button class="btn sm" type="submit" name="send" value="approve" formnovalidate{% if d.active %} disabled data-busy{% endif %}
             title="Approve: the task is done. Any text you wrote is kept with the verdict.">Approve</button>
     <button class="btn sm primary" type="submit" name="send" value="changes" data-needs-text disabled data-default-send
@@ -39,5 +42,18 @@
     </button>
     {% endif %}
   </span>
+  {% set ho = d.handover if d.handover is defined else none %}
+  {% if ho and not d.active %}
+  {# Its agent may not change files (agents.can_change_files): an agent that may takes over the task and
+     gets the text, or a default request to apply the fixes (store.hand_over). #}
+  <span class="composer-handover">
+    <label for="handover-to">{{ ho.from.name }} cannot change files. Hand the fixes to an agent that can:</label>
+    <select id="handover-to" name="handover_to">
+      {% for a in ho.to %}<option value="{{ a.actor_id }}"{% if a.id == ho.pick.id %} selected{% endif %}>{{ a.name }}{% if a.role %} ({{ a.role }}){% endif %}</option>{% endfor %}
+    </select>
+    <button class="btn sm" type="submit" name="send" value="handover" formnovalidate
+            title="The task is assigned to the chosen agent, which continues it with your text (or, if you wrote none, a request to apply the changes from the report).">Hand over and continue</button>
+  </span>
+  {% endif %}
   {% endif %}
 </div>

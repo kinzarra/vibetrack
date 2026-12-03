@@ -1004,3 +1004,10 @@ document.addEventListener("change", event => {
     host.value = known[event.target.value] || host.value;
   }
 });
+
+// Claude Code was installed or signed in from the banner (claude_banner.html):
+// the banner is gone, and the page is loaded again to show what it now can.
+document.addEventListener("htmx:load", event => {
+  const root = event.detail.elt;
+  if (root.matches?.("[data-reload-page]") || root.querySelector?.("[data-reload-page]")) location.reload();
+});

@@ -359,6 +359,25 @@ def carried_by_pull_request(conn, task) -> bool:
             and delivery.latest(conn, task["id"]) is not None)
 
 
+def must_accept(conn, task_id: int) -> bool:
+    """Approve alone would be refused by `before_done`: the task waits in
+    Review with changes on its run's branch that nothing carries anywhere
+    (no merge queue entry, no pull request, not an epic's subtask). The
+    Review panel then offers Accept in place of Approve. Reads git; changes
+    nothing."""
+    from vibetrack import delivery  # delivery builds on this module
+
+    task = store.get_task(conn, task_id)
+    if task is None or task["kind"] != "once" or task["status"] != "review" or store.has_active_run(conn, task_id):
+        return False
+    run = unmerged_run(conn, task_id)
+    if run is None or mergequeue.active_item(conn, task_id) is not None:
+        return False
+    if delivery.is_subtask_of_unit(conn, task) or carried_by_pull_request(conn, task):
+        return False
+    return has_changes(conn, run)
+
+
 def before_done(conn, task_id: int) -> str | None:
     """A person closes a task (Done) whose latest run has changes that are
     neither merged nor discarded. Called by `store` before it changes the

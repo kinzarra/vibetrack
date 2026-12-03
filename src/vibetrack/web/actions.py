@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from vibetrack import (
-    access, actors, agents, attachments, claudecheck, connections, db, delivery, folders, guide, housekeeping, mergequeue, plans, queries, restart, reviews, runchanges,
+    access, actors, agents, attachments, claudecheck, claudesetup, connections, db, delivery, folders, guide, housekeeping, mergequeue, plans, queries, restart, reviews, runchanges,
     runner, settings, store, taskqueue,
 )
 from vibetrack.web import views
@@ -692,8 +692,10 @@ def attachment_delete(request: Request, attachment_id: int, form: dict = Depends
 def comment_add(request: Request, task_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
     """`send` is the button pressed: "note" (just a comment, nothing runs),
     "agent" (the comment goes to the agent, which continues: Back to In
-    Progress, Send to agent) or "reopen" (a closed task back to In progress,
-    sending the comment if there is one)."""
+    Progress, Send to agent), "handover" (the task goes to the agent picked
+    in `handover_to`, which gets the comment: see `store.hand_over`) or
+    "reopen" (a closed task back to In progress, sending the comment if there
+    is one)."""
     send = form.get("send") or "note"
     actor_id = current_actor_id(request)  # the logged-in user's person
     try:
@@ -703,6 +705,8 @@ def comment_add(request: Request, task_id: int, form: dict = Depends(form_data),
                                 form.get("body", ""), reviewer_id=actor_id)
         elif send == "agent":
             store.send_to_agent(conn, task_id, form.get("body", ""), actor_id)
+        elif send == "handover":
+            store.hand_over(conn, task_id, form.get("handover_to"), form.get("body", ""), actor_id)
         elif send == "reopen":
             store.reopen(conn, task_id, form.get("body", ""), actor_id)
         else:
@@ -711,7 +715,7 @@ def comment_add(request: Request, task_id: int, form: dict = Depends(form_data),
         return reload_task(request, task_id)  # approved: its changes went to the merge queue (see the feed)
     except store.Invalid as exc:
         return failed(request, conn, exc, f"/tasks/{task_id}")
-    if send in ("agent", "reopen", "approve", "changes"):
+    if send in ("agent", "handover", "reopen", "approve", "changes"):
         # Status, run box and the review panel all change: reload the page.
         if is_htmx(request):
             return redirect_htmx(f"/tasks/{task_id}")
@@ -953,6 +957,13 @@ def project_delivery_check(request: Request, project_id: int, form: dict = Depen
 def claude_check(form: dict = Depends(form_data), conn=Depends(get_conn)):
     """Ask Claude Code again whether it is installed and signed in (the banner's button)."""
     claudecheck.check(conn)
+    return back(form, "/")
+
+
+@router.post("/claude/setup")
+def claude_setup(form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """The banner's main button: install Claude Code, or sign in to it (claudesetup)."""
+    claudesetup.start(conn, form.get("what", ""))
     return back(form, "/")
 
 

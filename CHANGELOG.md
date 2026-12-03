@@ -9,6 +9,24 @@ title in italics on the next line, then `### Added`, `### Changed` and
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-03
+_Open files in the dashboard, set up Claude Code with one button_
+
+### Added
+- **Install Claude Code and sign in from the dashboard**: when Claude Code is missing or signed out, the banner now has one button. **Install Claude Code and sign in** runs Anthropic's installer and then opens the sign-in page in your browser; **Sign in to Claude** opens it straight away. No terminal is needed, and the banner goes away by itself once it worked. The steps for Terminal are still there, folded under the buttons.
+- **Hand over to an agent that can edit**: when a task waits in Blocked or Review and its agent may not change files (a read-only reviewer, say), the reply box says so and offers the agents that may, picking the one that last worked on the epic, else the project's agent. **Hand over and continue** assigns the task to it and sends your reply (or, if you wrote none, a request to apply the fixes from the report), continuing the same session when it can; the feed notes who handed the task to whom.
+- **Open a run's files in the dashboard**: a file the agent names in its report or in a comment (`docs/brief.md`, `brief.md:12`) and every file in the Changes list is now a link. It opens on a page of the dashboard: Markdown as a document (with **Show the source**), code and JSON as text, pictures, video and sound in place. A folder (`studio/briefs/show/`) opens as a list of what lies in it, and the path above a file leads to its folders. Files the agent left in your own working copy are found too (a render that git ignores), and a name is read the way the report is written: `full.png` after `characters/grok/art/` is the file in that folder. The file is read from the run's working folder while it is there, then from its branch, then from your repository; ignored files stay closed unless they are media.
+- **Tables in Markdown**: reports, comments and opened files show Markdown tables as tables.
+
+### Changed
+- **Approve and merge**: a task in Review whose changes are still on its run's branch now shows **Approve and merge** in place of **Approve**, which could only answer that the changes are not merged yet. One press puts the changes in the merge queue, and the task closes once they are merged.
+- **Longer agent reports**: the report an agent ends a run with, and the reason a task is blocked, are kept up to 20,000 characters (they were cut at 4,000 and 2,000), so a long one is no longer cut off in the middle of a sentence. The reason in the Blocked panel is shown formatted, like a report.
+- **Copy text**: the agent's report in Review, the reason in Blocked, the task's prompt and an opened file each have a **Copy text** button.
+- **Longer task descriptions**: a task's description may now hold 100,000 characters instead of 20,000, so a long specification pasted into the form is no longer cut off.
+
+### Fixed
+- **Approve looked like it did nothing on an epic's subtask**: the first press put the changes in the merge queue, but the page still showed **Approve**, so it was pressed again (and the approval written twice). The panel now says **Approved: merging** in place of the button until the changes land, and a second approval is ignored.
+
 ## [0.8.0] - 2026-12-03
 _One-command install, deploy tracking and trusted actions_
 

@@ -1,26 +1,49 @@
-{# Claude Code is not installed or not signed in (claudecheck.notice): what to do, in order. #}
+{# Claude Code is not installed or not signed in (claudesetup.view as `claude`): one button does it, or the steps by hand. Polled while a job is at work, so it goes away by itself. #}
 {% if claude %}
-<div class="banner claude-banner" role="alert">
-  {% if claude == "missing" %}
+{% set job = claude.job %}
+{% set busy = job and job.state == "running" %}
+<div id="claude-banner" class="banner claude-banner" role="alert"{% if busy %} hx-get="/partials/claude-banner?next={{ (next_path if next_path is defined else request.url.path)|urlencode }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
+  {% if busy and job.what == "install" %}
+  <p><strong>Installing Claude Code…</strong> This takes a minute or two. Sign-in opens in your browser right after.</p>
+  {% elif busy %}
+  <p><strong>Sign in to Claude in the browser window that just opened.</strong> Log in with the Claude account that has your subscription (Pro or Max) and press Authorize. This page notices by itself.</p>
+  {% elif claude.state == "missing" %}
   <p><strong>Claude Code is not installed yet, so no task can run.</strong> VibeTrack hands every task to Claude Code on this Mac.</p>
-  <ol>
-    <li>Install it as described on <a href="https://code.claude.com" target="_blank" rel="noopener noreferrer">code.claude.com</a>.</li>
-    <li>Open the Terminal app, type <code>claude</code>, press Return and sign in with your Claude account in the browser.</li>
-    <li>Type <code>/exit</code>, then come back here.</li>
-  </ol>
   {% else %}
-  <p><strong>Claude Code is not signed in, so no task can run.</strong></p>
-  <ol>
-    <li>Open the Terminal app, type <code>claude</code> and press Return.</li>
-    <li>Sign in with your Claude account in the browser window that opens (or type <code>/login</code>).</li>
-    <li>Type <code>/exit</code>, then come back here.</li>
-  </ol>
+  <p><strong>Claude Code is not signed in, so no task can run.</strong> Sign in with the Claude account that has your subscription (Pro or Max).</p>
   {% endif %}
-  <form method="post" action="/claude/check">
-    <input type="hidden" name="_token" value="{{ token }}">
-    <input type="hidden" name="next" value="{{ request.url.path }}">
-    <button class="btn sm" type="submit">Check again</button>
+  {% if job and job.state == "failed" %}<p class="claude-problem">{{ "Installing" if job.what == "install" else "Signing in" }} did not work. {{ job.note }}</p>{% endif %}
+  {% if not busy %}
+  <div class="claude-actions">
+    <form method="post" action="/claude/setup">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="next" value="{{ next_path if next_path is defined else request.url.path }}">
+      <input type="hidden" name="what" value="{{ 'install' if claude.state == 'missing' else 'login' }}">
+      <button class="btn sm primary" type="submit">{{ "Install Claude Code and sign in" if claude.state == "missing" else "Sign in to Claude" }}</button>
+    </form>
+    <form method="post" action="/claude/check">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="next" value="{{ next_path if next_path is defined else request.url.path }}">
+      <button class="btn sm" type="submit">Check again</button>
+    </form>
     <a href="https://github.com/kinzarra/vibetrack/blob/main/docs/GETTING_STARTED.md" target="_blank" rel="noopener noreferrer">Step-by-step guide</a>
-  </form>
+  </div>
+  <details class="claude-by-hand">
+    <summary>Or do it yourself in Terminal</summary>
+    <ol>
+      {% if claude.state == "missing" %}
+      <li>Open the Terminal app, paste <code>curl -fsSL https://claude.ai/install.sh | bash</code> and press Return.</li>
+      <li>Quit Terminal, open it again, type <code>claude auth login</code> and press Return. Sign in with your Claude account in the browser.</li>
+      {% else %}
+      <li>Open the Terminal app, type <code>claude auth login</code> and press Return.</li>
+      <li>Sign in with your Claude account in the browser window that opens.</li>
+      {% endif %}
+      <li>Come back here and press <strong>Check again</strong>.</li>
+    </ol>
+  </details>
+  {% endif %}
 </div>
+{% elif claude_polled is defined %}
+{# the job is over and Claude Code is ready: the banner goes away, and the page shows what it now can #}
+<div id="claude-banner" data-reload-page></div>
 {% endif %}

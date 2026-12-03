@@ -36,7 +36,7 @@
     </div>
     <div class="field">
       <label for="task-dialog-prompt">Instructions <span>(optional)</span></label>
-      <textarea id="task-dialog-prompt" name="prompt" rows="3" maxlength="20000" placeholder="Add context or describe what done looks like"></textarea>
+      <textarea id="task-dialog-prompt" name="prompt" rows="3" maxlength="{{ PROMPT_MAX }}" placeholder="Add context or describe what done looks like"></textarea>
     </div>
     {% with attach_id="attach-dialog" %}{% include "partials/attach_field.html" %}{% endwith %}
     <div id="task-dialog-error" aria-live="polite"></div>
