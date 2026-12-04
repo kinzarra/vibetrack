@@ -146,3 +146,35 @@ def test_the_runs_version_of_a_file_wins_over_the_users_copy(repo):
     (repo / "docs" / "brief.md").write_text("edited by the user, not committed")
     src = runfiles.Source(repo, "main", None, "branch main")
     assert runfiles._local(src, "docs/brief.md") is None  # read from the branch instead
+
+
+def test_reports_live_outside_the_repository_and_open_in_the_dashboard(tmp_path, monkeypatch):
+    from vibetrack import db, paths, reports, runner
+    monkeypatch.setenv("VIBETRACK_HOME", str(tmp_path / "home"))
+    conn = db.connect()
+    conn.execute("INSERT INTO projects (key, name, created_at) VALUES ('SHOP', 'Shop', 1)")
+    project_id = conn.execute("SELECT id FROM projects WHERE key = 'SHOP'").fetchone()["id"]
+    kept = reports.folder(conn, project_id)
+    assert kept == paths.home() / "reports" / "SHOP" and kept.is_dir()
+    assert "never in a repository" in reports.note(kept) and str(kept) in reports.note(kept)
+    # an agent held to its own paths may write there too; any other is left as it is
+    seo = {"permission_mode": "default", "allowed_tools": "Edit(marketing/**) WebSearch"}
+    assert reports.with_access(seo, kept)["allowed_tools"].endswith(f"Edit(/{kept.resolve()}/**)")
+    assert reports.with_access(reports.with_access(seo, kept), kept) == reports.with_access(seo, kept)
+    free = {"permission_mode": "auto", "allowed_tools": "Edit Write"}
+    assert reports.with_access(free, kept) is free
+    # the folder is not closed with the rest of the data folder
+    assert not any("/reports" in rule for rule in runner.deny_rules(None))
+    (kept / "marketing" / "seo").mkdir(parents=True)
+    (kept / "marketing" / "seo" / "audit.md").write_text("# Audit\n")
+    (kept / ".hidden").write_text("x")
+    src = runfiles.Source(tmp_path, "HEAD", None, "your repository", reports=kept)
+    assert runfiles.in_reports(src, f"{kept}/marketing/seo/audit.md:3") == "@reports/marketing/seo/audit.md"
+    assert runfiles.in_reports(src, "marketing/seo/audit.md") == "@reports/marketing/seo/audit.md"
+    assert runfiles.in_reports(src, f"{kept}/marketing") == "@reports/marketing"
+    assert runfiles.in_reports(src, "marketing") is None and runfiles.in_reports(src, "/etc/passwd") is None
+    assert runfiles._where(src, "@reports/marketing/seo/audit.md") == (
+        (kept / "marketing/seo/audit.md").resolve(), "the project's reports")
+    assert runfiles._where(src, "@reports/.hidden") is None and runfiles._report(src, "@reports/../x") is None
+    listed = runfiles.folder(src, "@reports/marketing")
+    assert listed.entries == (("seo", "@reports/marketing/seo", True),) and runfiles.is_folder(src, "@reports")

@@ -10,7 +10,7 @@ import pytest
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
-from vibetrack import actors, db, mcp_server, store, taskqueue
+from vibetrack import actors, agents, db, mcp_server, store, taskqueue
 
 SRC = str(Path(__file__).parent.parent / "src")
 
@@ -115,7 +115,7 @@ def test_a_task_is_named_by_its_number_in_its_project(conn, data):
     assert mcp_server.get_task(conn, "MISC-1")["id"] == "MISC-1"
     created = mcp_server.create_task(conn, "MISC", "Second", "p")
     assert created["id"] == "MISC-2"
-    assert mcp_server.create_task(conn, "LAND", "Fourth", "p")["id"] == "LAND-4"
+    assert mcp_server.create_task(conn, "LAND", "Fourth", "p", repository="backend")["id"] == "LAND-4"
     assert {t["id"] for t in mcp_server.list_tasks(conn, project="MISC")["tasks"]} == {"MISC-1", "MISC-2"}
     assert mcp_server.add_comment(conn, "MISC-2", "hello")["id"] == "MISC-2"
     started = mcp_server.start_task(conn, "MISC-2")
@@ -296,7 +296,7 @@ def test_validation_limits(conn, data):
 
 
 def test_create_task_makes_a_one_off_in_backlog(conn, data):
-    created = mcp_server.create_task(conn, "land", "Later", "Do it later.", "sess-2")
+    created = mcp_server.create_task(conn, "land", "Later", "Do it later.", "sess-2", repository="frontend")
     assert created["status"] == "backlog" and "To do" in created["note"]
     task_id = store.task_id_by_ref(conn, created["id"])
     task = store.get_task(conn, task_id)
@@ -308,7 +308,7 @@ def test_create_task_makes_a_one_off_in_backlog(conn, data):
 
 
 def test_create_task_without_the_new_parameters_answers_as_before(conn, data):
-    created = mcp_server.create_task(conn, "LAND", "Plain", "Just this.")
+    created = mcp_server.create_task(conn, "MISC", "Plain", "Just this.")
     assert set(created) == {"id", "status", "kind", "note"}
     row = store.get_task(conn, store.task_id_by_ref(conn, created["id"]))
     assert (row["parent_id"], row["priority"], row["due_at"], row["agent_id"]) == (None, 2, None, None)
@@ -316,7 +316,7 @@ def test_create_task_without_the_new_parameters_answers_as_before(conn, data):
 
 def test_create_task_breaks_work_down(conn, data):
     backend = store.create_agent(conn, "Backend", role="API")
-    first = mcp_server.create_task(conn, "LAND", "Schema", "Add the table.")["id"]
+    first = mcp_server.create_task(conn, "LAND", "Schema", "Add the table.", repository="frontend")["id"]
     created = mcp_server.create_task(
         conn, "LAND", "API", "Expose it.", "sess-1", parent=f"LAND-{data['once']}", assignee="backend",
         priority="P1", due="2030-03-15", depends_on=[first, f"MISC-{data['other_number']}"],
@@ -368,7 +368,8 @@ def test_get_task_and_list_tasks_name_the_assignee_with_its_kind(conn, data):
     started = mcp_server.start_task(conn, once, "sess-1")
     assert started["assignee"] == {"kind": "human", "name": "Ann"}
     # create_task takes a person's name too, and the task stays theirs
-    created = mcp_server.create_task(conn, "LAND", "Call the client", "Ask about the copy.", assignee="ann")
+    created = mcp_server.create_task(conn, "LAND", "Call the client", "Ask about the copy.", assignee="ann",
+                                      repository="frontend")
     assert created["assignee"] == {"kind": "human", "name": "Ann"}
     row = store.get_task(conn, store.task_id_by_ref(conn, created["id"]))
     assert (row["assignee_id"], row["agent_id"], row["status"]) == (ann, None, "backlog")
@@ -388,13 +389,13 @@ def test_create_task_refuses_bad_breakdowns_and_saves_nothing(conn, data, kwargs
               for k, v in kwargs.items()}
     before = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
     with pytest.raises(store.Invalid, match=message):
-        mcp_server.create_task(conn, "LAND", "T", "p", **kwargs)
+        mcp_server.create_task(conn, "LAND", "T", "p", **{"repository": "frontend", **kwargs})
     assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == before
 
 
 def test_server_create_task_takes_the_new_parameters(conn, data):
     server = mcp_server.build_server()
-    plain = call(server, "create_task", {"project": "LAND", "title": "Plain", "prompt": "p"})
+    plain = call(server, "create_task", {"project": "MISC", "title": "Plain", "prompt": "p"})
     assert not plain.is_error and set(json.loads(text_of(plain))) == {"id", "status", "kind", "note"}
     sub = call(server, "create_task", {"project": "LAND", "title": "Sub", "prompt": "p",
                                        "parent": f"LAND-{data['once']}", "priority": 0,
@@ -403,7 +404,7 @@ def test_server_create_task_takes_the_new_parameters(conn, data):
     payload = json.loads(text_of(sub))
     assert (payload["parent"], payload["priority"], payload["waiting_for"]) == (
         f"LAND-{data['once']}", "P0", [f"LAND-{data['once']}"])
-    bad = call(server, "create_task", {"project": "LAND", "title": "Bad", "prompt": "p", "assignee": "Ghost"})
+    bad = call(server, "create_task", {"project": "MISC", "title": "Bad", "prompt": "p", "assignee": "Ghost"})
     assert bad.is_error and "no agent or person 'Ghost'" in text_of(bad)
 
 
@@ -584,3 +585,89 @@ def test_block_task_over_the_wire_takes_a_reason_and_nothing_else():
     schema = tools["block_task"].input_schema
     assert set(schema["properties"]) == {"id", "reason"} and set(schema["required"]) == {"id", "reason"}
     assert schema["properties"]["reason"]["minLength"] == 1
+
+
+# ------------------------------------- a new task: its repository and who does it
+
+
+def test_a_new_task_in_a_project_with_several_repositories_names_its_own(conn, data, home):
+    with pytest.raises(store.Invalid, match="LAND has several repositories: frontend, backend. Pass repository"):
+        mcp_server.create_task(conn, "LAND", "Titles", "Shorten the titles.")
+    with pytest.raises(store.Invalid, match="LAND has no repository 'landing'; it has: frontend, backend"):
+        mcp_server.create_task(conn, "LAND", "Titles", "Shorten the titles.", repository="landing")
+    api = conn.execute("SELECT id FROM repos WHERE label = 'backend'").fetchone()[0]
+    # by label, by folder name and by path
+    for name in ("Backend", "api", str(home / "api") + "/"):
+        created = mcp_server.create_task(conn, "LAND", "Titles", "Shorten the titles.", repository=name)
+        assert created["repository"] == str(home / "api")
+        assert store.get_task(conn, store.task_id_by_ref(conn, created["id"]))["repo_id"] == api
+    # a subtask works where its parent does, unless it names another
+    parent = created["id"]
+    sub = mcp_server.create_task(conn, "LAND", "Sub", "p", parent=parent)
+    assert store.get_task(conn, store.task_id_by_ref(conn, sub["id"]))["repo_id"] == api
+    # the run of such a task isolates that folder: it comes first
+    assert mcp_server.get_task(conn, created["id"])["repositories"][1]["main"] is True
+    # a project with one repository needs no name
+    assert "repository" not in mcp_server.create_task(conn, "MISC", "Plain", "p")
+
+
+def test_list_projects_says_who_a_task_can_be_given_to(conn, data):
+    seo = store.create_agent(conn, "SEO", role="SEO analyst", area="marketing")
+    listed = mcp_server.list_projects(conn)
+    assert {"name": "SEO", "direction": agents.AREA_LABELS["marketing"], "role": "SEO analyst"} in listed["agents"]
+    assert {p["key"]: p["agent"] for p in listed["projects"]} == {"LAND": "Claude", "MISC": "Claude"}
+    # a task given to nobody says who takes it and who else there is
+    plain = mcp_server.create_task(conn, "MISC", "Titles", "p")
+    assert "Nobody was named, so Claude" in plain["note"] and "SEO" in plain["note"]
+    named = mcp_server.create_task(conn, "MISC", "Titles", "p", assignee="seo")
+    assert "Nobody was named" not in named["note"] and named["assignee"] == {"kind": "agent", "name": "SEO"}
+    assert seo
+
+
+def test_a_run_of_the_task_itself_may_say_it_is_blocked_or_done(conn, data):
+    """The agent of a run follows the tracker's instructions and calls
+    block_task: it is told how the run ends, not refused as a stranger."""
+    task = data["once"]
+    conn.execute("UPDATE tasks SET status = 'in_progress' WHERE id = ?", (task,))
+    conn.execute("INSERT INTO runs (task_id, status, trigger, queued_at, session_id) VALUES (?, 'running', 'manual', ?, ?)",
+                 (task, db.now(), "run-session"))
+    conn.commit()
+    ref = f"LAND-{task}"
+    with pytest.raises(store.Invalid, match="agent is running this task"):
+        mcp_server.block_task(conn, ref, "No access.", "another-session")
+    assert mcp_server.start_task(conn, ref, "run-session")["status"] == "in_progress"
+    said = mcp_server.block_task(conn, ref, "No access to /admin.", "run-session")
+    assert said["status"] == "in_progress" and "RESULT: BLOCKED" in said["note"]
+    assert "No access to /admin." in [r[0] for r in conn.execute("SELECT body FROM comments WHERE task_id = ?", (task,))]
+    done = mcp_server.complete_task(conn, ref, "All done.", "run-session")
+    assert done["status"] == "in_progress" and "RESULT: DONE" in done["note"]
+    assert store.get_task(conn, task)["status"] == "in_progress"  # the run's end moves it
+
+
+def test_a_run_hands_its_findings_on_as_a_task_that_starts_by_itself(conn, data):
+    epic = store.create_task(conn, data["land"], "Sharing", "Share reports.", repo_id=None)
+    api_repo = conn.execute("SELECT id FROM repos WHERE label = 'backend'").fetchone()["id"]
+    review = store.create_task(conn, data["land"], "Security review", "Review, change nothing.", parent_id=epic,
+                               repo_id=api_repo)
+    store.create_agent(conn, "Backend")
+    with db.tx(conn):
+        conn.execute("INSERT INTO runs (task_id, trigger, status, queued_at, session_id) VALUES (?, 'manual', 'running', 1, 'run-sess')",
+                     (review,))
+    ref = store.ref_of(conn, review)
+    made = mcp_server.create_task(conn, "land", "Fix the findings", "1. Filter on every open.", "run-sess",
+                                  depends_on=[ref], assignee="Backend")
+    task = store.get_task(conn, store.task_id_by_ref(conn, made["id"]))
+    # queued, in the same epic and repository, waiting for the review, and told what the review found
+    assert made["status"] == "todo" and "starts by itself" in made["note"]
+    assert (task["status"], task["parent_id"], task["repo_id"]) == ("todo", epic, api_repo)
+    assert [row["id"] for row in store.dependencies(conn, task["id"])] == [review]
+    assert ref in store.follow_up_note(conn, store.get_task(conn, review)) and "create_task" in store.FOLLOW_UP_NOTE
+    # another session, or a task that does not wait for the run's own, stays a draft
+    assert mcp_server.create_task(conn, "land", "Later", "x", "other-sess", depends_on=[ref],
+                                  repository="backend")["status"] == "backlog"
+    assert mcp_server.create_task(conn, "land", "Aside", "x", "run-sess", repository="backend")["status"] == "backlog"
+    # and a run cannot flood the queue
+    for n in range(store.FOLLOW_UP_MAX - 1):
+        assert mcp_server.create_task(conn, "land", f"More {n}", "x", "run-sess", depends_on=[ref])["status"] == "todo"
+    assert mcp_server.create_task(conn, "land", "Too many", "x", "run-sess", depends_on=[ref],
+                                  repository="backend")["status"] == "backlog"

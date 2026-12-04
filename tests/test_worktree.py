@@ -259,15 +259,28 @@ def test_a_failing_worktree_add_fails_the_run_and_never_falls_back_to_the_folder
     assert user_state(repo) == before
 
 
-def test_a_repository_without_commits_fails_clearly(conn, env):
+def test_a_repository_without_commits_gets_its_first_commit(conn, env):
+    """A folder fresh from `git init` (a new user's first project): the run
+    does not fail, VibeTrack makes the first commit itself and says so."""
     empty = env / "empty"
     empty.mkdir()
     git(empty, "init", "--quiet")
+    (empty / "notes.txt").write_text("mine\n")
+    (empty / ".env").write_text("TOKEN=secret\n")
     project, task = project_task(conn, empty)
     run_id = start(conn, task)
-    assert execute(run_id) == "failed"
-    assert "no commits yet" in run_of(conn, run_id)["error"]
-    assert not (empty / "agent.txt").exists()
+    assert execute(run_id) != "failed", run_of(conn, run_id)["error"]
+    assert git(empty, "ls-files").split() == ["notes.txt"]  # the secrets file stays untracked, in place
+    assert (empty / ".env").read_text() == "TOKEN=secret\n"
+    assert git(empty, "log", "--format=%s").splitlines()[-1] == worktree.FIRST_COMMIT_MESSAGE
+    said = [c["body"] for c in conn.execute("SELECT body FROM comments WHERE task_id = ?", (task,))]
+    assert any("had no commits yet" in body and "1 file;" in body for body in said)
+    assert worktree.first_commit(empty) is None  # only once
+
+    bare = env / "bare"
+    bare.mkdir()
+    git(bare, "init", "--quiet")
+    assert worktree.first_commit(bare) == 0 and worktree.head_commit(bare)  # nothing in it: an empty commit
 
 
 def test_a_taken_branch_name_fails_the_run(conn, repo):

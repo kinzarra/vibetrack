@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% from "partials/connection_icon.html" import connection_icon %}
+{% set heading = "Change " ~ server.name if server.get("saved") else "Change " ~ database.name if database.get("saved") else "Add connection" %}
+{% block title %}{{ heading }}{% endblock %}
+{% block kind %}form{% endblock %}
+{% block content %}
+{% call page_head(heading, "Connect a repository host, a server or a database.", "lock", back=("/connections", "Connections")) %}
+  <a class="btn ghost" href="/connections">Cancel</a>
+{% endcall %}
+<div class="conn-create">
+  <section id="add" class="project-panel conn-add" aria-labelledby="add-title">
+    <h2 id="add-title">Connection type</h2>
+    <fieldset class="conn-tabs" aria-label="What you connect">
+      <legend class="sr">What you connect</legend>
+      {% for key, label, icon, hint in (("repo", "Repository", "repos", "GitHub or GitLab"), ("server", "Server", "servers", "SSH or Kubernetes"), ("database", "Database", "databases", "Read-only access")) %}
+      <label class="conn-type-option">
+        <input class="sr" type="radio" name="add-kind" value="{{ key }}"{% if add == key %} checked{% endif %}>
+        {{ connection_icon(icon) }}<span class="conn-type-copy"><strong>{{ label }}</strong><span>{{ hint }}</span></span>
+        <span class="conn-type-mark" aria-hidden="true"></span>
+      </label>
+      {% endfor %}
+    </fieldset>
+    <div class="conn-pane" data-pane="repo">
+      {% with oob=False %}{% include "partials/connections_form.html" %}{% endwith %}
+    </div>
+    <div class="conn-pane" data-pane="server">{% include "partials/server_form.html" %}</div>
+    <div class="conn-pane" data-pane="database">{% include "partials/database_form.html" %}</div>
+  </section>
+</div>
+{% endblock %}

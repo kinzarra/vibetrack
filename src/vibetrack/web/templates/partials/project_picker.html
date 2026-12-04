@@ -1,0 +1,21 @@
+{# Projects as stickers, picked through a lookup field (app.js, data-project-picker). Without scripts the
+   checkboxes themselves are the choice, so the form works the same either way. #}
+{% macro project_picker(id, projects, chosen, legend, hint=none) %}
+<fieldset class="merge-field server-set picker" data-project-picker>
+  <legend>{{ legend }}</legend>
+  <div class="picker-box" hidden>
+    <ul class="picker-chips" aria-label="Chosen projects"></ul>
+    <input class="picker-input" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false"
+           aria-controls="{{ id }}-list" aria-label="Add a project" placeholder="Type a project's name" autocomplete="off" spellcheck="false">
+    <div class="lookup-list picker-list" id="{{ id }}-list" role="listbox" aria-label="Projects" hidden></div>
+  </div>
+  <div class="picker-source">
+    {% for p in projects %}
+    <label class="server-check"><input type="checkbox" name="projects" value="{{ p.id }}" data-key="{{ p.key }}"{% if p.id in chosen %} checked{% endif %}>{{ p.name }}</label>
+    {% else %}
+    <p class="hint">Add a project first.</p>
+    {% endfor %}
+  </div>
+  {% if hint %}<p class="hint">{{ hint }}</p>{% endif %}
+</fieldset>
+{% endmacro %}

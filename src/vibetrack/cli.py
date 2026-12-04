@@ -726,7 +726,8 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--schedule", help="'daily 09:00', 'weekdays 09:00', 'mon,thu 18:30', 'every 30m'")
     add.add_argument("--model", help="model alias or id for this task")
     add.add_argument("--allowed-tools", help="tools the unattended run may use, e.g. 'Read Bash(git *)'")
-    add.add_argument("--timeout", type=int, default=1800, help="seconds before the run is killed")
+    add.add_argument("--timeout", type=int, default=None,
+                     help="seconds before the run is killed (default: the project's limit, else 1800)")
     add.add_argument("--agent", help="agent name (default: the project's agent)")
     add.set_defaults(func=cmd_task_add)
     task.add_parser("list", help="list tasks").set_defaults(func=cmd_task_list)

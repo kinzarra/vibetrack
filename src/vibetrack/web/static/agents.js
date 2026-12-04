@@ -5,6 +5,128 @@
   const form = document.querySelector(".agent-editor form.task-editor-form");
   if (!form) return;
 
+  // Keep the number field as the submitted value and the no-script fallback.
+  const parallel = form.querySelector("#a-parallel");
+  const presets = form.querySelector(".agent-parallel-presets");
+  if (parallel && presets) {
+    presets.hidden = false;
+    const syncParallel = () => presets.querySelectorAll("button").forEach(button => {
+      button.setAttribute("aria-pressed", String(button.dataset.parallel === parallel.value));
+    });
+    presets.addEventListener("click", event => {
+      const button = event.target.closest("[data-parallel]");
+      if (!button) return;
+      parallel.value = button.dataset.parallel;
+      parallel.dispatchEvent(new Event("input", { bubbles: true }));
+      parallel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    parallel.addEventListener("input", syncParallel);
+    parallel.addEventListener("change", syncParallel);
+    syncParallel();
+  }
+
+  // Enhance the native select; it still owns form submission and works without JS.
+  const recipient = form.querySelector("#a-escalate");
+  if (recipient) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "agent-recipient";
+    recipient.before(wrapper);
+    wrapper.append(recipient);
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.id = "a-escalate-trigger";
+    trigger.className = "agent-recipient-trigger";
+    trigger.setAttribute("role", "combobox");
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.setAttribute("aria-controls", "a-escalate-options");
+    trigger.setAttribute("aria-describedby", recipient.getAttribute("aria-describedby"));
+    if (recipient.hasAttribute("aria-invalid")) trigger.setAttribute("aria-invalid", "true");
+    const label = form.querySelector('label[for="a-escalate"]');
+    if (label) {
+      label.id = "a-escalate-label";
+      label.htmlFor = trigger.id;
+      trigger.setAttribute("aria-labelledby", label.id + " a-escalate-value");
+    }
+    const value = document.createElement("span");
+    value.id = "a-escalate-value";
+    trigger.append(value);
+    const list = document.createElement("div");
+    list.id = "a-escalate-options";
+    list.className = "agent-recipient-options";
+    list.setAttribute("role", "listbox");
+    list.setAttribute("aria-label", "When blocked, tell");
+    list.hidden = true;
+    const options = Array.from(recipient.options);
+    let active = recipient.selectedIndex;
+    const items = options.map((option, index) => {
+      const item = document.createElement("div");
+      item.id = "a-escalate-option-" + index;
+      item.className = "agent-recipient-option";
+      item.setAttribute("role", "option");
+      item.textContent = option.textContent;
+      item.addEventListener("click", () => {
+        recipient.selectedIndex = index;
+        recipient.dispatchEvent(new Event("change", { bubbles: true }));
+        close();
+        trigger.focus();
+      });
+      list.append(item);
+      return item;
+    });
+    function syncRecipient() {
+      value.textContent = options[recipient.selectedIndex].textContent;
+      items.forEach((item, index) => item.setAttribute("aria-selected", String(index === recipient.selectedIndex)));
+    }
+    function highlight(index) {
+      active = Math.max(0, Math.min(items.length - 1, index));
+      items.forEach((item, i) => item.classList.toggle("is-active", i === active));
+      trigger.setAttribute("aria-activedescendant", items[active].id);
+      items[active].scrollIntoView({ block: "nearest" });
+    }
+    function open() {
+      list.hidden = false;
+      wrapper.classList.toggle("opens-up", innerHeight - trigger.getBoundingClientRect().bottom < 280 && trigger.getBoundingClientRect().top > 280);
+      trigger.setAttribute("aria-expanded", "true");
+      highlight(recipient.selectedIndex);
+    }
+    function close() {
+      list.hidden = true;
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.removeAttribute("aria-activedescendant");
+    }
+    trigger.addEventListener("click", () => list.hidden ? open() : close());
+    let search = "";
+    let searchTime = 0;
+    trigger.addEventListener("keydown", event => {
+      if (event.key === "Tab") { close(); return; }
+      if (event.key === "Escape") { event.preventDefault(); close(); return; }
+      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+        event.preventDefault();
+        if (list.hidden) open();
+        else highlight(event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : active + (event.key === "ArrowDown" ? 1 : -1));
+      } else if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        if (list.hidden) open();
+        else items[active].click();
+      } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        const now = Date.now();
+        search = (now - searchTime < 700 ? search : "") + event.key.toLowerCase();
+        searchTime = now;
+        if (list.hidden) open();
+        const match = options.findIndex(option => option.textContent.trim().toLowerCase().startsWith(search));
+        if (match >= 0) highlight(match);
+      }
+    });
+    document.addEventListener("pointerdown", event => { if (!wrapper.contains(event.target)) close(); });
+    wrapper.addEventListener("focusout", event => { if (!wrapper.contains(event.relatedTarget)) close(); });
+    recipient.addEventListener("change", syncRecipient);
+    wrapper.append(trigger, list);
+    recipient.hidden = true;
+    syncRecipient();
+  }
+
   // ---- role: the stickers fill the single role field
   const role = form.querySelector("#a-role");
   const roleChips = form.querySelector(".agent-role-chips");

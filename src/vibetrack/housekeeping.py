@@ -143,6 +143,8 @@ def prune_worktrees(conn, now: float | None = None, days: int | None = None) -> 
                 continue
             if not worktree.is_worktree_root(entry.path):
                 continue  # not a worktree (any more): not ours to delete
+            if worktree.processes_in(entry.path):
+                continue  # a server the agent left running lives there: next time
             try:
                 worktree.save_changes(entry.path, f"VibeTrack: unsaved changes of run {entry.name}, kept before cleanup")
             except worktree.WorktreeError as exc:

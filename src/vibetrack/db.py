@@ -87,6 +87,40 @@ def columns_of(conn: sqlite3.Connection, table: str) -> list[str]:
     return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
 
 
+def agent_area(conn: sqlite3.Connection) -> None:
+    """agents.area: see the text of the migration below. Agents that exist
+    get the direction their role's title points to. A no-op on a database
+    that already has the column."""
+    from vibetrack import agents  # no import cycle at call time
+
+    if "area" in columns_of(conn, "agents"):
+        return
+    conn.execute("ALTER TABLE agents ADD COLUMN area TEXT")
+    for row in conn.execute("SELECT id, role FROM agents").fetchall():
+        conn.execute("UPDATE agents SET area = ? WHERE id = ?", (agents.guess_area(row[1]), row[0]))
+
+
+def agent_palette(conn: sqlite3.Connection) -> None:
+    """Expand the palette while preserving every agent column, index and reference."""
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agents'").fetchone()[0]
+    expanded, count = re.subn(r"color BETWEEN 0 AND 7", "color BETWEEN 0 AND 15", sql)
+    if not count:
+        if "color BETWEEN 0 AND 15" in sql:
+            return
+        raise ValueError("unrecognized agents color constraint")
+    expanded = re.sub(r'CREATE TABLE ["`\[]?agents["`\]]?', "CREATE TABLE agents_palette", expanded, count=1, flags=re.I)
+    kept = [row[0] for row in conn.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name = 'agents' AND type IN ('index', 'trigger') "
+        "AND sql IS NOT NULL ORDER BY type, name")]
+    conn.execute(expanded)
+    columns = ", ".join(columns_of(conn, "agents"))
+    conn.execute(f"INSERT INTO agents_palette ({columns}) SELECT {columns} FROM agents")
+    conn.execute("DROP TABLE agents")
+    conn.execute("ALTER TABLE agents_palette RENAME TO agents")
+    for statement in kept:
+        conn.execute(statement)
+
+
 def blocked_status(conn: sqlite3.Connection) -> None:
     """Blocked: see the text of the migration below. Every step first looks at
     what the database already has, so it can run on a database where
@@ -225,6 +259,18 @@ def trusted_actions(conn: sqlite3.Connection) -> None:
     below. A no-op on a database that already has the columns."""
     add_column_if_missing(conn, "projects", "trust", "TEXT")
     add_column_if_missing(conn, "runs", "refused", "TEXT")
+
+
+def project_run_timeout(conn: sqlite3.Connection) -> None:
+    """projects.run_timeout: see the text of the migration below. A no-op on
+    a database that already has it."""
+    add_column_if_missing(conn, "projects", "run_timeout", "INTEGER")
+
+
+def run_kept(conn: sqlite3.Connection) -> None:
+    """runs.kept_at: see the text of the migration below. A no-op on a
+    database that already has it."""
+    add_column_if_missing(conn, "runs", "kept_at", "INTEGER")
 
 
 def deploy_tracking(conn: sqlite3.Connection) -> None:
@@ -1120,6 +1166,22 @@ MIGRATIONS = [
     # keeps the name, written when the agent is deleted.
     Procedure("""runs.deleted_agent: the name of the agent that ran it, written when that agent is deleted.""",
               run_deleted_agent),
+    # v36: how long a run of the project's tasks may take, in seconds, for a
+    # task that sets no time limit of its own (NULL: the built-in half hour).
+    # A project whose work waits for a render or a long build asks for more.
+    Procedure("""projects.run_timeout: the time limit of a run, in seconds, for new tasks of the project
+    that set none of their own.""", project_run_timeout),
+    # v37: the person closed the task without merging what its run changed,
+    # on purpose (the result lives elsewhere: a rendered file, an answer).
+    # The changes stay on the run's branch, and nothing warns about them.
+    Procedure("""runs.kept_at: when the person closed the task without merging this run's changes, which stay
+    on its branch.""", run_kept),
+    Procedure("""Agent palette: rebuild agents with color BETWEEN 0 AND 15, preserving all columns,
+    indexes, triggers and references; existing colors keep their original values.""", agent_palette),
+    # v39: the direction an agent works in (engineering, design, marketing,
+    # product, general): the Agents page and the role gallery are grouped by it.
+    Procedure("""agents.area: the direction the agent works in; existing agents get the one their role's
+    title points to.""", agent_area),
 ]
 
 

@@ -78,7 +78,7 @@
         {% if r.ready and r.connection and r.connection.login %}<p class="delivery-repo-note muted">Connected to {{ r.host }} as @{{ r.connection.login }}.</p>{% endif %}
         {% if not r.ready %}
         <p class="delivery-repo-note">{{ r.reason or "Something is missing." }}
-          {% if r.host %}<a href="/connections?host={{ r.host|urlencode }}{% if r.provider %}&amp;kind={{ r.provider }}{% endif %}">{{ "Connect " ~ r.host if not (r.connection and r.connection.source != "none") else "Open Connections" }}</a>{% endif %}</p>
+          {% if r.host %}<a href="/connections/new?host={{ r.host|urlencode }}{% if r.provider %}&amp;kind={{ r.provider }}{% endif %}">{{ "Connect " ~ r.host if not (r.connection and r.connection.source != "none") else "Open Connections" }}</a>{% endif %}</p>
         {% endif %}
       </li>
       {% endfor %}

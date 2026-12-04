@@ -13,8 +13,8 @@ from collections import deque
 from pathlib import Path
 
 from vibetrack import (
-    access, actors, agents, attachments, db, delivery, deploys, mergequeue, paths, plans, repolock, reviews, router, store,
-    taskqueue, trust, usage, worktree,
+    access, actors, agents, attachments, db, delivery, deploys, mergequeue, paths, plans, repolock, reports, reviews, router,
+    servers, store, taskqueue, trust, usage, worktree,
 )
 
 MAX_ATTEMPTS = 3
@@ -37,7 +37,8 @@ DEFERRED = "deferred"
 SYSTEM_NOTE = (
     "You are running unattended as a VibeTrack task: nobody can answer "
     "questions or approve prompts. Do the task, then finish with a short "
-    "summary of the outcome. Work economically: read only the files the task "
+    "summary of the outcome. Write that summary, and every comment and report "
+    "meant for the owner, in the language the task is written in. Work economically: read only the files the task "
     "needs, and while you iterate run only the tests that cover your change; "
     "run the full test suite once, before you finish. "
     "End your final message with exactly one line: "
@@ -58,7 +59,8 @@ SYSTEM_NOTE = (
 PLAN_REPLY_NOTE = (
     "The person read your plan and wrote:\n\n{message}\n\n"
     "Answer with the revised plan: a short summary and exactly one ```json block "
-    "in the same shape as before, then the RESULT line."
+    "in the same shape as before, then the RESULT line. Keep the plan in the "
+    "language the epic is written in, unless the person asks for another."
 )
 
 # One run's log is the whole `claude` stream, which can hold base64 screenshots
@@ -420,8 +422,8 @@ def deny_rules(task_id: int | None = None) -> list[str]:
              "settings.json*", "logs/**", "attachments/**")
     rules += [f"Edit({root}/{pattern})" for pattern in fixed]
     for entry in sorted(home.iterdir(), key=lambda e: e.name):
-        if entry.name == WORKTREES:
-            continue
+        if entry.name in (WORKTREES, reports.FOLDER):
+            continue  # reports: the agents' own files for the owner (reports.py)
         rules.append(f"Edit({root}/{entry.name})")
         if entry.is_dir() and not entry.is_symlink():
             rules.append(f"Edit({root}/{entry.name}/**)")
@@ -476,6 +478,9 @@ def pick_model(conn, task, run, settings: dict, planning: bool) -> tuple[dict, s
     return settings, None, None
 
 
+SKILL_PACK = Path(__file__).parent / "skill_pack"
+
+
 def build_command(
     claude: str, task, session_id: str, extra_dirs: list[str], note: str | None = None,
     resume: bool = False, settings: dict | None = None, deny: list[str] | None = None,
@@ -516,6 +521,8 @@ def build_command(
         cmd.append(f"--allowed-tools={settings['allowed_tools']}")
     if settings["use_browser"]:
         cmd += ["--chrome"]
+    if SKILL_PACK.is_dir():
+        cmd.append(f"--plugin-dir={SKILL_PACK}")  # VibeTrack's own skills (roles.PACK), as `vibetrack:<name>`
     for directory in extra_dirs:
         cmd.append(f"--add-dir={directory}")
     return cmd
@@ -697,6 +704,8 @@ def settle_empty(created, place, outcome: str | None) -> str | None:
     person closes the task or sends it back; see `runchanges.close_empty`),
     and an agent that gave no verdict is taken to have stopped: `blocked`.
     One that said DONE keeps it (some tasks are answers, not changes).
+    The folder stays while something the agent started still runs from it (a
+    local server it was asked to leave up): housekeeping removes it later.
     Returns the outcome."""
     try:
         empty = worktree.changes(place.top, created.base, created.branch, created.root).empty
@@ -704,10 +713,11 @@ def settle_empty(created, place, outcome: str | None) -> str | None:
         return outcome
     if not empty:
         return outcome
-    try:
-        worktree.remove(created.root, repo=place.top)
-    except worktree.WorktreeError:
-        pass
+    if not worktree.processes_in(created.root):
+        try:
+            worktree.remove(created.root, repo=place.top)
+        except worktree.WorktreeError:
+            pass
     return outcome or "blocked"
 
 
@@ -798,6 +808,15 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     if place is not None:
         was_resume = resume
         try:
+            started = worktree.first_commit(place.top)  # a repository fresh from `git init`
+            if started is not None:
+                with db.tx(conn):
+                    store.add_comment(
+                        conn, task["id"],
+                        f"The repository had no commits yet, and a run needs one to work from, so VibeTrack made the "
+                        f"first commit in `{place.top}` ({started} file{'' if started == 1 else 's'}; files that "
+                        "usually hold secrets, like `.env`, were left out). Nothing was pushed anywhere.",
+                        actors.system_id(conn))
             # a run after the usage limit goes back to the worktree even when its
             # session is gone; a run of the merge queue always works where the merge is
             again = prior if resume or merging or reviewing or keeping or run["trigger"] == "limit" else None
@@ -848,7 +867,18 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     extra_dirs = [path for path, _ in others if path != str(cwd)]
     extra_dirs += [str(attachments.root())] if attachments.live_rows(conn, task["id"]) else []
     # what the owner lets agents do without asking does not apply to a run that only looks
-    trusted = None if verifying else project["trust"]
+    trusted = None if verifying else servers.with_trust(task["project_id"], project["trust"])
+    # Reports and plans for the owner are kept out of the repositories (reports.py).
+    report_dir = None if verifying else reports.folder(conn, task["project_id"])
+    if report_dir is not None:
+        extra_dirs.append(str(report_dir))
+        note = "\n\n".join(filter(None, [note, reports.note(report_dir)]))
+        settings = reports.with_access(settings, report_dir)
+    # A run that works on a one-off task hands on what it may not fix itself (store.FOLLOW_UP_NOTE);
+    # a planning, review or deploy-check run has its own way to answer.
+    handing = task["kind"] == "once" and not (planning or verifying or reviewing)
+    note = "\n\n".join(filter(None, [note, store.inherited_note(conn, task),
+                                       store.follow_up_note(conn, task) if handing else None])) or None
     cmd = build_command(claude, task, session_id, extra_dirs, note, resume, settings, deny, trusted)
     try:
         log = RunLog(paths.open_private(log_path, "w"))
@@ -925,7 +955,10 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
 
     # `finish` turns any non-ok end of a run the user asked to stop into `cancelled`.
     if timed_out.is_set():
-        status, error = "timeout", f"killed after {task['timeout_sec']}s"
+        status, error = "timeout", (
+            f"killed after {task['timeout_sec']}s: the run took longer than the task's time limit. If the work "
+            "needs more (a render, a long build), raise Timeout under Edit task, or the limit of the whole "
+            "project under Projects, then reply to continue.")
     elif stopping.is_set() and exit_code != 0:
         status, error = "interrupted", "the scheduler stopped during the run; the agent continues in a new run"
     elif exit_code == 0 and result is not None and not result.get("is_error"):

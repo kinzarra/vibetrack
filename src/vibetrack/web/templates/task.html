@@ -33,8 +33,10 @@
     </section>
     {% endif %}
     {% if not recurring %}{% with pr=d.pull_request, way=d.delivery_way, v=v_pr %}{% include "partials/pull_request.html" %}{% endwith %}{% endif %}
+    {% if left_running %}{% include "partials/left_running.html" %}{% endif %}
     {% if d.review %}{% include "partials/review_panel.html" %}{% elif d.blocked %}{% include "partials/blocked_panel.html" %}{% endif %}
     {% if d.epic %}{% include "partials/epic_panel.html" %}{% endif %}
+    {% if d.continue_agents %}{% include "partials/task_continue.html" %}{% endif %}
     <section aria-labelledby="h-prompt">
       <h2 id="h-prompt">Prompt<button type="button" class="btn sm copy ghost h-copy" data-copy="{{ t.prompt }}">Copy text</button></h2>
       {% if d.prompt_long %}

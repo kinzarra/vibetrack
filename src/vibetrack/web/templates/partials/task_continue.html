@@ -1,0 +1,23 @@
+{# The next step of a finished task, as a new task for another agent (store.continue_task). #}
+<details id="task-continue" class="project-panel task-continue">
+  <summary>Continue in a new task</summary>
+  <form method="post" action="/tasks/{{ d.task.id }}/continue" class="task-continue-form">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <p class="hint">The next step goes to another agent as a task of its own. Its agent is given this task's text and final report, so you only write what to do next.</p>
+    <div class="merge-field">
+      <label for="continue-agent">Who does it</label>
+      <select id="continue-agent" name="agent_id">
+        <option value="">The project's agent</option>
+        {% for a in d.continue_agents %}<option value="{{ a.id }}">{{ a.name }}{% if a.role %} · {{ a.role }}{% endif %}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="merge-field">
+      <label for="continue-body">What to do next</label>
+      <textarea id="continue-body" name="body" rows="3" maxlength="20000" required placeholder="Assemble the video from the approved script, voice and frames"></textarea>
+    </div>
+    <div class="merge-footer">
+      <span class="hint">{% if d.task.status == "done" %}It starts right away.{% else %}It starts once this task is closed.{% endif %}</span>
+      <button class="btn" type="submit">Create the task</button>
+    </div>
+  </form>
+</details>

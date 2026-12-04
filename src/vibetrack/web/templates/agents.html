@@ -13,9 +13,14 @@
     <a class="btn primary" href="/agents/new">{{ plus() }} New agent</a>
   </div>
 {% endcall %}
-<div class="pgrid agrid">
-{% for c in cards %}{% include "partials/agent_card.html" %}{% endfor %}
-</div>
+{% for g in groups %}
+<section class="agent-group" aria-labelledby="agent-group-{{ g.key }}">
+  <h2 class="agent-group-title area-{{ g.key }}" id="agent-group-{{ g.key }}"><span class="agent-group-dot" aria-hidden="true"></span>{{ g.name }}<span class="agent-group-count">{{ g.cards|length }}</span></h2>
+  <div class="pgrid agrid">
+  {% for c in g.cards %}{% include "partials/agent_card.html" %}{% endfor %}
+  </div>
+</section>
+{% endfor %}
 
 {# People: hidden while the owner works alone; it shows again once a second person exists. #}
 {% if people|length > 1 %}

@@ -153,7 +153,7 @@ def test_the_secret_is_private_and_kept_across_app_instances(home):
     assert mode(path) == 0o600 and len(value) >= 40
     client = logged_in(first, BASE)
     second = create_app(PORT)
-    assert session.secret() == value and first.state.token != second.state.token
+    assert session.secret() == value and first.state.token == second.state.token  # open pages keep working
     # the session is in the database, so a restarted dashboard still knows it
     again = TestClient(second, base_url=BASE, cookies=dict(client.cookies))
     assert again.get("/").status_code == 200
@@ -648,3 +648,11 @@ def test_a_folder_without_git_gets_a_warning(client, conn, data):
     (data["repo"] / ".git").mkdir()
     assert "not a git repository" not in client.get("/projects").text
     assert "Not a git repository" not in client.get(f"/projects/{data['project']}/edit").text
+
+
+def test_forms_of_a_page_left_open_work_after_a_restart(home, conn):
+    """The daemon restarts (an update, `vibetrack restart`): the token in a
+    page that was open stays valid, so its buttons do not fail with 403."""
+    first, second = create_app(), create_app()  # two processes of the same installation
+    assert first.state.token == second.state.token == session.form_token()
+    assert session.secret() not in first.state.token and len(first.state.token) == 64

@@ -1097,7 +1097,7 @@ def test_markdown_links_bare_addresses():
     def link(url):
         return f'<a href="{url}" rel="noopener noreferrer" target="_blank">{url}</a>'
 
-    mr = "https://gitlab.com/vbtnl/landing/-/merge_requests/55"
+    mr = "https://gitlab.com/acme/landing/-/merge_requests/55"
     assert link(mr) in str(markdown.render(f"MR: {mr}"))
     # sentence punctuation and brackets stay outside the link
     assert link(mr) + "." in str(markdown.render(f"See {mr}."))
@@ -1872,3 +1872,19 @@ def test_a_person_s_task_in_review_can_be_approved_or_sent_back(client, conn, da
                 headers={"HX-Request": "true"})
     assert conn.execute("SELECT status FROM tasks WHERE id = ?", (once,)).fetchone()[0] == "in_progress"
     assert conn.execute("SELECT count(*) FROM runs WHERE task_id = ? AND trigger != 'manual'", (once,)).fetchone()[0] == 0
+
+
+def test_a_project_page_sets_the_time_limit_of_a_run(client, conn, data, token):
+    project = conn.execute("SELECT id FROM projects").fetchone()["id"]
+    edit = f"/projects/{project}/edit"
+    page = client.get(edit).text
+    assert "Time limit of a run" in page and 'name="run_timeout"' in page
+    saved = client.post(f"/projects/{project}/timeout", data={"_token": token, "next": edit, "run_timeout": "120"},
+                        headers={"HX-Request": "true"})
+    assert saved.status_code == 200 and "Time limit saved." in saved.text and 'value="120"' in saved.text
+    assert store.project_timeout(conn, project) == 7200
+    refused = client.post(f"/projects/{project}/timeout", data={"_token": token, "next": edit, "run_timeout": "999"},
+                          headers={"HX-Request": "true"})
+    assert refused.status_code == 422 and "between 1 and 240 minutes" in refused.text
+    # a new task made from the form with the field left blank takes the project's limit
+    assert 'placeholder="Project limit"' in client.get("/tasks/new?kind=once").text

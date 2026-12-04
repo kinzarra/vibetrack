@@ -73,6 +73,10 @@ WAIT_SEC = 10 * 60  # nothing started for the merge commit by then: `none`
 LIMIT_SEC = 60 * 60  # still running then (since the merge): `unknown`
 LOG_TAIL = 1500  # characters of a failed job's log in the note
 TEXT_MAX = 4000
+# A failed run is often run again on the host (a flaky build, a network
+# error) and passes: a failed row is looked at again this often, for this long.
+RECHECK_SEC = 5 * 60
+RECHECK_FOR_SEC = 24 * 60 * 60
 ACCOUNT_MAX = 2500
 
 # A check of the live system only reads and looks: these are all it is allowed
@@ -151,8 +155,9 @@ def failed_deploys(conn) -> list:
 
 def due(conn, now: int) -> list:
     return conn.execute(
-        "SELECT * FROM pull_requests WHERE state = 'merged' AND deploy_state IN ('waiting', 'running') "
-        "AND COALESCE(next_poll_at, 0) <= ? ORDER BY id", (now,)).fetchall()
+        "SELECT * FROM pull_requests WHERE state = 'merged' AND COALESCE(next_poll_at, 0) <= ? "
+        "AND (deploy_state IN ('waiting', 'running') OR (deploy_state = 'failed' AND next_poll_at IS NOT NULL "
+        "AND COALESCE(deploy_finished_at, 0) > ?)) ORDER BY id", (now, now - RECHECK_FOR_SEC)).fetchall()
 
 
 # -------------------------------------------------------------- watching
@@ -180,6 +185,9 @@ def look(conn, row, now: int | None = None) -> None:
     now = db.now() if now is None else now
     elapsed = now - (row["deploy_started_at"] or now)
     base = row["base_branch"] or ""
+    if row["deploy_state"] == "failed":
+        look_again(conn, row, now)
+        return
     try:
         host = host_of(row)
         runs = host.commit_runs(row["repo_slug"], row["merge_sha"], base)
@@ -235,6 +243,46 @@ def look(conn, row, now: int | None = None) -> None:
     link = f" ({last.url})" if last.url else ""
     end(conn, row, "deployed", url=last.url, finished_at=finished,
         text=f"Deployed: {names(row, runs)} finished on `{base}` for `{short(row)}`{link}.")
+
+
+def look_again(conn, row, now: int) -> None:
+    """A row whose run failed: was it run again on the host? Passing now
+    means deployed after all, and the task that the failure sent back to
+    Review is Done again (when nobody took it up meanwhile); running again
+    means a sooner look; still failing changes nothing and says nothing new."""
+    try:
+        runs = host_of(row).commit_runs(row["repo_slug"], row["merge_sha"], row["base_branch"] or "")
+    except prhost.HostError:
+        runs = None
+    if runs and not [r for r in runs if r.state == "failing"]:
+        if [r for r in runs if r.state in ("pending", "held")]:
+            with db.tx(conn):  # being run again: look sooner (the row stays failed until it passes)
+                delivery._set(conn, row["id"], next_poll_at=now + delivery.POLL_SEC)
+            return
+        if all(r.state == "passing" for r in runs):
+            last = max(runs, key=lambda r: delivery.stamp(r.at))
+            link = f" ({last.url})" if last.url else ""
+            with db.tx(conn):
+                task = store.get_task(conn, row["task_id"])
+                # Review only because this deploy failed: work done on the task since (a run, a newer pull
+                # request) is waiting for the owner, and a late green pipeline must not close it.
+                since = conn.execute(
+                    "SELECT (SELECT COUNT(*) FROM runs WHERE task_id = :t AND queued_at > :at) + "
+                    "(SELECT COUNT(*) FROM pull_requests WHERE task_id = :t AND id > :row) AS n",
+                    {"t": task["id"], "at": row["deploy_finished_at"] or 0, "row": row["id"]}).fetchone()["n"]
+                back = task["status"] == "review" and not since and not store.has_active_run(conn, task["id"])
+                if back:
+                    conn.execute("UPDATE tasks SET status = 'done', updated_at = ? WHERE id = ? AND status = 'review'",
+                                 (db.now(), task["id"]))
+                # as `end` does for `deployed`, inside this transaction
+                finish(conn, row, "deployed", url=last.url, finished_at=int(delivery.stamp(last.at)) or now)
+                note(conn, row["task_id"], (
+                    f"Deployed after all: {names(row, runs)} was run again on `{row['base_branch']}` for "
+                    f"`{short(row)}` and passed{link}." + (" The task is Done again." if back else "")))
+                queue_check(conn, delivery.get(conn, row["id"]))
+            return
+    with db.tx(conn):
+        delivery._set(conn, row["id"], next_poll_at=now + RECHECK_SEC)
 
 
 def wait(conn, row, state: str, url: str | None = None) -> None:
@@ -307,7 +355,7 @@ def finish(conn, row, state: str, url: str | None = None, finished_at: int | Non
            error: str | None = None) -> None:
     delivery._set(conn, row["id"], deploy_state=state, deploy_url=url or row["deploy_url"],
                   deploy_finished_at=finished_at or db.now(), deploy_error=(error or None) and error[:TEXT_MAX],
-                  poll_errors=0, next_poll_at=None)
+                  poll_errors=0, next_poll_at=db.now() + RECHECK_SEC if state == "failed" else None)
 
 
 def trouble(conn, row, errors: int, name: str) -> None:

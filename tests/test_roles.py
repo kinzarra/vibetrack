@@ -14,7 +14,7 @@ import pytest
 
 from conftest import logged_in
 
-from vibetrack import access, agent_import, agents, db, roles, store
+from vibetrack import access, agent_import, agents, db, roles, runner, store
 from vibetrack.web import agent_routes
 from vibetrack.web.app import create_app
 
@@ -124,11 +124,14 @@ You review code. Report findings with file and line.
 
 def test_builtin_roles_load_and_validate():
     library = roles.load()
-    assert len(library) == 14
+    assert len(library) == 28
     titles = {r["role"] for r in library}
     for title in ("Backend engineer", "Frontend engineer", "UI/UX designer", "Code reviewer", "QA engineer",
-                  "DevOps engineer", "SEO analyst", "Researcher", "Copywriter", "Product manager", "Data analyst",
-                  "Software architect", "Engineering team lead"):
+                  "DevOps engineer", "SEO analyst", "Growth marketer: YouTube and SEO", "Researcher", "Copywriter", "Product manager", "Data analyst",
+                  "Software architect", "Engineering team lead", "Junior developer", "Full-stack engineer", "Mobile engineer",
+                  "Database engineer", "Security engineer", "Debugging engineer", "Technical writer", "UX designer",
+                  "Brand designer", "Motion designer", "Landing page designer", "Social media manager",
+                  "Video scriptwriter"):
         assert title in titles
     for r in library:
         lines = [line for line in r["instructions"].splitlines() if line.strip()]
@@ -159,10 +162,11 @@ def test_builtin_roles_load_and_validate():
     ('model = "x y"', "model"),
     ('access = "bypassPermissions"', "access mode"),
     ('rules = "one line"', "8-15 lines"),
+    ('area = "sales"', "area must be"),
 ])
 def test_a_broken_library_fails_loudly(tmp_path, bad, message):
     good = {
-        "key": '"x"', "name": '"X"', "role": '"Tester"', "summary": '"s"', "color": "1", "model": '"sonnet"',
+        "key": '"x"', "area": '"engineering"', "name": '"X"', "role": '"Tester"', "summary": '"s"', "color": "1", "model": '"sonnet"',
         "effort": '"high"', "access": '"auto"', "stickers": '["files"]',
         "rules": '"""\n' + "\n".join(f"Rule {n}." for n in range(9)) + '\n"""',
     }
@@ -205,7 +209,7 @@ def test_role_prefills_the_form(client, conn):
     assert "Bash(git diff *)" in form
     backend = client.get("/agents/new?role=backend").text
     assert 'name="tool_preset" value="files" checked' in backend and 'name="tool_preset" value="shell" checked' in backend
-    assert 'value="browser" aria-describedby="browser-hint" checked' not in backend
+    assert 'value="browser" aria-describedby="browser-hint" checked' in backend  # on by default; the owner unticks it
     assert client.get("/agents/new?role=nope").status_code == 404
 
 
@@ -278,6 +282,43 @@ def test_role_and_rule_stickers(client, conn):
     assert 'data-role="QA engineer" aria-pressed="true"' in edit and "is-custom" not in edit
 
 
+def own_skills() -> list[str]:
+    """The user's skills, without VibeTrack's own pack."""
+    return [name for name in roles.installed_skills() if not name.startswith(roles.PACK_PREFIX)]
+
+
+def test_the_skill_pack_is_whole_and_every_role_finds_its_skills():
+    """Every skill a built-in role names ships in VibeTrack's pack (but
+    `frontend-design`, a plugin of the user's), and every skill of the pack
+    is a readable SKILL.md named after its folder, in English."""
+    pack = roles.pack_skills()
+    folders = sorted(p.name for p in (roles.PACK / "skills").iterdir() if p.is_dir())
+    assert pack == [roles.PACK_PREFIX + name for name in folders] and len(pack) >= 36
+    assert json.loads((roles.PACK / ".claude-plugin" / "plugin.json").read_text())["name"] == "vibetrack"
+    for name in folders:
+        text = (roles.PACK / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
+        meta, body = agent_import.frontmatter(text)
+        assert meta.get("name") == name and len(meta.get("description") or "") > 40, name
+        assert 15 <= len(body.splitlines()) <= 120 and text.isascii(), name
+        assert not any(word in text for word in ("Claude", "Anthropic")), name
+    used = set()
+    for role in roles.load():
+        for skill in role["skills"]:
+            if skill != "frontend-design":
+                assert roles.PACK_PREFIX + skill in pack, (role["key"], skill)
+                used.add(skill)
+        assert role["skills"], role["key"]
+    assert used == set(folders)  # no skill that no role uses
+
+
+def test_a_run_loads_the_skill_pack():
+    task = {"id": 1, "title": "t", "model": None, "allowed_tools": None, "permission_mode": None, "use_browser": 0}
+    cmd = runner.build_command("claude", task, "s", [], settings={
+        "model": None, "effort": None, "allowed_tools": None, "permission_mode": "auto", "use_browser": 0,
+        "instructions": "", "name": None, "role": None})
+    assert f"--plugin-dir={roles.PACK}" in cmd
+
+
 def test_installed_skills_are_listed(config):
     write_skill(config / "skills", "pdf-tools")
     write_skill(config / "skills", "folder-name", title="named-skill")
@@ -294,14 +335,14 @@ def test_installed_skills_are_listed(config):
     }}))
     (config / "settings.json").write_text(json.dumps({"enabledPlugins": {
         "design@mkt": True, "off@mkt": False, "escape@mkt": True}}))
-    assert roles.installed_skills() == ["named-skill", "pdf-tools", "design:frontend-design"]
+    assert own_skills() == ["named-skill", "pdf-tools", "design:frontend-design"]
     assert roles.matching_skills(["frontend-design"], roles.installed_skills()) == ["design:frontend-design"]
     (config / "plugins" / "installed_plugins.json").write_text("{broken")
-    assert roles.installed_skills() == ["named-skill", "pdf-tools"]
+    assert own_skills() == ["named-skill", "pdf-tools"]
 
 
 def test_no_skills_without_a_config(home):
-    assert roles.installed_skills() == []
+    assert own_skills() == []
 
 
 def test_skills_line_round_trips(client, conn, config):
@@ -342,7 +383,7 @@ def test_split_and_join_skills():
 
 def test_designer_prechecks_frontend_design_when_installed(client, config):
     form = client.get("/agents/new?role=designer").text
-    assert 'name="skill"' not in form and "frontend-design skill is available" in form
+    assert 'value="frontend-design"' not in form and 'value="vibetrack:design-screen" checked' in form
     write_skill(config / "skills", "frontend-design")
     form = client.get("/agents/new?role=designer").text
     assert 'name="skill" value="frontend-design" checked' in form
@@ -634,3 +675,33 @@ def test_existing_agent_flow_works_with_the_new_routes(client, conn):
     for url in ("/agents", f"/agents/{evil}/edit", "/agents/new", "/agents/new?blank=1"):
         text = client.get(url).text
         assert "<script>alert" not in text and "<b>x</b>" not in text, url
+
+
+def test_agents_roles_and_skills_are_grouped_by_direction(client, conn):
+    """Every role and every skill of the pack has a direction; the Agents
+    page, the gallery and the skills of the form show them in those groups."""
+    assert {r["area"] for r in roles.load()} == {"engineering", "design", "marketing", "product"}
+    grouped = [name for names in roles.SKILL_AREAS.values() for name in names]
+    assert sorted(roles.PACK_PREFIX + n for n in grouped) == roles.pack_skills() and len(set(grouped)) == len(grouped)
+    for title, area in (("Backend engineer", "engineering"), ("UI/UX designer", "design"), ("Copywriter", "marketing"),
+                        ("Growth marketer: YouTube and SEO", "marketing"), ("Product Owner", "product"),
+                        ("Technical writer", "engineering"), ("General", "general"), ("", "general")):
+        assert agents.guess_area(title) == area, title
+    made = store.create_agent(conn, "Pixel", role="Brand designer")
+    assert agents.get(conn, made)["area"] == "design"  # nobody picked: from the role's title
+    store.create_agent(conn, "Ada", role="Backend engineer", area="product")
+    page = client.get("/agents").text
+    assert page.index('id="agent-group-design"') < page.index('id="agent-group-product"')
+    assert 'id="agent-group-marketing"' not in page  # an empty group is not shown
+    gallery = client.get("/agents/new").text
+    assert gallery.index('id="role-group-engineering"') < gallery.index('id="role-group-design"') \
+        < gallery.index('id="role-group-marketing"') < gallery.index('id="role-group-product"') \
+        < gallery.index('id="role-group-own"')
+    form = client.get(f"/agents/{made}/edit").text
+    assert 'name="area" value="design" checked' in form
+    assert form.index('id="skills-design"') < form.index('id="skills-engineering"')  # the agent's own direction first
+    assert 'value="vibetrack:brand-identity"' in form and ">brand-identity</span>" in form
+    with pytest.raises(store.Invalid):
+        store.update_agent(conn, made, area="sales")
+    store.update_agent(conn, made, name="Pixel 2")  # the direction stays when it is not sent
+    assert agents.get(conn, made)["area"] == "design"

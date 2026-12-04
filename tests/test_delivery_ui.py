@@ -77,7 +77,7 @@ def test_delivery_panel_saves_and_shows_readiness(client, token, conn, repo, stu
     html = response.text
     assert "acme/site" in html and "github.com" in html and "<code>develop</code>" in html
     assert "Not ready" in html and "has not been checked yet" in html or "no token" in html.lower()
-    assert 'href="/connections?host=github.com&amp;kind=github"' in html  # the next step is one click away
+    assert 'href="/connections/new?host=github.com&amp;kind=github"' in html  # the next step is one click away
     assert "pushed and opened as a pull request" in html and "VibeTrack notices the merge" in html
 
     # a token that works: Check connection tests it (the stub host) and the folder is ready
@@ -128,9 +128,12 @@ def test_delivery_panel_survives_a_long_slug_and_error(client, conn, env, origin
 
 
 def test_connections_save_never_shows_the_token_and_removes_it(client, token, stub):  # noqa: F811
-    page = client.get("/connections").text
-    assert "Connect a host" in page and 'type="password"' in page and 'autocomplete="off"' in page
-    assert "No host is connected yet" in page and "personal access token (classic)" in page
+    listing = client.get("/connections").text
+    assert "Nothing is connected yet" in listing and 'href="/connections/new"' in listing
+    assert 'type="password"' not in listing and 'id="add"' not in listing
+    page = client.get("/connections/new").text
+    assert "Connect a repository host" in page and 'type="password"' in page and 'autocomplete="off"' in page
+    assert "personal access token (classic)" in page and 'id="connections-list"' not in page
 
     saved = client.post("/connections", headers=hx(token),
                         data={"_token": token, "host": "github.com", "kind": "github", "token": TOKEN})
@@ -145,13 +148,26 @@ def test_connections_save_never_shows_the_token_and_removes_it(client, token, st
     assert "Connected as @owner" in again.text and "Last checked" in again.text
 
     removed = client.post("/connections/remove", headers=hx(token), data={"_token": token, "host": "github.com"})
-    assert "Token removed." in removed.text and "No host is connected yet" in removed.text
+    assert "Token removed." in removed.text and "Nothing is connected yet" in removed.text
     assert connections.token_for("github.com")[0] is None
 
 
+def test_connection_creation_returns_to_list_and_old_links_still_work(client, token, stub):  # noqa: F811
+    form = client.get("/connections/new?add=server").text
+    assert 'value="server" checked' in form and 'href="/connections">Cancel</a>' in form
+    assert 'hx-target="#connections-list"' not in form
+    legacy = client.get("/connections?host=gitlab.com", follow_redirects=False)
+    assert legacy.status_code == 303 and legacy.headers["location"] == "/connections/new?host=gitlab.com"
+    saved = client.post("/connections", follow_redirects=False, data={
+        "_token": token, "host": "github.com", "kind": "github", "token": TOKEN})
+    assert saved.status_code == 303 and saved.headers["location"] == "/connections"
+    listing = client.get(saved.headers["location"]).text
+    assert "Connected as @owner" in listing and 'id="add"' not in listing
+
+
 def test_a_link_cannot_name_an_unknown_host_for_the_token(client):
-    assert 'value="gitlab.evil.example"' not in client.get("/connections?host=gitlab.evil.example&kind=gitlab").text
-    assert 'value="gitlab.com"' in client.get("/connections?host=gitlab.com").text  # the public ones are fine
+    assert 'value="gitlab.evil.example"' not in client.get("/connections/new?host=gitlab.evil.example&kind=gitlab").text
+    assert 'value="gitlab.com"' in client.get("/connections/new?host=gitlab.com").text  # the public ones are fine
 
 
 def test_connections_errors_do_not_echo_the_token(client, token):

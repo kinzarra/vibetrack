@@ -49,6 +49,7 @@ Do not change any file: read the repository (its structure, the code the epic to
 - List the areas (folders or files) each subtask changes. Subtasks that change the same area must not run at the same time: make the later one depend on the earlier one.
 - Use depends_on only for a real order (an API before the page that calls it). Independent subtasks run in parallel.
 - Write each prompt so an agent who has not seen the epic can do the work: what, where, why, what done looks like.
+- Write the summary and every subtask's title, prompt and acceptance criteria in the language the epic is written in (a Russian epic gets a Russian plan). Names of files, code and commands stay as they are.
 
 # Your answer
 A short summary of the plan (3-6 sentences), then exactly one JSON block in a ```json fence, in this shape:

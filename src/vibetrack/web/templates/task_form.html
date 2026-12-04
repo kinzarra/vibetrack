@@ -151,7 +151,7 @@
       {% set adv_open = errors.get("model") or errors.get("allowed_tools") or errors.get("timeout_sec")
          or errors.get("permission_mode") or form.model or run_access.custom
          or run_access.mode not in ("", "auto") or run_access.stickers|selectattr("checked")|list
-         or form.use_browser|default(false) or (form.timeout_sec|string not in ("", "1800")) %}
+         or form.use_browser|default(false) or (form.timeout_sec|string not in ("", "None", "1800")) %}
       <details class="adv task-overrides"{% if adv_open %} open{% endif %}>
         <summary>
           <span class="task-choice-icon" aria-hidden="true">
@@ -183,8 +183,8 @@
           </div>
           <div class="field{{ ' bad' if errors.get('timeout_sec') }}">
             <label for="f-timeout">Timeout, seconds</label>
-            <input id="f-timeout" name="timeout_sec" value="{{ form.timeout_sec }}" inputmode="numeric" class="mono"{{ aria("timeout_sec") }}>
-            <p class="hint">60 to 14400. The run is stopped after this.</p>
+            <input id="f-timeout" name="timeout_sec" value="{{ form.timeout_sec if form.timeout_sec is not none else '' }}" inputmode="numeric" class="mono" placeholder="Project limit"{{ aria("timeout_sec") }}>
+            <p class="hint">60 to 14400. The run is stopped after this. Leave blank for the project's limit (30 minutes unless the project sets its own).</p>
             {{ field_error("timeout_sec") }}
           </div>
         </div>

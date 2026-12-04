@@ -1,0 +1,12 @@
+{% macro connection_test(id, action, probe) %}
+<section class="conn-test" aria-label="Connection check">
+  <div id="{{ id }}-probe" class="conn-test-result" aria-live="polite" aria-atomic="true" data-connection-result>
+    {% include "partials/conn_probe.html" %}
+  </div>
+  <button class="btn conn-test-button" type="submit" formaction="{{ action }}" hx-post="{{ action }}"
+          hx-target="#{{ id }}-probe" hx-swap="innerHTML" hx-disabled-elt="this" data-connection-check>
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg>
+    <span data-check-label>{{ "Check again" if probe else "Check connection" }}</span>
+  </button>
+</section>
+{% endmacro %}

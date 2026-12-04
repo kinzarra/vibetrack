@@ -28,7 +28,7 @@ path = "src/vibetrack/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/vibetrack"]
 # Templates and static files (htmx, CSS) ship inside the package.
-artifacts = ["src/vibetrack/web/templates/**", "src/vibetrack/web/static/**"]
+artifacts = ["src/vibetrack/web/templates/**", "src/vibetrack/web/static/**", "src/vibetrack/skill_pack/**"]
 
 # so an installed wheel also has the changelog for the About page
 [tool.hatch.build.targets.wheel.force-include]

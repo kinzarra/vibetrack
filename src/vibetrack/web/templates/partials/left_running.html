@@ -1,0 +1,17 @@
+{# Processes the task's agent started and left running after its runs ended (leftovers.py). #}
+<section id="left-running" class="left-running" aria-labelledby="h-left-running">
+  <header class="left-running-head">
+    <h2 id="h-left-running"><span class="agent-dot" aria-hidden="true"></span>Still running from this task</h2>
+    <form class="inline" method="post" action="/tasks/{{ d.task.id }}/stop-left-running" hx-post="/tasks/{{ d.task.id }}/stop-left-running"
+          hx-confirm="Stop {{ 'this process' if left_running|length == 1 else 'these ' ~ left_running|length ~ ' processes' }}? Pages they serve stop opening. Files are not touched.">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn sm" type="submit">Stop {{ "it" if left_running|length == 1 else "all" }}</button>
+    </form>
+  </header>
+  <p class="left-running-lead">The agent started {{ "this" if left_running|length == 1 else "these" }} and left {{ "it" if left_running|length == 1 else "them" }} running{% if d.task.status in ("done", "canceled") %}; the task is closed, {{ "it is" if left_running|length == 1 else "they are" }} not{% endif %}. Stop {{ "it" if left_running|length == 1 else "them" }} when you no longer need {{ "it" if left_running|length == 1 else "them" }}.</p>
+  <ul class="left-running-list">
+    {% for p in left_running %}
+    <li><code>{{ p.command }}</code>{% for port in p.ports %} <a class="left-running-port" href="http://127.0.0.1:{{ port }}/" target="_blank" rel="noopener noreferrer">port {{ port }}</a>{% endfor %}</li>
+    {% endfor %}
+  </ul>
+</section>

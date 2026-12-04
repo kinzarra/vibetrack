@@ -49,16 +49,14 @@
             <span class="agent-face xxl tag-{{ look_color }}{{ ' has-icon' if look_icon in AGENT_ICON_KEYS }}" data-look-preview>{% if look_icon in AGENT_ICON_KEYS %}{{ look_icon|icon_svg }}{% else %}{{ look_initial }}{% endif %}</span>
           </div>
           <div class="agent-look-pickers">
-            <div class="agent-look-row" role="radiogroup" aria-labelledby="look-color-label">
-              <span class="agent-look-label" id="look-color-label">Color</span>
+            <div class="agent-look-row" role="radiogroup" aria-label="Color">
               <div class="chips swatches agent-swatches">
                 {% for n in AGENT_COLORS %}
                 <label class="chip swatch"><input type="radio" name="color" value="{{ n }}"{% if look_color == n|string %} checked{% endif %} aria-label="Color {{ n + 1 }}"><span class="tag-{{ n }}"></span></label>
                 {% endfor %}
               </div>
             </div>
-            <div class="agent-look-row" role="radiogroup" aria-labelledby="look-icon-label">
-              <span class="agent-look-label" id="look-icon-label">Icon</span>
+            <div class="agent-look-row" role="radiogroup" aria-label="Icon">
               <div class="icon-picks tag-{{ look_color }}" data-icon-picks>
                 <label class="icon-pick" title="Initial letter"><input type="radio" name="icon" value=""{% if look_icon not in AGENT_ICON_KEYS %} checked{% endif %} aria-label="Initial letter"><span class="icon-pick-tile is-letter" data-look-initial>{{ look_initial }}</span></label>
                 {% for key, label, _ in AGENT_ICONS %}
@@ -84,6 +82,18 @@
         {% endif %}
         {{ field_error("role") }}
       </div>
+      {% if ax %}
+      <fieldset class="field agent-area-field{{ ' bad' if errors.get('area') }}">
+        <legend>Direction</legend>
+        <div class="chips agent-area-chips">
+          {% for a in ax.areas %}
+          <label class="chip area-{{ a.key }}"><input type="radio" name="area" value="{{ a.key }}"{% if a.on %} checked{% endif %}><span>{{ a.label }}</span></label>
+          {% endfor %}
+        </div>
+        <p class="hint">The group this agent is shown in on the Agents page.</p>
+        {{ field_error("area") }}
+      </fieldset>
+      {% endif %}
       <div class="field agent-rules-field{{ ' bad' if errors.get('instructions') }}">
         <label for="a-instructions">Role and working rules <span>(optional)</span></label>
         <textarea id="a-instructions" class="agent-rules-input" name="instructions" rows="18" maxlength="8000" placeholder="What this agent is responsible for, how it works, what it must never do."{{ aria("instructions") }}>{{ ax.rules_text if ax else form.instructions }}</textarea>
@@ -106,15 +116,20 @@
       </div>
       <fieldset class="access agent-skills">
         <legend>Skills</legend>
-        {% if ax.skills %}
-        <div class="chips">
-          {% for s in ax.skills %}
-          <label class="chip{{ ' is-missing' if s.missing }}"{% if s.missing %} title="Not installed in your Claude Code"{% endif %}><input type="checkbox" name="skill" value="{{ s.name }}"{% if s.checked %} checked{% endif %}><span>{{ s.name }}</span></label>
-          {% endfor %}
+        {% if ax.skill_groups %}
+        {% for g in ax.skill_groups %}
+        <div class="agent-rule-group agent-skill-group area-{{ g.key }}" role="group" aria-labelledby="skills-{{ g.key }}">
+          <span class="agent-rule-group-name" id="skills-{{ g.key }}"><span class="agent-group-dot" aria-hidden="true"></span>{{ g.name }}{% if g.picked %} <span class="agent-group-count">{{ g.picked }}</span>{% endif %}</span>
+          <div class="chips">
+            {% for s in g.skills %}
+            <label class="chip{{ ' is-missing' if s.missing }}" title="{{ 'Not installed in your Claude Code' if s.missing else s.name }}"><input type="checkbox" name="skill" value="{{ s.name }}"{% if s.checked %} checked{% endif %}><span>{{ s.label }}</span></label>
+            {% endfor %}
+          </div>
         </div>
-        <p class="hint">Claude Code skills installed for you. Checked ones are added to the rules as one line: "Use these skills when relevant: …". VibeTrack never installs skills.</p>
+        {% endfor %}
+        <p class="hint">VibeTrack's own skills by direction, then the ones installed in your Claude Code. Checked ones are added to the rules as one line: "Use these skills when relevant: …".</p>
         {% else %}
-        <p class="hint">No Claude Code skills found. Skills you install in Claude Code show up here.</p>
+        <p class="hint">No skills found.</p>
         {% endif %}
       </fieldset>
       {% endif %}
@@ -179,8 +194,15 @@
       <div class="agent-settings-group">
         <div class="field narrow{{ ' bad' if errors.get('max_parallel') }}">
           <label for="a-parallel">Tasks at once</label>
-          <input id="a-parallel" name="max_parallel" type="number" min="1" max="5" step="1" inputmode="numeric"
-                 value="{{ form.get('max_parallel') or 1 }}" aria-describedby="a-parallel-hint{% if errors.get('max_parallel') %} e-max_parallel{% endif %}"{% if errors.get('max_parallel') %} aria-invalid="true"{% endif %}>
+          <div class="agent-parallel-control">
+          <div class="agent-parallel-presets" role="group" aria-label="Quick task count" hidden>
+            {% for n in range(1, 6) %}<button type="button" data-parallel="{{ n }}" aria-pressed="false">{{ n }}</button>{% endfor %}
+          </div>
+          <label class="agent-parallel-custom" for="a-parallel"><span>Custom</span>
+            <input id="a-parallel" name="max_parallel" type="number" min="1" max="5" step="1" inputmode="numeric" aria-label="Tasks at once, custom value"
+                   value="{{ form.get('max_parallel') or 1 }}" aria-describedby="a-parallel-hint{% if errors.get('max_parallel') %} e-max_parallel{% endif %}"{% if errors.get('max_parallel') %} aria-invalid="true"{% endif %}>
+          </label>
+          </div>
           <p class="hint" id="a-parallel-hint">How many To do tasks this agent works on at the same time, 1 to 5. Each one is a separate Claude run, so several at once use your subscription limit faster. The daemon's total (<span class="mono">vibetrack config workers</span>) still applies.</p>
           {{ field_error("max_parallel") }}
         </div>

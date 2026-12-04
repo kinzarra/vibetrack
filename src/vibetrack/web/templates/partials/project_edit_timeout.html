@@ -1,0 +1,20 @@
+<section id="project-edit-timeout" class="project-panel" aria-labelledby="project-timeout-title">
+  <h2 id="project-timeout-title">Time limit of a run</h2>
+  <form method="post" action="/projects/{{ p.id }}/timeout" hx-post="/projects/{{ p.id }}/timeout"
+        hx-target="#project-edit-timeout" hx-swap="outerHTML" hx-disabled-elt="find button" class="merge-settings">
+    <input type="hidden" name="_token" value="{{ token }}">
+    <input type="hidden" name="next" value="/projects/{{ p.id }}/edit">
+    <div class="merge-field">
+      <label for="project-run-timeout">Minutes <span>(optional)</span></label>
+      <input id="project-run-timeout" class="mono" name="run_timeout" type="text" inputmode="numeric" maxlength="4"
+             value="{{ (p.run_timeout // 60) if p.run_timeout else '' }}" placeholder="30" autocomplete="off"
+             aria-describedby="project-timeout-hint">
+      <p class="hint" id="project-timeout-hint">A run that takes longer is stopped. Leave blank for 30 minutes; up to 240. Raise it when agents wait for a render, a long build or a slow test suite. New tasks take this limit; a task can set its own under Edit task.</p>
+    </div>
+    <div class="merge-footer">
+      <span></span>
+      <button class="btn" type="submit" aria-label="Save the time limit">Save</button>
+    </div>
+  </form>
+  <div id="project-timeout-status" aria-live="polite">{% if saved is defined and saved %}<p class="project-saved">{{ saved }}</p>{% endif %}</div>
+</section>

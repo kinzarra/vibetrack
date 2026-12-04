@@ -7,7 +7,7 @@
     <h2 id="h-blocked"><span class="blocked-mark" aria-hidden="true"></span>Blocked</h2>
     {% if b.to %}<span class="blocked-to">Escalated to {% if b.face %}{{ face(b.face, "sm") }}{% endif %}<strong>{{ b.to.name }}</strong></span>{% endif %}
   </header>
-  <p class="blocked-lead">The agent could not go on and needs an answer. Reply so it can continue (the task goes back to In progress), or close the task.</p>
+  <p class="blocked-lead">The agent could not go on and needs an answer. Choose one below or reply in your own words (the task goes back to In progress).</p>
   {% if b.reason %}
   <div class="md-fold blocked-reason">
     {{ copy(b.reason, "Copy text", "text-copy") }}
@@ -45,6 +45,32 @@
       <p class="hint">Every agent of the project may then run exactly {{ "these commands" if many else "this command" }} as written, nothing similar, and the task goes back to its agent. Values that look like passwords or tokens are hidden. To allow something broader, write it yourself under Trusted actions. Allow only what you would run yourself.</p>
     </form>
     {% endif %}
+  </div>
+  {% endif %}
+  {# One press instead of a typed reply: agree with what the agent proposed, give the work to an agent
+     that may change the files, or close the task as it is. #}
+  {% set ho = d.handover if d.handover is defined else none %}
+  {% if not d.active and not d.get("person") %}
+  <div class="blocked-quick" role="group" aria-label="Quick answers">
+    {% if ho %}
+    <form method="post" action="/tasks/{{ t.id }}/comments">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <input type="hidden" name="handover_to" value="{{ ho.pick.actor_id }}">
+      <button class="btn primary" type="submit" name="send" value="handover"
+              title="{{ ho.from.name }} {{ 'can change only some of the files' if ho.narrow else 'cannot change files' }}. {{ ho.pick.name }} takes the task and applies what the report proposes.">Give it to {{ ho.pick.name }} to do</button>
+    </form>
+    {% endif %}
+    <form method="post" action="/tasks/{{ t.id }}/comments">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn{{ '' if ho else ' primary' }}" type="submit" name="send" value="go"
+              title="The agent gets your approval of what it proposed and continues the task.">Yes, go ahead</button>
+    </form>
+    <form method="post" action="/tasks/{{ t.id }}/status">
+      <input type="hidden" name="_token" value="{{ token }}">
+      <button class="btn" type="submit" name="status" value="done"
+              title="Nothing more runs: the task is closed with what is done so far.">Close as it is</button>
+    </form>
+    <span class="blocked-quick-or">or write your own answer:</span>
   </div>
   {% endif %}
   {% with oob=False, v=v_composer %}{% include "partials/comment_form.html" %}{% endwith %}

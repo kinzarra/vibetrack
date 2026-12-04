@@ -1,0 +1,118 @@
+{# A server or a cluster agents may work on (servers.py): how it is reached, what is allowed there, for which projects. #}
+{% from "partials/project_picker.html" import project_picker %}
+{% from "partials/task_choice.html" import task_choice %}
+{% from "partials/connection_test.html" import connection_test %}
+{% set f = server %}
+{% set kind = f.get("kind") or "ssh" %}
+{% set source = f.get("source") or "here" %}
+{% set tunnels = f.get("tunnels") or "" %}
+<form id="server-form" class="merge-settings server-form" method="post" action="/servers" autocomplete="off" aria-label="A server" data-connection-form>
+  <input type="hidden" name="_token" value="{{ token }}">
+  <p class="hint conn-lead">Let agents work on your own servers: read logs, look into the production database, run the project's commands. They reach it the way you do, with <code>ssh</code> and your key; no key or password is kept here.</p>
+  <fieldset class="merge-field server-set">
+    <legend>What you connect to</legend>
+    {% for key, label in server_kinds %}
+    <label class="server-check"><input type="radio" name="kind" value="{{ key }}"{% if kind == key %} checked{% endif %}>{{ label }}</label>
+    {% endfor %}
+  </fieldset>
+
+  <div class="only-ssh">
+    <div class="merge-field">
+      <label for="server-command">Paste your ssh command <span>(optional)</span></label>
+      <input id="server-command" class="mono" name="command" type="text" maxlength="500" data-parse="ssh"
+             placeholder="ssh -p 63010 -L 8200:127.0.0.1:8200 deploy@203.0.113.7" spellcheck="false" autocapitalize="off" aria-describedby="server-command-hint">
+      <p class="hint" id="server-command-hint" data-parse-status>The address, port, key and tunnels are taken from it into the fields below.</p>
+    </div>
+    <fieldset class="merge-field server-set">
+      <legend>Where its address and key are</legend>
+      {% for key, label in sources %}
+      <label class="server-check"><input type="radio" name="source" value="{{ key }}"{% if source == key %} checked{% endif %}>{{ label }}</label>
+      {% endfor %}
+    </fieldset>
+    <div class="only-here">
+      <div class="server-row">
+        <div class="merge-field">
+          <label for="server-address">Address</label>
+          <input id="server-address" class="mono" name="address" type="text" maxlength="320" value="{{ f.get('address', '') }}"
+                 placeholder="deploy@203.0.113.7" spellcheck="false" autocapitalize="off">
+        </div>
+        <div class="merge-field server-port">
+          <label for="server-port">Port</label>
+          <input id="server-port" class="mono" name="port" type="text" inputmode="numeric" maxlength="5" value="{{ f.get('port', '') }}" placeholder="22">
+        </div>
+        <div class="merge-field">
+          <label for="server-key">Key</label>
+          {% call task_choice("key") %}
+          <select id="server-key" name="key">
+            <option value="">The default key</option>
+            {% for key in ssh_keys %}<option value="{{ key }}"{% if f.get("key") == key %} selected{% endif %}>{{ key }}</option>{% endfor %}
+          </select>
+          {% endcall %}
+        </div>
+      </div>
+      <p class="hint server-row-hint">The same as <code>ssh -i ~/.ssh/key -p port user@host</code>; only the key's file name is kept.{% if ssh_hosts %} Leave the address empty when the name is a host of your <code>~/.ssh/config</code> ({{ ssh_hosts|join(", ") }}).{% endif %}</p>
+    </div>
+    <div class="only-env merge-field">
+      <label for="server-env">Variables in the project's .env</label>
+      <input id="server-env" class="mono" name="env" type="text" maxlength="300" value="{{ f.get('env', '') }}"
+             placeholder="SSH_HOST, SSH_USER, SSH_PORT, SSH_KEY" spellcheck="false" autocapitalize="off" aria-describedby="server-env-hint">
+      <p class="hint" id="server-env-hint">The agent reads them in <code>.env</code> or <code>.envs/</code> of the project. A variable may also hold the whole command, like <code>SSH_COMMAND</code>. Empty: the four above.</p>
+    </div>
+    <div class="merge-field">
+      <label for="server-tunnels">Tunnels <span>(optional)</span></label>
+      <input id="server-tunnels" class="mono" name="tunnels" type="text" maxlength="300" value="{{ tunnels if tunnels is string else tunnels|join(', ') }}"
+             placeholder="8200:127.0.0.1:8200" spellcheck="false" autocapitalize="off" aria-describedby="server-tunnels-hint">
+      <p class="hint" id="server-tunnels-hint">As in <code>-L</code>: a port of this Mac, then the host and port as the server sees them. A database behind it is checked through the same tunnel.</p>
+    </div>
+  </div>
+
+  <div class="only-kube">
+    <div class="server-row">
+      <div class="merge-field">
+        <label for="server-kubeconfig">Kubeconfig file</label>
+        {% call task_choice("server") %}
+          <select id="server-kubeconfig" name="kubeconfig">
+          {% for file in kube_configs %}<option value="{{ file }}"{% if f.get("kubeconfig") == file %} selected{% endif %}>~/.kube/{{ file }}</option>{% else %}<option value="">No files in ~/.kube</option>{% endfor %}
+        </select>
+          {% endcall %}
+      </div>
+      <div class="merge-field">
+        <label for="server-namespace">Namespaces <span>(optional)</span></label>
+        <input id="server-namespace" class="mono" name="namespace" type="text" maxlength="300" value="{{ f.get('namespace', '') }}" placeholder="shop-web, shop-system" spellcheck="false" autocapitalize="off">
+      </div>
+    </div>
+    <p class="hint server-row-hint">The same as <code>kubectl --kubeconfig ~/.kube/file</code>. Only the file's name is kept; the agent is told never to print the file or a Secret.</p>
+  </div>
+
+  <div class="server-row">
+    <div class="merge-field">
+      <label for="server-name">Name</label>
+      <input id="server-name" class="mono" name="name" type="text" maxlength="64" value="{{ f.get('name', '') }}" list="server-hosts"
+             placeholder="shop-prod" spellcheck="false" autocapitalize="off"{% if f.get("saved") %} readonly{% endif %}>
+      <datalist id="server-hosts">{% for host in ssh_hosts %}<option value="{{ host }}">{% endfor %}</datalist>
+    </div>
+    <div class="merge-field server-wide">
+      <label for="server-note">What it is, in a few words</label>
+      <input id="server-note" name="note" type="text" maxlength="200" value="{{ f.get('note', '') }}" placeholder="Production of the shop: the app and its database">
+    </div>
+  </div>
+  <fieldset class="merge-field server-set">
+    <legend>Agents may there, without asking</legend>
+    {% for key, label, _ in server_may %}
+    <label class="server-check"><input type="checkbox" name="may" value="{{ key }}"{% if key in f.get("may", ["read", "db"]) %} checked{% endif %}>{{ label }}</label>
+    {% endfor %}
+    <p class="hint">Never allowed from here: writing to a database, restarting services, deploying, deleting. Those stay yours.</p>
+  </fieldset>
+  {{ project_picker("server-projects", server_projects, f.get("project_ids", []), "Projects",
+                    "Every agent of these projects gets the connection; a server in .env is read from their folders.") }}
+  {% if f.get("how") %}<input type="hidden" name="how" value="{{ f.how }}">{% endif %}
+  {% if server_error %}<p class="err" role="alert">{{ server_error }}</p>{% endif %}
+  {{ connection_test("server", "/servers/try", server_probe) }}
+  <div class="merge-footer">
+    <span class="hint">Used by runs in the Auto mode. Saving checks it too.</span>
+    <span class="conn-buttons">
+      {% if f.get("saved") %}<a class="btn ghost" href="/connections">Cancel</a>{% endif %}
+      <button class="btn primary" type="submit">Save</button>
+    </span>
+  </div>
+</form>

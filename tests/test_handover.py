@@ -223,3 +223,78 @@ def test_a_task_that_offers_nothing_cannot_be_handed_over(conn, team):
     with pytest.raises(store.Invalid, match="cannot be handed over now"):
         store.hand_over(conn, task_id, actor_of(conn, team["docs"]), "Fix it")
     assert store.get_task(conn, task_id)["agent_id"] == team["backend"]
+
+
+# ------------------------------------------- one press in Blocked; an agent limited to some folders
+
+
+def test_blocked_offers_one_press_answers(conn, team, client):
+    task_id = task_of(conn, team, agent="backend")  # may change files: no hand-over, only the two answers
+    page = client.get(f"/tasks/{task_id}").text
+    assert "Yes, go ahead" in page and "Close as it is" in page and "Give it to" not in page
+    token = client.app.state.token
+    done = client.post(f"/tasks/{task_id}/comments", data={"_token": token, "send": "go"}, follow_redirects=False)
+    assert done.status_code == 303
+    assert store.get_task(conn, task_id)["status"] == "in_progress" and store.has_active_run(conn, task_id)
+    sent = conn.execute("SELECT body FROM comments WHERE task_id = ? AND sent_run_id IS NOT NULL", (task_id,)).fetchone()
+    assert sent["body"] == store.GO_AHEAD
+    # the run is going: the answers are gone until it ends
+    assert 'value="go"' not in client.get(f"/tasks/{task_id}").text
+    other = task_of(conn, team, agent="backend")
+    client.post(f"/tasks/{other}/status", data={"_token": token, "status": "done"}, follow_redirects=False)
+    assert store.get_task(conn, other)["status"] == "done"
+
+
+def test_an_agent_limited_to_some_folders_hands_the_rest_over_in_one_press(conn, team, client):
+    """An SEO agent that may write only its reports ends Blocked with a plan
+    for a developer: the task goes to an agent that may change the code."""
+    assert access.files_narrowed("default", "Edit(marketing/**) WebSearch")
+    assert not access.files_narrowed("default", "Edit Write") and not access.files_narrowed("default", "Read")
+    assert not access.files_narrowed("auto", "Edit(marketing/**)")
+    team["seo"] = store.create_agent(conn, "SEO", permission_mode="default", allowed_tools="Edit(marketing/**) WebSearch")
+    team["notes"] = store.create_agent(conn, "Notes", permission_mode="default", allowed_tools="Edit(notes/**)")
+    task_id = task_of(conn, team, agent="seo")
+    offer = store.handover(conn, store.get_task(conn, task_id))
+    names = [a["name"] for a in offer["to"]]
+    assert offer["narrow"] and "Backend" in names and "Notes" not in names and "Reviewer" not in names
+    page = client.get(f"/tasks/{task_id}").text
+    assert f"Give it to {offer['pick']['name']} to do" in page
+    assert "SEO can change only some of the files. Hand the fixes to an agent that can:" in page
+    client.post(f"/tasks/{task_id}/comments", follow_redirects=False,
+                data={"_token": client.app.state.token, "send": "handover", "handover_to": offer["pick"]["actor_id"]})
+    task = store.get_task(conn, task_id)
+    assert task["status"] == "in_progress" and agents.for_task(conn, task)["id"] == offer["pick"]["id"]
+    notes = [r["body"] for r in conn.execute("SELECT body FROM comments WHERE task_id = ?", (task_id,))]
+    assert f"Handed over from SEO to {offer['pick']['name']}: SEO may change only some of the files." in notes
+
+
+def test_a_task_is_continued_in_a_new_one_that_inherits_it(conn, team, client):
+    project_id = team["project"]
+    first = store.create_task(conn, project_id, "Script of the sketch", "Write the script.\nNine lines.")
+    with db.tx(conn):
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (first,))
+        conn.execute("INSERT INTO runs (task_id, status, trigger, queued_at, summary) VALUES (?, 'ok', 'manual', 1, ?)",
+                     (first, "The script is in `scenario.md`."))
+    motion = store.create_agent(conn, "Motion Designer", role="Motion designer")
+    new = store.continue_task(conn, first, "Assemble the video from the script\nUse the frames.", motion)
+    task = store.get_task(conn, new)
+    assert (task["title"], task["status"], task["project_id"]) == ("Assemble the video from the script", "todo", project_id)
+    assert [row["id"] for row in store.dependencies(conn, new)] == [first]
+    assert task["parent_id"] is None  # and a subtask's next step stays in its epic
+    step = store.create_task(conn, project_id, "Review", "Look.", parent_id=first)
+    assert store.get_task(conn, store.continue_task(conn, step, "Fix it", motion))["parent_id"] == first
+    assert agents.for_task(conn, task)["name"] == "Motion Designer"
+    note = store.inherited_note(conn, task)
+    assert "SHOP-1: Script of the sketch (done)" in note and "Nine lines." in note and "`scenario.md`" in note
+    assert store.inherited_note(conn, store.get_task(conn, first)) is None
+    with pytest.raises(store.Invalid, match="next step"):
+        store.continue_task(conn, first, "  ", motion)
+    with pytest.raises(store.Invalid, match="your agents"):
+        store.continue_task(conn, first, "x", 9999)
+    # the page of a finished task offers it, and the form makes the task
+    page = client.get(f"/tasks/{first}").text
+    assert "Continue in a new task" in page and "Motion Designer" in page and "It starts right away." in page
+    assert "Continue in a new task" not in client.get(f"/tasks/{new}").text
+    sent = client.post(f"/tasks/{first}/continue", follow_redirects=False, data={
+        "_token": client.app.state.token, "agent_id": str(motion), "body": "Cut a teaser"})
+    assert sent.status_code == 303 and store.get_task(conn, int(sent.headers["location"].rsplit("/", 1)[1]))["title"] == "Cut a teaser"

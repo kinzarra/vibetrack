@@ -6,8 +6,11 @@
 {% call page_head("New agent", "Pick a ready-made role and adjust it, import one, or start from scratch.", "agents") %}
   <a class="btn" href="/agents">Back to agents</a>
 {% endcall %}
-<ul class="role-gallery" aria-label="Roles">
-  {% for r in cards %}
+{% for g in groups %}
+<section class="agent-group" aria-labelledby="role-group-{{ g.key }}">
+<h2 class="agent-group-title area-{{ g.key }}" id="role-group-{{ g.key }}"><span class="agent-group-dot" aria-hidden="true"></span>{{ g.name }}<span class="agent-group-count">{{ g.cards|length }}</span></h2>
+<ul class="role-gallery" aria-labelledby="role-group-{{ g.key }}">
+  {% for r in g.cards %}
   <li>
     <a class="role-card" href="/agents/new?role={{ r.key }}" aria-labelledby="role-{{ r.key }}" aria-describedby="role-{{ r.key }}-sum">
       <span class="role-card-head">
@@ -27,6 +30,12 @@
     </a>
   </li>
   {% endfor %}
+</ul>
+</section>
+{% endfor %}
+<section class="agent-group" aria-labelledby="role-group-own">
+<h2 class="agent-group-title" id="role-group-own"><span class="agent-group-dot" aria-hidden="true"></span>Your own</h2>
+<ul class="role-gallery" aria-labelledby="role-group-own">
   <li>
     <a class="role-card is-blank" href="/agents/new?blank=1">
       <span class="role-card-head">
@@ -46,4 +55,5 @@
     </a>
   </li>
 </ul>
+</section>
 {% endblock %}

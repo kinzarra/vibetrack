@@ -168,6 +168,31 @@ def head_commit(top) -> str:
     return done.stdout.strip()
 
 
+# Left out of the first commit VibeTrack makes for a new repository: files
+# that usually hold secrets. They stay in the folder, untracked.
+FIRST_COMMIT_SKIP = (".env", ".env.local", ".env.*.local", "*.pem", "*.key", "id_rsa", "id_ed25519")
+FIRST_COMMIT_MESSAGE = "First commit: the files that were here before VibeTrack's first run"
+FIRST_COMMIT_TIMEOUT = 300
+
+
+def first_commit(top) -> int | None:
+    """A repository that has no commits yet (a folder after `git init`) gets
+    its first one, so that a run can have a worktree: a worktree is made from
+    a commit. Everything in the folder that git does not ignore goes in,
+    except files that usually hold secrets; an empty folder gets an empty
+    commit. Nothing is pushed anywhere. Returns how many files were
+    committed, or None when the repository already has a commit."""
+    with repo_lock(top):
+        if run_git(top, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False).returncode == 0:
+            return None
+        skip = [f":(exclude,glob)**/{name}" for name in FIRST_COMMIT_SKIP]
+        run_git(top, "add", "--all", "--", ".", *skip, timeout=FIRST_COMMIT_TIMEOUT)
+        files = len(run_git(top, "diff", "--cached", "--name-only", "-z").stdout.split("\0")) - 1
+        run_git(top, *IDENTITY, "commit", "--quiet", "--no-verify", "--allow-empty", "-m", FIRST_COMMIT_MESSAGE,
+                timeout=FIRST_COMMIT_TIMEOUT)
+        return max(files, 0)
+
+
 def branch_exists(top, branch: str) -> bool:
     return run_git(top, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
 
@@ -293,6 +318,26 @@ def save_changes(root, message: str) -> bool:
         return False
     run_git(root, *IDENTITY, "commit", "--quiet", "--no-verify", "-m", message)
     return True
+
+
+def processes_in(root) -> list[int]:
+    """Processes still running from inside a worktree: a server the agent
+    started for the owner (`uvicorn` from the folder's virtualenv, `vite`
+    from its node_modules) and left running when its run ended. Their
+    command line names the folder. While there are any, the folder is not
+    cleaned away under them. Never raises: [] when `ps` cannot tell."""
+    try:
+        inside = os.path.realpath(str(root)) + os.sep
+        done = subprocess.run(["ps", "-Ao", "pid=,command="], capture_output=True, text=True,
+                              timeout=10, stdin=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in done.stdout.splitlines():
+        pid, _, command = line.strip().partition(" ")
+        if pid.isdigit() and int(pid) != os.getpid() and (inside in command or str(root) + os.sep in command):
+            found.append(int(pid))
+    return found
 
 
 def remove(root, repo=None, branch: str | None = None) -> None:

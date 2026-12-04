@@ -407,7 +407,7 @@ def test_new_tasks_run_in_auto_mode_and_locked_runs_in_dont_ask(conn, tmp_path):
     store.update_task(conn, task_id, permission_mode="default", allowed_tools="mcp__ahrefs__*")
     task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     cmd = runner.build_command("claude", task, "sid", [], None)
-    assert "--permission-mode=dontAsk" in cmd and "--allowed-tools=mcp__ahrefs__*" in cmd
+    assert "--permission-mode=dontAsk" in cmd and f"--allowed-tools=mcp__ahrefs__* {agents.TRACKER_TOOLS}" in cmd
 
     with pytest.raises(store.Invalid):
         store.update_task(conn, task_id, permission_mode="bypassPermissions")

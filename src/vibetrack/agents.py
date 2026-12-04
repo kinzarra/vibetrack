@@ -35,6 +35,12 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")  # what `claude --effort` ac
 # of the agent's and the task's.
 STRICTNESS = ("auto", "acceptEdits", "default")
 BROWSER_TOOLS = "mcp__claude-in-chrome__*"
+# VibeTrack's own tools an agent may always use, whatever its access mode:
+# reading the tracker, a note on a task, a new task (saved in Backlog, where
+# nothing runs until the owner moves it). The ones that change a task's
+# status stay with the access mode.
+TRACKER_TOOLS = " ".join(f"mcp__vibetrack__{name}" for name in (
+    "list_projects", "list_tasks", "get_task", "create_task", "add_comment"))
 
 ROLE_NOTE = (
     "--- Your role and working rules, set by the user (agent {name}{role}) ---\n"
@@ -55,7 +61,56 @@ NAMES = (
     "Kit", "Lux", "Lyra", "Milo", "Nika", "Nova", "Orion", "Otto",
     "Pax", "Remy", "Rhea", "Sage", "Tess", "Vega", "Wren", "Zane",
 )
-COLORS = 8
+# The direction an agent works in: how the Agents page, the role gallery and
+# the skills of the agent's form are grouped. `general` is the catch-all.
+AREAS = (
+    ("engineering", "Engineering"),
+    ("design", "Design"),
+    ("marketing", "Marketing and content"),
+    ("product", "Product and research"),
+    ("general", "General"),
+)
+AREA_KEYS = tuple(key for key, _ in AREAS)
+AREA_LABELS = dict(AREAS)
+DEFAULT_AREA = "general"
+# Directions whose work is reports and plans: their tasks open no pull request
+# by themselves in a project that delivers by pull request (delivery.way).
+NO_PR_AREAS = ("marketing", "product")
+_AREA_WORDS = (
+    ("design", ("design",)),
+    ("marketing", ("market", "seo", "copywrit", "social", "smm", "script", "content", "growth")),
+    ("product", ("product", "research", "analyst", "brief", "data ")),
+    ("engineering", ("engineer", "develop", "review", "qa", "devops", "architect", "lead", "writer", "security",
+                     "debug", "test", "programm")),
+)
+
+
+def guess_area(role: str | None) -> str:
+    """The direction a role's title points to ("Backend engineer": engineering),
+    for an agent whose direction nobody picked; `general` when it says nothing."""
+    text = f"{(role or '').lower()} "
+    for area, words in _AREA_WORDS:
+        if any(word in text for word in words):
+            return area
+    return DEFAULT_AREA
+
+
+def by_area(cards: list[dict], area_of) -> list[dict]:
+    """Cards in groups by direction, in the order of `agents.AREAS`; empty
+    groups are left out. `area_of` reads a card's direction."""
+    groups = []
+    for key, label in AREAS:
+        found = [c for c in cards if (area_of(c) or DEFAULT_AREA) == key]
+        if found:
+            groups.append({"key": key, "name": label, "cards": found})
+    return groups
+
+
+COLOR_NAMES = (
+    "Violet", "Sky", "Peach", "Pink", "Mint", "Gold", "Blue", "Teal",
+    "Red", "Coral", "Amber", "Lime", "Olive", "Forest", "Indigo", "Slate",
+)
+COLORS = len(COLOR_NAMES)
 # How many tasks one agent may work on at once (the To do queue, taskqueue.py).
 PARALLEL_MIN, PARALLEL_MAX = 1, 5
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -71,7 +126,7 @@ def identity(session_id: str | None) -> dict | None:
         "name": name,
         "initial": name[0],
         "short": session_id[:8],
-        "cls": f"tag-{(number // len(NAMES)) % COLORS}",
+        "cls": f"tag-{(number // len(NAMES)) % 8}",
         "session": session_id,
     }
 
@@ -183,6 +238,10 @@ def with_browser_tools(settings: dict) -> dict:
     browser tools must be on the allow-list, or every call would be refused."""
     if settings["use_browser"] and settings["permission_mode"] in ("acceptEdits", "default"):
         settings["allowed_tools"] = union_tools(settings["allowed_tools"], BROWSER_TOOLS)
+    if settings["permission_mode"] in ("acceptEdits", "default"):
+        # The tracker's own tools are part of the job in every mode: a Product
+        # Owner in Locked reads the tasks and files new ones in Backlog.
+        settings["allowed_tools"] = union_tools(settings["allowed_tools"], TRACKER_TOOLS)
     return settings
 
 
@@ -232,6 +291,12 @@ def can_change_files(conn, task, agent_id: int | None = None) -> bool:
     allowed to change files? Worked out from the settings the run would get."""
     settings = resolve(conn, task, agent_id)
     return access.can_change_files(settings["permission_mode"], settings["allowed_tools"])
+
+
+def files_narrowed(conn, task, agent_id: int | None = None) -> bool:
+    """`access.files_narrowed` for a run of `task` by this agent (default: the task's own)."""
+    settings = resolve(conn, task, agent_id)
+    return access.files_narrowed(settings["permission_mode"], settings["allowed_tools"])
 
 
 def role_note(settings: dict) -> str | None:

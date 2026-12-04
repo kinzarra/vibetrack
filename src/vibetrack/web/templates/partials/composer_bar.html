@@ -47,7 +47,7 @@
   {# Its agent may not change files (agents.can_change_files): an agent that may takes over the task and
      gets the text, or a default request to apply the fixes (store.hand_over). #}
   <span class="composer-handover">
-    <label for="handover-to">{{ ho.from.name }} cannot change files. Hand the fixes to an agent that can:</label>
+    <label for="handover-to">{{ ho.from.name }} {{ "can change only some of the files" if ho.narrow else "cannot change files" }}. Hand the fixes to an agent that can:</label>
     <select id="handover-to" name="handover_to">
       {% for a in ho.to %}<option value="{{ a.actor_id }}"{% if a.id == ho.pick.id %} selected{% endif %}>{{ a.name }}{% if a.role %} ({{ a.role }}){% endif %}</option>{% endfor %}
     </select>

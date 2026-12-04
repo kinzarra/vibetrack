@@ -1,9 +1,8 @@
 {% from "partials/task_choice.html" import task_choice %}
 {# Connect a host. The token is never put back into the page: not after a save, not after an error. #}
-<section id="connect" class="project-panel" aria-labelledby="connect-title"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %}>
-  <h2 id="connect-title">Connect a host</h2>
-  <form method="post" action="/connections" hx-post="/connections" hx-target="#connections-list" hx-swap="outerHTML"
-        hx-disabled-elt="find button" class="merge-settings" autocomplete="off">
+<div id="connect" class="conn-form"{% if oob is defined and oob %} hx-swap-oob="true"{% endif %}>
+  <p class="hint conn-lead">A GitHub or GitLab host, so VibeTrack can open pull and merge requests for the projects whose code lives there. One token per host.</p>
+  <form method="post" action="/connections" class="merge-settings" autocomplete="off" aria-label="Connect a repository host">
     <input type="hidden" name="_token" value="{{ token }}">
     <div class="merge-field">
       <label for="conn-host">Host</label>
@@ -34,4 +33,4 @@
     </div>
   </form>
   {% with kind=(form.get("kind") or "github"), howto=howto %}{% include "partials/connections_howto.html" %}{% endwith %}
-</section>
+</div>
