@@ -20,6 +20,30 @@ from pathlib import Path
 from vibetrack import access, agents, store
 
 LIBRARY = Path(__file__).parent / "role_library" / "roles.toml"
+# The skills VibeTrack brings along: a Claude Code plugin folder that every
+# run loads with `--plugin-dir` (runner.build_command), so they need no
+# installing and nothing is written to the user's Claude Code folder. Their
+# names carry the plugin's: `vibetrack:fix-bug`.
+PACK = Path(__file__).parent / "skill_pack"
+PACK_PREFIX = "vibetrack:"
+OWN_SKILLS = "Your Claude Code skills"
+# The direction of each skill of the pack, for the groups of the agent's form.
+SKILL_AREAS = {
+    "engineering": (
+        "implement-feature", "fix-bug", "small-task", "write-tests", "review-code", "refactor-safely", "design-api",
+        "change-database-schema", "design-architecture", "security-audit", "performance-profiling", "test-plan",
+        "mobile-app-change", "ship-release", "write-docs", "break-down-epic",
+    ),
+    "design": (
+        "design-screen", "design-user-flow", "review-design", "accessibility-audit", "design-system-tokens",
+        "design-landing-page", "brand-identity", "motion-design",
+    ),
+    "marketing": (
+        "youtube-channel-audit", "youtube-video-packaging", "video-script", "seo-site-audit", "seo-growth-plan",
+        "social-content-plan", "write-copy",
+    ),
+    "product": ("product-brief", "prioritize-backlog", "research-report", "competitor-analysis", "analyze-data"),
+}
 KEY_RE = re.compile(r"[a-z][a-z0-9-]{0,30}")
 STICKERS = ("files", "shell", "web")  # the always-available ones; never connectors or the browser
 RULE_LINES = (8, 15)
@@ -47,7 +71,7 @@ RULE_GROUPS = (
 SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}")
 SKILLS_PREFIX = "Use these skills when relevant: "
 SKILLS_LINE = re.compile(r"^Use these skills when relevant: (.+?)\.?\s*$")
-SKILLS_MAX = 100
+SKILLS_MAX = 200
 
 
 class BadLibrary(ValueError):
@@ -77,6 +101,9 @@ def check_role(entry: dict) -> dict:
     lines = [line for line in rules.strip().splitlines() if line.strip()]
     if not RULE_LINES[0] <= len(lines) <= RULE_LINES[1]:
         raise BadLibrary(f"role {key}: rules must be {RULE_LINES[0]}-{RULE_LINES[1]} lines, not {len(lines)}")
+    area = entry.get("area")
+    if area not in agents.AREA_KEYS:
+        raise BadLibrary(f"role {key}: area must be one of {', '.join(agents.AREA_KEYS)}")
     summary = entry.get("summary", "")
     if not isinstance(summary, str) or len(summary) > 120:
         raise BadLibrary(f"role {key}: summary must be text up to 120 characters")
@@ -87,7 +114,7 @@ def check_role(entry: dict) -> dict:
             "model": entry.get("model") or None, "effort": entry.get("effort") or None,
             "permission_mode": entry.get("access"),
             "allowed_tools": access.join(stickers, extra), "use_browser": False, "skip_review": False,
-            "max_parallel": 1,
+            "max_parallel": 1, "area": area,
             "instructions": rules,
         })
     except store.Invalid as exc:
@@ -209,12 +236,40 @@ def plugin_skills(config: Path) -> list[str]:
     return names
 
 
+def pack_skills() -> list[str]:
+    """The skills of VibeTrack's own pack, as `vibetrack:<name>`."""
+    return folder_skills(PACK / "skills", PACK_PREFIX)
+
+
 def installed_skills() -> list[str]:
-    """Names of the skills Claude Code has for this user: `<config>/skills/*/SKILL.md`
-    and the skills of enabled plugins."""
+    """Names of the skills an agent can be given: VibeTrack's own pack, then
+    what Claude Code has for this user (`<config>/skills/*/SKILL.md` and the
+    skills of enabled plugins)."""
     config = config_dir()
-    names = folder_skills(config / "skills") + plugin_skills(config)
+    names = pack_skills() + folder_skills(config / "skills") + plugin_skills(config)
     return list(dict.fromkeys(names))[:SKILLS_MAX]
+
+
+def skill_groups(skills: list[dict], first: str | None = None) -> list[dict]:
+    """The skills of the agent's form (`{"name", ...}` each) in groups: the
+    pack's by direction, the agent's own direction (`first`) on top, then the
+    user's own skills. Each skill gets a short `label`. Empty groups are left out."""
+    by_name = {s["name"]: s for s in skills}
+    order = sorted(agents.AREA_KEYS, key=lambda key: key != first)
+    groups, placed = [], set()
+    for area in order:
+        found = [by_name[PACK_PREFIX + n] for n in SKILL_AREAS.get(area, ()) if PACK_PREFIX + n in by_name]
+        placed.update(s["name"] for s in found)
+        if found:
+            groups.append({"key": area, "name": agents.AREA_LABELS[area], "skills": found})
+    rest = [s for s in skills if s["name"] not in placed]
+    if rest:
+        groups.append({"key": "own", "name": OWN_SKILLS, "skills": rest})
+    for group in groups:
+        for skill in group["skills"]:
+            skill["label"] = skill["name"].removeprefix(PACK_PREFIX)
+        group["picked"] = sum(1 for s in group["skills"] if s.get("checked"))
+    return groups
 
 
 def matching_skills(wanted: list[str], installed: list[str]) -> list[str]:

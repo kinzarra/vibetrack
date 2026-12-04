@@ -750,7 +750,8 @@ def _finish_merged(ctx: Context, done: Done) -> None:
     leftover = ""
     if ctx.top is not None:
         drop_merge_worktree(ctx.top, ctx.mroot, ctx.mbranch)
-    if not revert_item and ctx.root is not None and ctx.top is not None:
+    # a server the agent left running from the folder keeps it: housekeeping removes it once that is gone
+    if not revert_item and ctx.root is not None and ctx.top is not None and not worktree.processes_in(ctx.root):
         try:
             worktree.remove(ctx.root, repo=ctx.top)  # the branch stays for worktree_days
         except worktree.WorktreeError as exc:

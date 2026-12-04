@@ -1011,3 +1011,267 @@ document.addEventListener("htmx:load", event => {
   const root = event.detail.elt;
   if (root.matches?.("[data-reload-page]") || root.querySelector?.("[data-reload-page]")) location.reload();
 });
+
+// Connections: projects picked as stickers through a lookup. The checkboxes stay the form's fields (and the whole
+// control without scripts); this only shows the checked ones as stickers and finds the others by name.
+function initProjectPicker(root) {
+  if (root.classList.contains("is-live")) return;
+  const boxes = [...root.querySelectorAll('.picker-source input[type="checkbox"]')];
+  const box = root.querySelector(".picker-box");
+  if (!boxes.length || !box) return;
+  const chips = root.querySelector(".picker-chips");
+  const input = root.querySelector(".picker-input");
+  const list = root.querySelector(".picker-list");
+  const nameOf = check => check.closest("label").textContent.trim();
+  let active = -1;
+
+  function renderChips() {
+    chips.replaceChildren(...boxes.filter(check => check.checked).map(check => {
+      const chip = document.createElement("li");
+      chip.className = "picker-chip";
+      chip.textContent = nameOf(check);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", "Remove " + nameOf(check));
+      remove.addEventListener("click", () => {
+        check.checked = false;
+        check.dispatchEvent(new Event("change", { bubbles: true }));
+        renderChips();
+        input.focus({ preventScroll: true });
+      });
+      chip.append(remove);
+      return chip;
+    }));
+  }
+  const matches = () => {
+    const q = input.value.trim().toLowerCase();
+    return boxes.filter(check => !check.checked
+      && (nameOf(check).toLowerCase().includes(q) || (check.dataset.key || "").toLowerCase().includes(q)));
+  };
+  function close() {
+    list.hidden = true;
+    active = -1;
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+  }
+  function open() {
+    const found = matches();
+    list.replaceChildren(...found.map((check, index) => {
+      const option = document.createElement("div");
+      option.className = "lookup-option";
+      option.setAttribute("role", "option");
+      option.id = list.id + "-" + index;
+      option.setAttribute("aria-selected", String(index === active));
+      option.textContent = nameOf(check);
+      option.addEventListener("mousedown", event => event.preventDefault());
+      option.addEventListener("click", () => choose(check));
+      return option;
+    }));
+    if (!found.length) {
+      const empty = document.createElement("p");
+      empty.className = "lookup-empty";
+      empty.textContent = boxes.every(check => check.checked) ? "Every project is chosen." : "No project matches.";
+      list.append(empty);
+    }
+    list.hidden = false;
+    const roomBelow = window.innerHeight - box.getBoundingClientRect().bottom;
+    list.classList.toggle("is-above", roomBelow < Math.min(list.scrollHeight, 240)
+      && box.getBoundingClientRect().top > roomBelow);
+    input.setAttribute("aria-expanded", "true");
+    if (active >= 0 && found[active]) input.setAttribute("aria-activedescendant", list.id + "-" + active);
+    return found;
+  }
+  function choose(check) {
+    check.checked = true;
+    check.dispatchEvent(new Event("change", { bubbles: true }));
+    input.value = "";
+    active = -1;
+    renderChips();
+    open();
+    input.focus({ preventScroll: true });
+  }
+  input.addEventListener("focus", open);
+  input.addEventListener("input", () => { active = 0; open(); });
+  input.addEventListener("blur", close);
+  input.addEventListener("keydown", event => {
+    const found = matches();
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      active = Math.max(0, Math.min(found.length - 1, active + (event.key === "ArrowDown" ? 1 : -1)));
+      open();
+    } else if (event.key === "Enter") {
+      event.preventDefault();  // never submits the form from here
+      if (found[Math.max(active, 0)] && !list.hidden) choose(found[Math.max(active, 0)]);
+    } else if (event.key === "Escape" && !list.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    } else if (event.key === "Backspace" && !input.value) {
+      const last = boxes.filter(check => check.checked).pop();
+      if (last) {
+        last.checked = false;
+        last.dispatchEvent(new Event("change", { bubbles: true }));
+        renderChips();
+        open();
+      }
+    }
+  });
+  box.addEventListener("click", event => { if (event.target === box) input.focus(); });
+  box.hidden = false;
+  root.classList.add("is-live");
+  renderChips();
+}
+document.querySelectorAll("[data-project-picker]").forEach(initProjectPicker);
+
+// Connections: a pasted `ssh` command or connection string fills the fields of its form. The server takes it
+// apart (connstrings.py); a password in it is never sent back, only whether there was one.
+(function () {
+  const token = () => document.querySelector('meta[name="vt-token"]')?.content || "";
+  const SSH = { address: "address", port: "port", key: "key", tunnels: "tunnels" };
+  const DSN = { kind: "kind", host: "host", port: "port", database: "database", user: "user" };
+
+  function set(form, name, value) {
+    const field = form.elements[name];
+    if (!field || value === null || value === undefined || value === "") return;
+    field.value = Array.isArray(value) ? value.join(", ") : value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  async function parse(input) {
+    const text = input.value.trim();
+    const status = input.closest(".merge-field").querySelector("[data-parse-status]");
+    if (!text) return;
+    if (!status.dataset.hint) status.dataset.hint = status.textContent;
+    const what = input.dataset.parse;
+    const body = new URLSearchParams({ what, text });
+    let found;
+    try {
+      const response = await fetch("/connections/parse", {
+        method: "POST", body, headers: { "x-vt-token": token() },
+      });
+      found = await response.json();
+    } catch (error) {
+      return;
+    }
+    status.classList.toggle("is-ok", found.ok);
+    status.classList.toggle("is-bad", !found.ok);
+    if (!found.ok) {
+      status.textContent = found.error;
+      return;
+    }
+    const form = input.form;
+    const notes = [];
+    if (what === "ssh") {
+      const here = form.querySelector('input[name="source"][value="here"]');
+      if (here) {
+        here.checked = true;
+        here.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      for (const [key, name] of Object.entries(SSH)) set(form, name, found[key]);
+      if (found.key && !found.key_known) notes.push(`the key ${found.key} is not in ~/.ssh`);
+      if (found.ignored.length) notes.push("not kept: " + found.ignored.join(", "));
+      if (!form.elements.name.value) form.elements.name.value = found.host;
+      status.textContent = "Taken apart: " + [found.address, found.port && "port " + found.port, found.key && "key " + found.key,
+        found.tunnels.length && "tunnel " + found.tunnels.join(", ")].filter(Boolean).join(" · ")
+        + (notes.length ? ". " + notes.join("; ") : "") + ".";
+    } else {
+      for (const [key, name] of Object.entries(DSN)) set(form, name, found[key]);
+      if (!form.elements.name.value) form.elements.name.value = found.database || found.host;
+      status.textContent = "Taken apart: " + [found.kind, found.host && found.host + (found.port ? ":" + found.port : ""),
+        found.database, found.user && "user " + found.user].filter(Boolean).join(" · ")
+        + (found.has_password ? ". The password is used for Check only and never kept." : ".");
+    }
+  }
+  document.addEventListener("paste", event => {
+    if (event.target.matches?.("input[data-parse]")) setTimeout(() => parse(event.target), 0);
+  });
+  document.addEventListener("change", event => {
+    if (event.target.matches?.("input[data-parse]")) parse(event.target);
+  });
+})();
+
+// Connections: the list's filter survives a reload and the list's own updates.
+(function () {
+  const KEY = "vt-conn-show";
+  const pick = value => {
+    const radio = document.querySelector(`input[name="conn-show"][value="${CSS.escape(value || "")}"]`);
+    if (radio) radio.checked = true;
+  };
+  document.addEventListener("change", event => {
+    if (event.target.name === "conn-show") sessionStorage.setItem(KEY, event.target.value);
+  });
+  const fromUrl = new URLSearchParams(location.search).get("show");
+  if (fromUrl) sessionStorage.setItem(KEY, fromUrl);
+  pick(sessionStorage.getItem(KEY));
+  document.addEventListener("htmx:load", event => {
+    if (event.detail.elt.id === "connections-list") pick(sessionStorage.getItem(KEY));
+  });
+})();
+
+// A connection check belongs to a particular revision of its form. Editing while a request is in flight must
+// not let its old result certify the new settings. Search text in the project picker is not a form setting.
+(function () {
+  const revisions = new WeakMap();
+  const requests = new WeakMap();
+  function status(form, state, title, detail) {
+    const slot = form.querySelector('[data-connection-result]');
+    const result = document.createElement('div');
+    result.className = 'conn-probe';
+    result.dataset.probeState = state;
+    result.setAttribute('role', 'status');
+    const icon = document.createElement('span');
+    icon.className = 'conn-probe-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = state === 'loading' ? '↻' : state === 'bad' ? '!' : '·';
+    const copy = document.createElement('div');
+    copy.className = 'conn-probe-copy';
+    const heading = document.createElement('strong');
+    heading.textContent = title;
+    const message = document.createElement('p');
+    message.textContent = detail;
+    copy.append(heading, message);
+    result.append(icon, copy);
+    slot.replaceChildren(result);
+  }
+  function label(form, text) { form.querySelector('[data-check-label]').textContent = text; }
+  function changed(event) {
+    const form = event.target.closest('[data-connection-form]');
+    if (!form || !event.target.name) return;
+    revisions.set(form, (revisions.get(form) || 0) + 1);
+    const state = form.querySelector('[data-probe-state]')?.dataset.probeState;
+    if (state && state !== 'idle') {
+      status(form, 'idle', 'Settings changed', 'Check again to test the updated settings.');
+      if (!form.querySelector('.conn-test').hasAttribute('aria-busy')) label(form, 'Check connection');
+    }
+  }
+  document.addEventListener('input', changed);
+  document.addEventListener('change', changed);
+  document.addEventListener('htmx:beforeRequest', event => {
+    const button = event.detail.elt;
+    if (!button?.matches('[data-connection-check]')) return;
+    const form = button.form;
+    requests.set(event.detail.xhr, { form, revision: revisions.get(form) || 0 });
+    form.querySelector('.conn-test').setAttribute('aria-busy', 'true');
+    status(form, 'loading', 'Checking connection…', 'Testing these settings. Nothing is being saved.');
+    label(form, 'Checking…');
+  });
+  document.addEventListener('htmx:beforeSwap', event => {
+    const request = requests.get(event.detail.xhr);
+    if (request && request.revision !== (revisions.get(request.form) || 0)) {
+      event.detail.shouldSwap = false;
+      status(request.form, 'idle', 'Settings changed', 'Check again to test the updated settings.');
+    }
+  });
+  document.addEventListener('htmx:afterRequest', event => {
+    const request = requests.get(event.detail.xhr);
+    if (!request) return;
+    const form = request.form;
+    form.querySelector('.conn-test').removeAttribute('aria-busy');
+    if (!event.detail.successful) {
+      status(form, 'bad', 'Check could not finish', 'No result was received. Try checking again.');
+    }
+    const state = form.querySelector('[data-probe-state]')?.dataset.probeState;
+    label(form, state === 'idle' ? 'Check connection' : 'Check again');
+    requests.delete(event.detail.xhr);
+  });
+})();

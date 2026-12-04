@@ -15,7 +15,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from vibetrack import actors, agents, attachments, db, delivery, guide, store
+from vibetrack import actors, agents, attachments, db, delivery, guide, queries, store
 
 NAME = "vibetrack"
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
@@ -46,7 +46,14 @@ number inside that project (LAND-1, LAND-2, ...).
   Agents take a task only once the user moves it to To do. To break work
   down, pass parent (a subtask), depends_on (tasks that must be closed
   first), assignee (an agent or a person), priority (P0 most urgent .. P3)
-  and due.
+  and due. Always choose who does it: list_projects gives the agents with
+  their directions; pass as assignee the one whose direction and role fit
+  the work (an SEO task to the SEO agent, not to whoever is the default).
+  When the project has several repositories, pass repository: the folder
+  the task changes. The run works on its own copy of that folder only.
+- Inside a run VibeTrack started for a task, the task's status follows your
+  final message (its RESULT line): start_task, complete_task and block_task
+  for that task only record what you said.
 - get_task and start_task return the task's agent (name, role and the
   user's working rules for it): follow that role and those rules while you
   work on the task. They also return the project's guide when it has one
@@ -126,6 +133,55 @@ def repo_list(conn, project_id: int, run_repo_id: int | None = None) -> list[dic
     return out
 
 
+def repo_names(rows) -> str:
+    return ", ".join(r["label"] or os.path.basename(r["path"].rstrip("/")) for r in rows)
+
+
+def find_repo(conn, project, repository: str | None) -> int | None:
+    """The project's repository a new task names: by label, folder name or
+    path, ignoring case. A project with several must be told which: a run
+    isolates one folder, and work meant for another would land in the
+    owner's own checkout of it. Raises Invalid."""
+    rows = conn.execute("SELECT * FROM repos WHERE project_id = ? ORDER BY id", (project["id"],)).fetchall()
+    text = (repository or "").strip()
+    if not text:
+        if len(rows) > 1:
+            raise store.Invalid(
+                f"{project['key']} has several repositories: {repo_names(rows)}. Pass repository: the one this "
+                "task changes (for a task that changes no files, the one it is about).", "repository")
+        return None
+    wanted = text.rstrip("/").casefold()
+    for r in rows:
+        names = {(r["label"] or "").casefold(), os.path.basename(r["path"].rstrip("/")).casefold(),
+                 r["path"].rstrip("/").casefold(), os.path.realpath(r["path"]).casefold()}
+        if wanted in names - {""}:
+            return r["id"]
+    raise store.Invalid(f"{project['key']} has no repository {text!r}; it has: {repo_names(rows) or 'none'}",
+                        "repository")
+
+
+def agent_list(conn) -> list[dict]:
+    """The agents a task can be given to: name, direction and role."""
+    return [{"name": a["name"], "direction": agents.AREA_LABELS.get(a["area"], a["area"]), "role": a["role"]}
+            for a in agents.all_agents(conn)]
+
+
+def own_run(conn, task_id: int, sid: str | None):
+    """The task's run this very session is: VibeTrack started it, and the
+    task's status follows the run's end, not a tool call."""
+    if not sid:
+        return None
+    return conn.execute("SELECT id FROM runs WHERE task_id = ? AND status = 'running' AND session_id = ?",
+                        (task_id, sid)).fetchone()
+
+
+OWN_RUN_DONE = ("You are VibeTrack's own run of this task: it moves to Review when the run ends. "
+                "End your final message with the line `RESULT: DONE`.")
+OWN_RUN_BLOCKED = ("Recorded. You are VibeTrack's own run of this task: it moves to Blocked when the run ends. "
+                   "Stop here, say in your final message what you did and exactly what you need, and end it "
+                   "with the line `RESULT: BLOCKED`.")
+
+
 def assignee_of(conn, t, full: bool) -> dict | None:
     """Who does the task, as {"kind": "agent" | "human", "name"}. A person's
     task is never run by an agent: they move it by hand. `full` (get_task)
@@ -199,8 +255,11 @@ def project_for_dir(conn, cwd: str | None):
 def list_projects(conn) -> dict:
     projects = []
     for p in conn.execute("SELECT * FROM projects ORDER BY key"):
-        projects.append({"key": p["key"], "name": p["name"], "repositories": repo_list(conn, p["id"])})
-    return {"projects": projects}
+        takes = agents.for_project(conn, p["id"])
+        projects.append({"key": p["key"], "name": p["name"], "repositories": repo_list(conn, p["id"]),
+                         "agent": takes["name"] if takes is not None else None})
+    # `agent` takes the project's tasks that are given to nobody; `agents` is who a task can be given to
+    return {"projects": projects, "agents": agent_list(conn)}
 
 
 def list_tasks(
@@ -352,6 +411,8 @@ def one_off(conn, task_ref, verb: str, cwd: str | None = None):
 
 def start_task(conn, task_ref, sid: str | None = None, cwd: str | None = None) -> dict:
     t = one_off(conn, task_ref, "started", cwd)
+    if own_run(conn, t["id"], sid) is not None:
+        return get_task(conn, ref(t))  # the run already has it in progress
     store.start_task(conn, t["id"], sid, "Started working on this task.", store.agent_actor_id(conn, t))
     return get_task(conn, ref(t))
 
@@ -359,6 +420,8 @@ def start_task(conn, task_ref, sid: str | None = None, cwd: str | None = None) -
 def complete_task(conn, task_ref, summary: str, sid: str | None = None, cwd: str | None = None) -> dict:
     t = one_off(conn, task_ref, "completed", cwd)
     body = store.clean_comment(summary, "summary")
+    if own_run(conn, t["id"], sid) is not None:
+        return {"id": ref(t), "status": t["status"], "summary": body, "note": OWN_RUN_DONE}
     store.finish_task(conn, t["id"], sid, body, store.agent_actor_id(conn, t))
     return {"id": ref(t), "status": "review", "summary": body,
             "note": "The task is in Review: the user reviews it and closes it."}
@@ -391,6 +454,10 @@ def review_task(conn, task_ref, verdict: str, body: str | None = None, sid: str 
 def block_task(conn, task_ref, reason: str, sid: str | None = None, cwd: str | None = None) -> dict:
     t = one_off(conn, task_ref, "blocked", cwd)
     body = store.clean_comment(reason, "reason")
+    if own_run(conn, t["id"], sid) is not None:
+        # kept in the feed now; the run's end moves the task (runner.finish)
+        store.add_comment(conn, t["id"], body, store.agent_actor_id(conn, t), sid)
+        return {"id": ref(t), "status": t["status"], "reason": body, "note": OWN_RUN_BLOCKED}
     store.block_task(conn, t["id"], sid, body, store.agent_actor_id(conn, t))
     who = actors.escalation(conn, store.get_task(conn, t["id"]))
     return {"id": ref(t), "status": "blocked", "reason": body,
@@ -407,9 +474,12 @@ def add_comment(conn, task_ref, body: str, sid: str | None = None, cwd: str | No
 
 def create_task(conn, project: str, title: str, prompt: str, sid: str | None = None, *,
                 parent: str | None = None, assignee: str | None = None, priority=None,
-                due: str | None = None, depends_on: list[str] | None = None) -> dict:
+                due: str | None = None, depends_on: list[str] | None = None,
+                repository: str | None = None) -> dict:
     """`parent` and `depends_on` are task refs; `assignee` the name of an
-    agent or a person; `priority` 0-3 or P0-P3; `due` an ISO date."""
+    agent or a person; `priority` 0-3 or P0-P3; `due` an ISO date;
+    `repository` the label, folder name or path of one of the project's
+    repositories (required when it has several)."""
     p = project_by_key(conn, project)
     with db.tx(conn):
         # a bare number in `parent` or `depends_on` is a number in this project
@@ -417,17 +487,44 @@ def create_task(conn, project: str, title: str, prompt: str, sid: str | None = N
                      if (parent or "").strip() else None)
         assignee_id = store.find_actor(conn, assignee)["id"] if (assignee or "").strip() else None
         deps = store.task_ids_by_refs(conn, depends_on, "depends_on", p["id"])
-        # Backlog: a session never queues work for agents; the user moves
-        # the task to To do when it should run.
-        task_id = store.create_task(conn, p["id"], title, prompt, status="backlog", parent_id=parent_id,
-                                    assignee_id=assignee_id, priority=priority, due_at=due, depends_on=deps)
+        # A run hands on what it found: a task that waits for the run's own
+        # task starts by itself once that one is closed, in the same epic
+        # and repository (store.follow_up_source).
+        source = store.follow_up_source(conn, sid, deps)
+        if source is not None and source["project_id"] != p["id"]:
+            source = None
+        if source is not None and parent_id is None:
+            parent_id = source["parent_id"]
+        if source is not None and not (repository or "").strip():
+            repo_id = source["repo_id"]
+        elif parent_id is not None and not (repository or "").strip():
+            repo_id = store.get_task(conn, parent_id)["repo_id"]  # a subtask works where its parent does
+        else:
+            repo_id = find_repo(conn, p, repository)
+        # Backlog otherwise: a session never queues work for agents; the
+        # user moves the task to To do when it should run.
+        status = "todo" if source is not None else "backlog"
+        task_id = store.create_task(conn, p["id"], title, prompt, status=status, parent_id=parent_id,
+                                    assignee_id=assignee_id, priority=priority, due_at=due, depends_on=deps,
+                                    repo_id=repo_id)
         store.add_comment(conn, task_id, store.CREATED_NOTE,
                           store.agent_actor_id(conn, store.get_task(conn, task_id)), sid)
-    out = {"id": store.ref_of(conn, task_id), "status": "backlog", "kind": "once",
-           "note": "Saved in Backlog. Agents start it only after the user moves it to To do."}
+    out = {"id": store.ref_of(conn, task_id), "status": status, "kind": "once",
+           "note": ("Queued: it starts by itself once your task is closed. Name it in your report."
+                    if source is not None else
+                    "Saved in Backlog. Agents start it only after the user moves it to To do.")}
     if parent_id or assignee_id or deps or priority not in (None, "") or (due or "").strip():
         t = find_task(conn, out["id"])
         out.update({k: v for k, v in plan_fields(conn, t, full=True).items() if k not in ("subtasks",)})
+    if repo_id is not None:
+        out["repository"] = queries.repo_row(conn, repo_id)["path"]
+    if assignee_id is None:
+        takes = agents.for_project(conn, p["id"])
+        others = [a["name"] for a in agents.all_agents(conn) if takes is None or a["id"] != takes["id"]]
+        if takes is not None and others:
+            out["note"] += (f" Nobody was named, so {takes['name']} ({takes['role']}) takes it. If the work belongs "
+                            "to another agent, say so in your report: the user sets the assignee on the task's "
+                            f"page. Next time pass assignee; the other agents: {', '.join(others)}.")
     return out
 
 
@@ -462,7 +559,8 @@ def build_server():
 
     @server.tool(annotations=read_only)
     def list_projects() -> dict:
-        """VibeTrack projects: key, name and repository folders (with role labels)."""
+        """VibeTrack projects: key, name, repository folders (with role labels) and the agent that
+        takes the project's unassigned tasks; and the agents a task can be given to, with their directions."""
         return call(tools.list_projects)
 
     @server.tool(annotations=read_only)
@@ -547,12 +645,18 @@ def build_server():
         due: Annotated[str | None, Field(description="Due date, ISO: 2026-12-31 or 2026-12-31T18:00")] = None,
         depends_on: Annotated[list[str] | None, Field(
             description="Tasks that must be closed before this one starts, like [\"LAND-3\", \"LAND-4\"]")] = None,
+        repository: Annotated[str | None, Field(
+            description="The project's repository this task changes: its label, folder name or path, as "
+                        "list_projects gives them. Required when the project has several")] = None,
     ) -> dict:
         """Save a new one-off task in Backlog for later. It does not run anything:
-        agents take a task only after the user moves it to To do. Optional:
-        a parent task, an assignee, a priority, a due date and dependencies."""
+        agents take a task only after the user moves it to To do. Name who does it
+        (assignee: an agent whose direction fits, see list_projects) and, in a
+        project with several repositories, which one it changes (repository).
+        Optional: a parent task, a priority, a due date and dependencies."""
         return call(tools.create_task, project, title, prompt, session_id(), parent=parent,
-                    assignee=assignee, priority=priority, due=due, depends_on=depends_on)
+                    assignee=assignee, priority=priority, due=due, depends_on=depends_on,
+                    repository=repository)
 
     return server
 

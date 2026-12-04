@@ -110,6 +110,45 @@ def test_failed_deploy_goes_back_to_review_once_and_shows_on_home(conn, env, ori
     assert delivery.waiting_for_merge(conn) == []
 
 
+def test_a_failed_run_that_is_run_again_and_passes_is_deployed_after_all(conn, env, origin, repo, stub):  # noqa: F811
+    """A flaky build: the owner presses Retry on the host, and VibeTrack notices."""
+    task, sha = merged_task(conn, env, origin, repo, stub)
+    stub.push_runs = [push_run(sha, conclusion="failure", name="ci", run_id=40)]
+    stub.run_jobs = [{"id": 88, "name": "deploy", "conclusion": "failure"}]
+    look(conn, task, 120)
+    assert row_of(conn, task)["deploy_state"] == "failed" and store.get_task(conn, task)["status"] == "review"
+    # still failing a while later: nothing new is said
+    look(conn, task, 120 + deploys.RECHECK_SEC + 60)
+    assert row_of(conn, task)["deploy_state"] == "failed"
+    assert notes(conn, task).count("A workflow for the merged commit failed") == 1
+    # run again on the host: looked at sooner, then deployed, and the task is Done as before the failure
+    stub.push_runs = [push_run(sha, status="in_progress", conclusion=None, name="ci", run_id=40)]
+    look(conn, task, 120 + 3 * deploys.RECHECK_SEC)
+    row = row_of(conn, task)
+    assert row["deploy_state"] == "failed" and row["next_poll_at"] - row["deploy_started_at"] < 3 * deploys.RECHECK_SEC + 300
+    stub.push_runs = [push_run(sha, name="ci", run_id=40)]
+    look(conn, task, 120 + 4 * deploys.RECHECK_SEC)
+    row = row_of(conn, task)
+    assert row["deploy_state"] == "deployed" and store.get_task(conn, task)["status"] == "done"
+    assert "Deployed after all" in notes(conn, task) and delivery.waiting_for_merge(conn) == []
+
+
+def test_a_failed_run_found_passing_later_closes_the_task_again(conn, env, origin, repo, stub):  # noqa: F811
+    task, sha = merged_task(conn, env, origin, repo, stub)
+    stub.push_runs = [push_run(sha, conclusion="failure", name="ci", run_id=40)]
+    stub.run_jobs = [{"id": 88, "name": "deploy", "conclusion": "failure"}]
+    look(conn, task, 120)
+    stub.push_runs = [push_run(sha, name="ci", run_id=40)]
+    look(conn, task, 120 + deploys.RECHECK_SEC + 60)
+    assert row_of(conn, task)["deploy_state"] == "deployed" and store.get_task(conn, task)["status"] == "done"
+    said = notes(conn, task)
+    assert "Deployed after all: workflow `ci` was run again on `main`" in said and "The task is Done again." in said
+    # and it is not looked at any more
+    before = calls(stub)
+    look(conn, task, 10**5)
+    assert calls(stub) == before
+
+
 def test_nothing_runs_ends_as_none_without_a_word(conn, env, origin, repo, stub):  # noqa: F811
     task, _ = merged_task(conn, env, origin, repo, stub)
     before = notes(conn, task)

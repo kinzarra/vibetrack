@@ -230,6 +230,24 @@ def close_empty(conn, task_id: int) -> None:
         _forget(conn, run)
 
 
+def keep(conn, task_id: int) -> None:
+    """Close the task without merging what its run changed: the person's
+    choice, when the result is not the branch (a rendered file, an answer, an
+    experiment). The task moves to Done; the branch stays as it is, with
+    everything on it, and is not reported as work left behind (`stranded`).
+    Accept and Discard stay on the task's page for a change of mind."""
+    task, run = _target(conn, task_id)
+    if mergequeue.active_item(conn, task_id) is not None:
+        raise store.Invalid("The merge queue is working on these changes. Wait for it, or remove them from the "
+                            "queue first.")
+    _, branch = _check_run(run)
+    with db.tx(conn):
+        conn.execute("UPDATE runs SET kept_at = ? WHERE task_id = ? AND branch = ?", (db.now(), task_id, branch))
+        store.set_status(conn, task_id, "done")
+        store.add_comment(conn, task_id, f"Closed without merging: nothing was merged, and the changes of run "
+                          f"{run['id']} stay on the branch `{branch}`.", actors.system_id(conn))
+
+
 EMPTY_REPLY = ("Your last run finished without changing any file. Do the task and make the changes, "
                "or say exactly what blocks you and end with `RESULT: BLOCKED`.")
 
@@ -340,6 +358,7 @@ def stranded(conn, task_ids) -> dict[int, dict]:
         "JOIN runs r ON r.id = (SELECT max(id) FROM runs WHERE task_id = t.id "
         "AND branch IS NOT NULL AND base_commit IS NOT NULL) "
         f"WHERE t.id IN ({marks}) AND t.kind = 'once' AND t.status = 'done' "
+        "AND r.kept_at IS NULL "  # closed without merging on purpose (`keep`): not left behind
         "AND NOT EXISTS (SELECT 1 FROM merge_queue q WHERE q.run_id = r.id AND q.kind = 'merge' "
         "AND q.status IN ('merged', 'reverted')) ORDER BY t.id", ids).fetchall()
     out = {}

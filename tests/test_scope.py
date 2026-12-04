@@ -80,7 +80,8 @@ def run(conn, env, task) -> dict:
     assert runner.execute(run_id, threading.Event(), runner.Registry()) == "ok"
     seen = json.loads((env / "record.json").read_text())
     seen["run"] = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
-    seen["dirs"] = [a.split("=", 1)[1] for a in seen["argv"] if a.startswith("--add-dir=")]
+    # the project's reports folder comes with every run (reports.py); these tests look at the repositories
+    seen["dirs"] = [a.split("=", 1)[1] for a in seen["argv"] if a.startswith("--add-dir=") and "/reports/" not in a]
     seen["note"] = seen["argv"][seen["argv"].index("--append-system-prompt") + 1]
     settings = next(a.split("=", 1)[1] for a in seen["argv"] if a.startswith("--settings="))
     seen["deny"] = json.loads(settings)["permissions"]["deny"]

@@ -13,11 +13,11 @@ itself gives, and a file git ignores is opened only when it is media.
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
-from vibetrack import runchanges, store, worktree
+from vibetrack import reports, runchanges, store, worktree
 
 # The largest file shown as text, and the largest one sent to the browser.
 TEXT_LIMIT = 1_000_000
@@ -48,6 +48,7 @@ class Source:
     ref: str
     root: Path | None
     label: str  # for the page: which copy the user is looking at
+    reports: Path | None = None  # the project's reports folder, shown as `@reports/...` (reports.py)
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,12 @@ def media_type(path: str) -> str | None:
 
 def source(conn, run) -> Source:
     """Raises NotThere when the run has no repository to read from."""
+    task = conn.execute("SELECT project_id FROM tasks WHERE id = ?", (run["task_id"],)).fetchone()
+    kept = reports.folder(conn, task["project_id"], make=False) if task is not None else None
+    return replace(_source(conn, run), reports=kept if kept is not None and kept.is_dir() else None)
+
+
+def _source(conn, run) -> Source:
     try:
         top = runchanges.repo_top(conn, run["task_id"])
     except store.Invalid as exc:
@@ -201,7 +208,55 @@ def _inside(root: Path, path: str) -> Path | None:
     return target if target.is_relative_to(base) else None
 
 
+REPORTS_LABEL = "the project's reports"
+
+
+def is_report(path: str) -> bool:
+    return path == reports.VIRTUAL or path.startswith(reports.VIRTUAL + "/")
+
+
+def _report(src: Source, path: str) -> Path | None:
+    """The file or folder of the reports folder that `@reports/...` names.
+    Hidden files stay closed, and a link may not lead out of the folder."""
+    if src.reports is None or not is_report(path):
+        return None
+    rest = path[len(reports.VIRTUAL) + 1:]
+    if any(part.startswith(".") for part in rest.split("/") if part):
+        return None
+    return _inside(src.reports, rest) if rest else src.reports.resolve()
+
+
+def in_reports(src: Source, text: str) -> str | None:
+    """A mention that names a file of the reports folder, by its full path
+    (the way a run is asked to name it) or by its path inside the folder."""
+    text = text.strip().strip("\"'").rstrip("/")
+    if src.reports is None or not text:
+        return None
+    full = False
+    home = str(Path.home())
+    for base in {str(src.reports), str(src.reports.resolve())}:
+        for prefix in (base, "~" + base[len(home):] if base.startswith(home + "/") else base):
+            if text == prefix or text.startswith(prefix + "/"):
+                text, full = text[len(prefix):].lstrip("/"), True
+                break
+        if full:
+            break
+    head, _, tail = text.rpartition(":")
+    if head and tail.replace("-", "").isdigit():
+        text = head
+    path = clean(text) if text else ""
+    if path is None or " " in path:
+        return None
+    candidate = f"{reports.VIRTUAL}/{path}" if path else reports.VIRTUAL
+    place = _report(src, candidate)
+    if place is None:
+        return None
+    return candidate if place.is_file() or (full and place.is_dir()) else None
+
+
 def is_folder(src: Source, path: str) -> bool:
+    if is_report(path):
+        return (place := _report(src, path)) is not None and place.is_dir()
     return any((place := _inside(root, path)) is not None and place.is_dir() for root, _ in roots(src))
 
 
@@ -263,17 +318,26 @@ def linker(conn, task_id: int):
         if "files" not in state:
             state["files"], state["run"], state["src"] = frozenset(), None, None
             run = runchanges.latest_run(conn, task_id)
+            # A task that only wrote a report has no branch to read; its report is still linked.
+            state["plain"] = run is None
+            if run is None:
+                run = conn.execute("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                                   (task_id,)).fetchone()
             if run is not None:
                 try:
                     state["src"] = source(conn, run)
-                    state["files"], state["run"] = listing(state["src"]), run["id"]
+                    state["files"] = frozenset() if state["plain"] else listing(state["src"])
+                    state["run"] = run["id"]
                 except NotThere:
                     pass
         if state["run"] is None:
             return None
         src, files = state["src"], state["files"]
         try:
-            path = match(files, text) or on_disk(src, text, contexts)
+            if state["plain"]:
+                path = in_reports(src, text)
+            else:
+                path = match(files, text) or on_disk(src, text, contexts) or in_reports(src, text)
             if not path:
                 return None
             is_file = path in files or _local(src, path) is not None
@@ -294,6 +358,9 @@ def _where(src: Source, path: str) -> tuple[Path, str] | None:
     the user's working copy. It must be a plain file inside that folder. An
     ignored file is shown only when it is media (a rendered video is ignored
     on purpose; a secrets file is too, and stays closed)."""
+    if is_report(path):
+        place = _report(src, path)
+        return (place, REPORTS_LABEL) if place is not None and place.is_file() else None
     for root, label in roots(src):
         if root is not src.root and path in listing(src):
             continue  # the run's own version of the file is the one to show, not the user's copy of it
@@ -342,6 +409,19 @@ def folder(src: Source, path: str) -> Found | None:
     ignores are listed too (a render), like `_local` opens them."""
     prefix = path + "/" if path else ""
     names: dict[str, bool] = {}
+    if is_report(path):
+        place = _report(src, path)
+        if place is None or not place.is_dir():
+            return None
+        try:
+            names = {item.name: item.is_dir() for item in place.iterdir() if not item.name.startswith(".")}
+        except OSError:
+            names = {}
+        order = sorted(names.items(), key=lambda pair: (not pair[1], pair[0].lower()))
+        return Found(path, "folder", len(order), label=REPORTS_LABEL,
+                     entries=tuple((name, prefix + name, is_dir) for name, is_dir in order))
+    if not path and src.reports is not None and any(src.reports.iterdir()):
+        names[reports.VIRTUAL] = True
     for name in listing(src):
         if name.startswith(prefix):
             head, slash, _ = name[len(prefix):].partition("/")

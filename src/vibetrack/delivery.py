@@ -140,9 +140,18 @@ def way(conn, task) -> dict:
     project = conn.execute("SELECT delivery FROM projects WHERE id = ?", (unit["project_id"],)).fetchone()
     chosen = agents.field(unit, "delivery")
     value = chosen or (project_delivery(project) if project is not None else "local")
+    # An agent of a direction that writes reports and plans, not code (an SEO
+    # audit, a research note): its files never open a pull request by
+    # themselves. A task that should, says so itself (`delivery` on the task).
+    doer = agents.for_task(conn, unit) if value == "pr" and not chosen else None
+    quiet = doer is not None and agents.field(doer, "area") in agents.NO_PR_AREAS
+    if quiet:
+        value = "local"
     word = "pull request" if value == "pr" else "merged locally"
     if unit["id"] != task["id"]:
         why = f"goes with {store.ref_of(conn, unit['id'])}, the task it belongs to"
+    elif quiet:
+        why = f"{doer['name']} works in {agents.AREA_LABELS[doer['area']]}, which opens no pull requests"
     else:
         why = "set on the task" if chosen else "project setting"
     return {"way": value, "unit_id": unit["id"], "text": f"{word}: {why}"}

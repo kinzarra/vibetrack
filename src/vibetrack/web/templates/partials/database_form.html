@@ -1,0 +1,98 @@
+{# A database agents may read (servers.py): where its settings are (the project's .env, as usual, or here), where it
+   runs, for which projects. A pasted connection string is taken apart; its password is never kept or shown again. #}
+{% from "partials/project_picker.html" import project_picker %}
+{% from "partials/task_choice.html" import task_choice %}
+{% from "partials/connection_test.html" import connection_test %}
+{% set g = database %}
+{% set source = g.get("source") or "env" %}
+<form id="database-form" class="merge-settings server-form" method="post" action="/databases" autocomplete="off" aria-label="A database" data-connection-form>
+  <input type="hidden" name="_token" value="{{ token }}">
+  <p class="hint conn-lead">Describe a database once, and agents of the chosen projects may read it (SELECT only) when a task needs real numbers.</p>
+  <div class="merge-field">
+    <label for="db-dsn">Paste the connection string <span>(optional)</span></label>
+    <input id="db-dsn" class="mono" name="dsn" type="text" maxlength="1000" data-parse="dsn" autocomplete="off"
+           placeholder="postgresql+asyncpg://user:password@127.0.0.1:5432/shop" spellcheck="false" autocapitalize="off" aria-describedby="db-dsn-hint">
+    <p class="hint" id="db-dsn-hint" data-parse-status>The kind, host, port, name and user go into the fields below. A password in it is used only to check the connection: it is never kept.</p>
+  </div>
+  <div class="server-row">
+    <div class="merge-field">
+      <label for="db-name">Name</label>
+      <input id="db-name" class="mono" name="name" type="text" maxlength="64" value="{{ g.get('name', '') }}" placeholder="shop-prod-db" spellcheck="false" autocapitalize="off"{% if g.get("saved") %} readonly{% endif %}>
+    </div>
+    <div class="merge-field">
+      <label for="db-kind">Type</label>
+      {% call task_choice("database") %}
+          <select id="db-kind" name="kind">
+        {% for key, label, _ in db_kinds %}<option value="{{ key }}"{% if g.get("kind") == key %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+          {% endcall %}
+    </div>
+  </div>
+  <fieldset class="merge-field server-set">
+    <legend>Where its settings are</legend>
+    {% for key, label in sources|reverse %}
+    <label class="server-check"><input type="radio" name="source" value="{{ key }}"{% if source == key %} checked{% endif %}>{{ label }}</label>
+    {% endfor %}
+  </fieldset>
+  <div class="only-env merge-field">
+    <label for="db-env">Variable in the project's .env</label>
+    <input id="db-env" class="mono" name="env" type="text" maxlength="200" value="{{ g.get('env', '') }}" placeholder="DATABASE_URL" spellcheck="false" autocapitalize="off" aria-describedby="db-env-hint">
+    <p class="hint" id="db-env-hint">The agent and the check read the connection string there (<code>.env</code>, <code>.envs/</code> of the project's folders). Empty: <code>DATABASE_URL</code>. The fields below are then optional.</p>
+  </div>
+  <div class="server-row">
+    <div class="merge-field">
+      <label for="db-host">Host</label>
+      <input id="db-host" class="mono" name="host" type="text" maxlength="260" value="{{ g.get('host', '') }}" placeholder="127.0.0.1" spellcheck="false" autocapitalize="off">
+    </div>
+    <div class="merge-field server-port">
+      <label for="db-port">Port</label>
+      <input id="db-port" class="mono" name="port" type="text" inputmode="numeric" maxlength="5" value="{{ g.get('port', '') }}" placeholder="5432">
+    </div>
+    <div class="merge-field">
+      <label for="db-database">Database</label>
+      <input id="db-database" class="mono" name="database" type="text" maxlength="100" value="{{ g.get('database', '') }}" placeholder="shop" spellcheck="false" autocapitalize="off">
+    </div>
+    <div class="merge-field">
+      <label for="db-user">User</label>
+      <input id="db-user" class="mono" name="user" type="text" maxlength="100" value="{{ g.get('user', '') }}" placeholder="readonly" spellcheck="false" autocapitalize="off" aria-describedby="db-user-hint">
+    </div>
+  </div>
+  <p class="hint server-row-hint" id="db-user-hint">A user that can only read keeps "SELECT only" true whatever an agent does.</p>
+  <div class="only-here merge-field">
+    <label for="db-secret">Where the password is</label>
+    <input id="db-secret" class="mono" name="secret" type="text" maxlength="200" value="{{ g.get('secret', '') }}" spellcheck="false"
+           placeholder=".envs/.production/.postgres, variable POSTGRES_PASSWORD" aria-describedby="db-secret-hint">
+    <p class="hint" id="db-secret-hint">The file and the variable, not the password. Left empty, the agent looks in the project's env files.</p>
+  </div>
+  <div class="server-row">
+    <div class="merge-field">
+      <label for="db-server">Where it runs</label>
+      {% call task_choice("server") %}
+          <select id="db-server" name="server">
+        <option value="">Reached from this Mac</option>
+        {% for s in servers %}<option value="{{ s.name }}"{% if g.get("server") == s.name %} selected{% endif %}>On the server {{ s.name }}</option>{% endfor %}
+      </select>
+          {% endcall %}
+    </div>
+    <div class="merge-field">
+      <label for="db-container">Docker container <span>(optional)</span></label>
+      <input id="db-container" class="mono" name="container" type="text" maxlength="100" value="{{ g.get('container', '') }}" placeholder="shop-db" spellcheck="false" autocapitalize="off">
+    </div>
+  </div>
+  <p class="hint server-row-hint">On a server, the host and port are as the server sees them; the check opens an <code>ssh -L</code> tunnel to it.</p>
+  <div class="merge-field">
+    <label for="db-note">What it is <span>(optional)</span></label>
+    <input id="db-note" name="note" type="text" maxlength="200" value="{{ g.get('note', '') }}" placeholder="Production data of the shop">
+  </div>
+  {{ project_picker("db-projects", server_projects, g.get("project_ids", []), "Projects",
+                    "Their agents are told about it; a database in .env is read from their folders.") }}
+  {% if database_error %}<p class="err" role="alert">{{ database_error }}</p>{% endif %}
+  {{ connection_test("database", "/databases/try", database_probe) }}
+  <div class="merge-footer">
+    <span class="hint">Used by runs in the Auto mode. Reading only: writing to a database always stays yours.</span>
+    <span class="conn-buttons">
+      {% if g.get("saved") %}<a class="btn ghost" href="/connections">Cancel</a>{% endif %}
+      <button class="btn primary" type="submit">Save</button>
+    </span>
+  </div>
+</form>

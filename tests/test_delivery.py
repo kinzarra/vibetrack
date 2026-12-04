@@ -790,6 +790,17 @@ def test_which_way_a_task_goes(conn, env, origin, repo):
     assert found["way"] == "pr" and found["unit_id"] == alone and "goes with SITE-1" in found["text"]
     grandchild = store.create_task(conn, project, "Bit", "x", parent_id=child)
     assert delivery.unit_of(conn, store.get_task(conn, grandchild))["id"] == alone
+    # an SEO audit is a report, not a change of the code: no pull request by itself
+    seo = store.create_agent(conn, "Seo", role="SEO analyst")
+    audit = store.create_task(conn, project, "Audit", "x", agent_id=seo)
+    found = delivery.way(conn, store.get_task(conn, audit))
+    assert found["way"] == "local" and "opens no pull requests" in found["text"]
+    assert not delivery.is_pr_task(conn, store.get_task(conn, audit))
+    store.update_task(conn, audit, delivery="pr")  # unless the task itself asks for one
+    assert delivery.way(conn, store.get_task(conn, audit))["text"] == "pull request: set on the task"
+    coder = store.create_agent(conn, "Dev", role="Backend engineer")
+    assert delivery.way(conn, store.get_task(conn, store.create_task(conn, project, "Code", "x", agent_id=coder)))[
+        "way"] == "pr"
     nightly = store.create_task(conn, project, "Nightly", "x", schedule="daily 09:00")
     assert delivery.way(conn, store.get_task(conn, nightly)) == {
         "way": "none", "unit_id": None, "text": "no pull request: recurring task"}

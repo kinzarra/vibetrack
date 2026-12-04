@@ -29,8 +29,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import vibetrack
 from vibetrack import (
-    about, access, actors, agents, attachments, claudesetup, connections, db, delivery, folders, guide, logos, mergequeue, paths, prhost,
-    queries, runchanges, runfiles, session, spend, store, updates, users,
+    about, access, actors, agents, attachments, claudesetup, connections, db, delivery, folders, guide, leftovers,
+    logos, mergequeue, paths, prhost, queries, runchanges, runfiles, servers, session, spend, store, updates,
+    users,
 )
 from vibetrack.web import dashboard, runlog, views
 
@@ -149,7 +150,7 @@ def asset(name: str) -> str:
 env.globals["asset"] = asset
 env.globals.update(GROUPS=views.GROUPS, STATUS_LABELS=views.STATUS_LABELS,
                    LABEL_SUGGESTIONS=store.LABEL_SUGGESTIONS, MODEL_ALIASES=agents.MODEL_ALIASES,
-                   EFFORTS=agents.EFFORTS, AGENT_COLORS=range(agents.COLORS),
+                   EFFORTS=agents.EFFORTS, AGENT_COLORS=range(agents.COLORS), AGENT_COLOR_NAMES=agents.COLOR_NAMES,
                    AGENT_ICONS=agents.ICONS, AGENT_ICON_KEYS=agents.ICON_KEYS,
                    BROWSER_HINT=("Uses your real Chrome with your logins. Turn on only for tasks "
                                  "that need a website you are signed in to."))
@@ -235,7 +236,7 @@ def create_app(port: int | None = None, registry=None) -> FastAPI:
     paths.secure_home()
     session.secret()  # created now, so `vibetrack open` and the server agree
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.token = secrets.token_urlsafe(32)
+    app.state.token = session.form_token()  # the same after a restart: open pages keep working
     app.state.port = port
     # The daemon's running processes, when the scheduler is in this process (see `runner.cancel_run`).
     app.state.registry = registry
@@ -419,7 +420,7 @@ def same_origin(request: Request, origins: set[str]) -> bool:
 
 
 async def require_token(request: Request) -> None:
-    """POST guard: the per-process token, as a header (htmx) or a form field."""
+    """POST guard: the form token (`session.form_token`), as a header (htmx) or a form field."""
     expected = request.app.state.token
     sent = request.headers.get("x-vt-token")
     if sent is None:
@@ -560,7 +561,8 @@ def pages_router():
 
     @router.get("/agents")
     def agents_page(request: Request, conn=Depends(get_conn)):
-        return page(request, conn, "agents.html", nav="agents", cards=views.agent_cards(conn),
+        return page(request, conn, "agents.html", nav="agents",
+                    groups=agents.by_area(views.agent_cards(conn), lambda card: agents.field(card["agent"], "area")),
                     people=views.people_cards(conn))
 
     @router.get("/agents/new")
@@ -593,15 +595,27 @@ def pages_router():
                     dv=views.delivery_view(conn, project_id))
 
     @router.get("/connections")
-    def connections_list(request: Request, host: str = "", kind: str = "", conn=Depends(get_conn)):
-        """Tokens for pull and merge requests, one per host. No network: the
-        state shown is what the last check found; Check is a POST."""
+    def connections_index(request: Request, show: str = "", conn=Depends(get_conn)):
+        """List connections first; keep old links to a prefilled form working."""
+        if any(key in request.query_params for key in ("host", "kind", "server", "database", "add")):
+            return RedirectResponse("/connections/new?" + urlencode(dict(request.query_params)), status_code=303)
+        return connections_page(request, conn, show=show, editing=False)
+
+    @router.get("/connections/new")
+    def connection_new(request: Request, host: str = "", kind: str = "", server: str = "", database: str = "",
+                         add: str = "", show: str = "", conn=Depends(get_conn)):
+        """Create a connection, or prefill the form for a saved server or database."""
         host = host.strip().lower()[:100]
         known = {c["host"] for c in connections.listing(delivery.project_hosts(conn))} | set(connections.PUBLIC_HOSTS)
         if host not in known:  # a link from elsewhere must not name the host a pasted token is sent to
             host = ""
         kind = kind if kind in prhost.KINDS else (connections.kind_of(host) if host else None) or "github"
-        return connections_page(request, conn, form={"host": host, "kind": kind})
+        # `server` names a saved server to change: its form comes back filled in
+        chosen = next((dict(s, saved=True) for s in servers.listing(conn) if s["name"] == server), None)
+        base = next((dict(d, saved=True) for d in servers.databases(conn) if d["name"] == database), None)
+        add = add if add in ADD_TABS else ("server" if chosen else "database" if base else "repo")
+        return connections_page(request, conn, form={"host": host, "kind": kind}, server=chosen, database=base,
+                                add=add, show=show)
 
     @router.get("/partials/connections/howto")
     def connections_howto(request: Request, kind: str = "github", host: str = ""):
@@ -711,7 +725,7 @@ def pages_router():
         form = {
             "project_id": chosen["id"] if chosen else None, "repo_id": None, "title": "",
             "prompt": "", "schedule": "", "model": "", "allowed_tools": "",
-            "timeout_sec": "1800",
+            "timeout_sec": "",  # empty: the project's own limit (store.project_timeout)
             "start_active": kind == "once" and status == "in_progress",
             "start_status": "backlog" if kind == "once" and status == "backlog" else None,
             "assignee_id": (picked or follows)["actor_id"] if (picked or follows) else None,
@@ -781,6 +795,7 @@ def pages_router():
         nav = "recurring" if detail["task"]["kind"] == "recurring" else "tasks"
         return page(
             request, conn, "task.html", nav=nav, d=detail, feed=feed,
+            left_running=[] if detail["active"] else leftovers.for_task(conn, task_id),
             v_pr=digest(request, "partials/pull_request.html", t=detail["task"], pr=detail["pull_request"],
                         way=detail["delivery_way"]),
             v_feed=digest(request, "partials/feed.html", d=detail, feed=feed),
@@ -1009,9 +1024,21 @@ def run_access_ctx(form: dict, modes=access.MODES) -> dict:
     }
 
 
-def connections_page(request: Request, conn, form=None, error=None, status: int = 200):
-    return page(request, conn, "connections.html", nav="connections", status=status, form=form or {},
-                error=error, **views.connections_ctx(conn))
+ADD_TABS = ("repo", "server", "database")
+SHOW_TABS = ("all", "repos", "servers", "databases")
+
+
+def connections_page(request: Request, conn, form=None, error=None, status: int = 200, server=None,
+                     server_error=None, database=None, database_error=None, add: str = "repo", show: str = "all",
+                     server_probe=None, database_probe=None, editing: bool = True):
+    """`server` and `database` are those forms as they were sent (after an error), or the saved one being changed;
+    `add` is the kind of connection the form shows, `show` the kind the list shows."""
+    template = "connection_new.html" if editing else "connections.html"
+    return page(request, conn, template, nav="connections", status=status, form=form or {},
+                error=error, server=server or {}, server_error=server_error, database=database or {},
+                database_error=database_error, add=add if add in ADD_TABS else "repo",
+                show=show if show in SHOW_TABS else "all", server_probe=server_probe, database_probe=database_probe,
+                **views.connections_ctx(conn))
 
 
 def task_form_page(request: Request, conn, *, kind, form, errors, task, status=200, error=None):

@@ -1386,3 +1386,21 @@ def test_the_blocked_rebuild_keeps_every_column_index_and_trigger_made_before_it
     assert others <= after
     assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     conn.close()
+
+
+def test_a_project_sets_the_time_limit_of_its_new_tasks(conn, project):
+    assert store.project_timeout(conn, project) == store.DEFAULT_TIMEOUT
+    plain = store.create_task(conn, project, "a", "p")
+    assert task_row(conn, plain)["timeout_sec"] == store.DEFAULT_TIMEOUT
+    store.set_project_timeout(conn, project, "120")
+    assert store.project_timeout(conn, project) == 7200
+    assert task_row(conn, plain)["timeout_sec"] == store.DEFAULT_TIMEOUT  # an existing task keeps its own
+    assert task_row(conn, store.create_task(conn, project, "b", "p"))["timeout_sec"] == 7200
+    assert task_row(conn, store.create_task(conn, project, "c", "p", timeout_sec=600))["timeout_sec"] == 600
+    store.update_task(conn, plain, timeout_sec="")  # cleared in the form: back to the project's limit
+    assert task_row(conn, plain)["timeout_sec"] == 7200
+    for bad in ("0", "241", "soon", "-5"):
+        with pytest.raises(store.Invalid):
+            store.set_project_timeout(conn, project, bad)
+    store.set_project_timeout(conn, project, "")
+    assert store.project_timeout(conn, project) == store.DEFAULT_TIMEOUT

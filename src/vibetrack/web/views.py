@@ -14,7 +14,7 @@ from markupsafe import Markup
 from vibetrack import (
     access, actors, agents, attachments, connections, db, delivery, folders, guide, mergequeue, paths, plans, repolock, reviews,
     prhost, runchanges, runfiles, runner,
-    queries, store, taskqueue, trust, usage,
+    queries, servers, store, taskqueue, trust, usage,
 )
 from vibetrack.web import markdown
 
@@ -556,8 +556,13 @@ def project_way(conn, project_id: int) -> str:
 
 def connections_ctx(conn) -> dict:
     """The Connections page: every host with its state (no network), and how to get a token."""
+    saved = servers.listing(conn)
     return {"conns": connections.listing(delivery.project_hosts(conn)), "howto": connections.HOWTO,
-            "token_page": connections.token_page}
+            "token_page": connections.token_page,
+            # servers agents may work on (servers.py): the saved ones, the hosts of the SSH config, the choices
+            "servers": saved, "ssh_hosts": servers.ssh_hosts(), "server_may": servers.MAY,
+            "ssh_keys": servers.ssh_keys(), "kube_configs": servers.kube_configs(), "server_kinds": servers.KINDS, "sources": servers.SOURCES, "databases": servers.databases(conn), "db_kinds": servers.DB_KINDS,
+            "server_projects": servers.projects(conn)}
 
 
 def project_card(conn, project_id: int) -> dict | None:
@@ -623,6 +628,9 @@ def task_detail(conn, task_id: int) -> dict | None:
     detail.update(task_plan(conn, row))
     # its agent may not change files: who may take it over (Hand over, in the composer)
     detail["handover"] = store.handover(conn, row)
+    # a finished step can be continued in a new task for another agent (store.continue_task)
+    detail["continue_agents"] = (agents.all_agents(conn) if row["kind"] == "once" and row["status"] in ("review", "done")
+                                 else None)
     # the task's pull (or merge) request, see delivery.as_dict; None when it has none
     detail["pull_request"] = delivery.for_task(conn, task_id) if row["kind"] == "once" else None
     # which way its result goes and why ("pull request: project setting", ...), see delivery.way
@@ -766,7 +774,8 @@ def closed_unmerged(conn, detail: dict) -> dict | None:
     if runchanges.landed_by_another_way(conn, run):
         return None
     found = review_summary(conn, detail)
-    found.update(changes=changes, merge=merge_state(conn, task["id"], changes), unmerged=True)
+    found.update(changes=changes, merge=merge_state(conn, task["id"], changes), unmerged=True,
+                 kept=bool(run["kept_at"]))  # closed without merging on purpose: said plainly, not as a problem
     return found
 
 

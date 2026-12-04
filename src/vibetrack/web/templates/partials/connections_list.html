@@ -1,18 +1,36 @@
-{# Every host with its state, from the connections file only (no network). Check and Remove answer with this list again. #}
+{# Every connection in one list: code hosts (a token each), servers and clusters, databases. From the files only (no
+   network): the state is what the last check found. The repository actions answer with this list again (htmx). #}
 {% from "macros.html" import time with context %}
-<section id="connections-list" class="project-panel" aria-labelledby="connections-title">
-  <h2 id="connections-title">Your hosts</h2>
+{% from "partials/connection_icon.html" import connection_icon %}
+{% set show = show if show is defined and show else "all" %}
+{% set counts = {"all": conns|length + servers|length + databases|length, "repos": conns|length,
+                 "servers": servers|length, "databases": databases|length} %}
+<section id="connections-list" class="project-panel conn-all" aria-labelledby="connections-title">
+  <span id="all" class="conn-anchor"></span>
+  <div class="conn-all-head">
+    <h2 id="connections-title">Your connections</h2>
+    <fieldset class="conn-filter" aria-label="Show">
+      <legend class="sr">Show</legend>
+      {% for key, label in (("all", "All"), ("repos", "Repositories"), ("servers", "Servers"), ("databases", "Databases")) %}
+      <label class="conn-filter-option">
+        <input class="sr" type="radio" name="conn-show" value="{{ key }}"{% if show == key %} checked{% endif %}>
+        {{ connection_icon(key) }}
+        <span>{{ label }}</span><span class="conn-count">{{ counts[key] }}</span>
+      </label>
+      {% endfor %}
+    </fieldset>
+  </div>
   {% if saved is defined and saved %}<p class="project-saved" role="status">{{ saved }}</p>{% endif %}
-  {% if not conns %}
-  <p class="pempty">No host is connected yet. Add one with the form: your token is all VibeTrack needs.</p>
-  {% else %}
+  {% if not counts.all %}
+  <p class="pempty">Nothing is connected yet. Add a repository host, a server or a database <a href="/connections/new">Add connection</a>.</p>
+  {% endif %}
   <ul class="conn-list">
     {% for c in conns %}
     {% set cli = "gh" if c.kind == "github" else "glab" %}
-    <li class="conn {{ 'is-ok' if c.ok else ('is-bad' if c.error else 'is-none') }}">
+    <li class="conn {{ 'is-ok' if c.ok else ('is-bad' if c.error else 'is-none') }}" data-group="repos">
       <div class="conn-main">
+        <span class="conn-badge is-repo">{{ {"github": "GitHub", "gitlab": "GitLab"}.get(c.kind, "Repository") }}</span>
         <strong class="conn-host" title="{{ c.host }}">{{ c.host }}</strong>
-        <span class="conn-kind">{{ {"github": "GitHub", "gitlab": "GitLab"}.get(c.kind, "Unknown provider") }}</span>
       </div>
       <p class="conn-state">
         {%- if c.ok %}<span class="conn-mark" aria-hidden="true">✓</span>Connected{% if c.login %} as @{{ c.login }}{% endif %}{% if c.source == "cli" %} · token from the {{ cli }} CLI{% endif %}
@@ -23,7 +41,7 @@
       </p>
       <p class="conn-meta muted">
         {% if c.checked_at %}Last checked {{ time(c.checked_at) }}{% else %}Never checked{% endif %}
-        {% if c.saved_at %} · token saved {{ time(c.saved_at) }}{% endif %}
+        {% if c.saved_at %} · token saved {{ time(c.saved_at) }}{% endif %} · for pull and merge requests
       </p>
       <div class="conn-actions">
         <form class="inline" method="post" action="/connections/check" hx-post="/connections/check"
@@ -40,10 +58,78 @@
           <button class="btn sm danger" type="submit">Remove</button>
         </form>
         {% endif %}
-        {% if not c.ok and c.source == "none" %}<a class="btn sm" href="/connections?host={{ c.host|urlencode }}{% if c.kind %}&amp;kind={{ c.kind }}{% endif %}#connect">Add a token</a>{% endif %}
+        {% if not c.ok and c.source == "none" %}<a class="btn sm" href="/connections/new?host={{ c.host|urlencode }}{% if c.kind %}&amp;kind={{ c.kind }}{% endif %}">Add a token</a>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+
+    {% for s in servers %}
+    <li class="conn {{ 'is-ok' if s.check and s.check.ok else ('is-bad' if s.check else 'is-none') }}" data-group="servers">
+      <div class="conn-main">
+        <span class="conn-badge is-server">{{ "Kubernetes" if s.kind == "kube" else "SSH" }}</span>
+        <strong class="conn-host">{{ s.name }}</strong>
+        <span class="conn-kind">{% if s.source == "env" %}from .env: <code>{{ s.env }}</code>{% else %}<code>{{ s.reach }}</code>{% endif %}</span>
+      </div>
+      <p class="conn-state">
+        {%- if s.check and s.check.ok %}<span class="conn-mark" aria-hidden="true">✓</span>This Mac reaches it
+        {%- elif s.check %}<span class="conn-mark" aria-hidden="true">!</span>Not reached: {{ s.check.error }}
+        {%- else %}Not checked yet{% endif %}
+      </p>
+      <p class="conn-meta muted">{% if s.note %}{{ s.note }}. {% endif %}Agents may: {{ s.may_labels|join("; ")|lower }}.
+        {%- if s.tunnels %}<br>Tunnels: {% for t in s.tunnels %}<code>-L {{ t }}</code>{{ ", " if not loop.last }}{% endfor %}.{% endif %}</p>
+      <ul class="conn-projects" aria-label="Projects">{% for p in s.projects %}<li class="conn-sticker">{{ p.name }}</li>{% else %}<li class="muted">no project (removed)</li>{% endfor %}</ul>
+      <div class="conn-actions">
+        <form class="inline" method="post" action="/servers/check">
+          <input type="hidden" name="_token" value="{{ token }}">
+          <input type="hidden" name="name" value="{{ s.name }}">
+          <button class="btn sm" type="submit">Check</button>
+        </form>
+        <a class="btn sm" href="/connections/new?server={{ s.name|urlencode }}">Change</a>
+        <form class="inline" method="post" action="/servers/remove" onsubmit="return confirm('Remove {{ s.name }}? Agents lose what you allowed there.')">
+          <input type="hidden" name="_token" value="{{ token }}">
+          <input type="hidden" name="name" value="{{ s.name }}">
+          <button class="btn sm danger" type="submit">Remove</button>
+        </form>
+      </div>
+    </li>
+    {% endfor %}
+
+    {% for d in databases %}
+    <li class="conn {{ 'is-ok' if d.check and d.check.ok else ('is-bad' if d.check else 'is-none') }}" data-group="databases">
+      <div class="conn-main">
+        <span class="conn-badge is-db">{{ d.kind_label }}</span>
+        <strong class="conn-host">{{ d.name }}</strong>
+        <span class="conn-kind">
+          {%- if d.source == "env" %}from .env: <code>{{ d.env }}</code>{% endif %}
+          {%- if d.host %}{{ " · " if d.source == "env" }}<code>{{ d.host }}{% if d.port %}:{{ d.port }}{% endif %}</code>{% endif %}
+          {%- if d.database %} · <code>{{ d.database }}</code>{% endif %}{% if d.user %} · user <code>{{ d.user }}</code>{% endif %}</span>
+      </div>
+      <p class="conn-state">
+        {%- if d.check and d.check.ok %}<span class="conn-mark" aria-hidden="true">✓</span>{{ "Answers" if d.check.note else "Logs in" }}{% if d.check.note %} ({{ d.check.note }}){% endif %}
+        {%- elif d.check %}<span class="conn-mark" aria-hidden="true">!</span>Not reached: {{ d.check.error }}
+        {%- else %}Not checked yet{% endif %}
+      </p>
+      <p class="conn-meta muted">{% if d.note %}{{ d.note }}. {% endif %}Read only (SELECT).
+        {% if d.server %}Runs on the server {{ d.server }}{% else %}Reached from this Mac{% endif %}{% if d.container %}, container <code>{{ d.container }}</code>{% endif %}.
+        {% if d.source != "env" %}Password: {{ d.secret or "in the project's env files" }}.{% endif %}</p>
+      <ul class="conn-projects" aria-label="Projects">{% for p in d.projects %}<li class="conn-sticker">{{ p.name }}</li>{% else %}<li class="muted">no project (removed)</li>{% endfor %}</ul>
+      <div class="conn-actions">
+        <form class="inline" method="post" action="/databases/check">
+          <input type="hidden" name="_token" value="{{ token }}">
+          <input type="hidden" name="name" value="{{ d.name }}">
+          <button class="btn sm" type="submit">Check</button>
+        </form>
+        <a class="btn sm" href="/connections/new?database={{ d.name|urlencode }}">Change</a>
+        <form class="inline" method="post" action="/databases/remove" onsubmit="return confirm('Remove {{ d.name }}? Agents are no longer told about it.')">
+          <input type="hidden" name="_token" value="{{ token }}">
+          <input type="hidden" name="name" value="{{ d.name }}">
+          <button class="btn sm danger" type="submit">Remove</button>
+        </form>
       </div>
     </li>
     {% endfor %}
   </ul>
-  {% endif %}
+  {% for key, label in (("repos", "No repository host is connected yet."), ("servers", "No server yet."), ("databases", "No database yet.")) %}
+  {% if not counts[key] and counts.all %}<p class="pempty conn-empty" data-group="{{ key }}">{{ label }} <a href="/connections/new?add={{ {"repos": "repo", "servers": "server", "databases": "database"}[key] }}">Add connection</a>.</p>{% endif %}
+  {% endfor %}
 </section>

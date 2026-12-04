@@ -134,7 +134,7 @@ def test_names_are_unique_ignoring_case(conn):
     ({"model": "--dangerously-skip-permissions x"}, "model"),
     ({"model": "m" * 81}, "model"),
     ({"effort": "extreme"}, "effort"),
-    ({"color": 8}, "color"),
+    ({"color": 16}, "color"),
     ({"color": "red"}, "color"),
     ({"permission_mode": "bypassPermissions"}, "permission_mode"),
 ])
@@ -331,10 +331,10 @@ def test_strict_access_with_browser_allows_the_chrome_tools(conn, project, mode)
     agent = store.create_agent(conn, "Locked", permission_mode=mode, use_browser=True, allowed_tools="Read")
     task_id = store.create_task(conn, project, "t", "p", agent_id=agent)
     cmd = command(conn, task_id)
-    assert "--chrome" in cmd and opt(cmd, "--allowed-tools") == "Read mcp__claude-in-chrome__*"
+    assert "--chrome" in cmd and opt(cmd, "--allowed-tools") == f"Read mcp__claude-in-chrome__* {agents.TRACKER_TOOLS}"
     # the task's own browser flag under a task-locked mode, without any agent tools
     task2 = store.create_task(conn, project, "t2", "p", permission_mode=mode, use_browser=True)
-    assert opt(command(conn, task2), "--allowed-tools") == "mcp__claude-in-chrome__*"
+    assert opt(command(conn, task2), "--allowed-tools") == f"mcp__claude-in-chrome__* {agents.TRACKER_TOOLS}"
 
 
 # --------------------------------------------------------------- migration
@@ -665,3 +665,15 @@ def test_done_card_keeps_the_agent_that_did_the_work(client, conn, project):
     conn.execute("UPDATE tasks SET status = 'done', claimed_at = ?, claimed_session = ? WHERE id = ?",
                  (db.now(), "3b0e6f0e-1111-4222-8333-444455556666", other))
     assert "Claude finished it" in client.get("/tasks").text
+
+
+def test_the_trackers_own_tools_are_allowed_in_every_access_mode():
+    """A Locked agent (a Product Owner) still reads the tracker and files new
+    tasks in Backlog; the tools that change a task's status are not given."""
+    for mode in ("default", "acceptEdits"):
+        tools = agents.with_browser_tools(
+            {"use_browser": False, "permission_mode": mode, "allowed_tools": "Edit(marketing/**)"})["allowed_tools"]
+        assert "Edit(marketing/**)" in tools.split() and "mcp__vibetrack__create_task" in tools.split()
+        assert "mcp__vibetrack__list_tasks" in tools and "complete_task" not in tools and "start_task" not in tools
+    auto = agents.with_browser_tools({"use_browser": False, "permission_mode": "auto", "allowed_tools": None})
+    assert auto["allowed_tools"] is None  # Auto needs no allow-list

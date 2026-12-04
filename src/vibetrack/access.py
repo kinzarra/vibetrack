@@ -93,6 +93,16 @@ def can_change_files(mode: str | None, allowed_tools: str | None) -> bool:
     return any(token.split("(", 1)[0] in FILE_TOOLS for token in tokens(allowed_tools))
 
 
+def files_narrowed(mode: str | None, allowed_tools: str | None) -> bool:
+    """May the run change files only under some paths? Locked with file
+    tools on the allow-list, every one of them narrowed (`Edit(marketing/**)`):
+    an SEO agent that writes its reports and nothing else."""
+    if (mode or DEFAULT_MODE) in ("auto", "acceptEdits"):
+        return False
+    rules = [token for token in tokens(allowed_tools) if token.split("(", 1)[0] in FILE_TOOLS]
+    return bool(rules) and all("(" in rule for rule in rules)
+
+
 def join(keys, custom: str | None, names: list[str] | None = None) -> str:
     """Checked stickers plus typed text as one allow-list, without repeats."""
     wanted = set(keys or [])

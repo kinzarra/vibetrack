@@ -1,0 +1,10 @@
+{# What the form's Check found: a connection tried as it was typed, nothing saved. #}
+<div class="conn-probe" data-probe-state="{{ 'ok' if probe and probe.ok else 'bad' if probe else 'idle' }}" role="status">
+  <span class="conn-probe-icon" aria-hidden="true">{{ '✓' if probe and probe.ok else '!' if probe else '·' }}</span>
+  <div class="conn-probe-copy">
+    <strong>{{ 'Connection available' if probe and probe.ok else 'Connection failed' if probe else 'Not checked yet' }}</strong>
+    <p>{% if probe and probe.ok %}Reached{% if probe.get("note") %} ({{ probe.note }}){% endif %}. Nothing is saved until you press Save.
+       {% elif probe %}Not reached: {{ probe.error }}
+       {% else %}Test these settings before saving. Nothing is saved by this check.{% endif %}</p>
+  </div>
+</div>

@@ -690,3 +690,48 @@ def test_review_offers_approve_and_merge_when_approve_alone_would_be_refused(cli
     assert runchanges.must_accept(conn, task)
     post(client, token, task, "accept")
     assert not runchanges.must_accept(conn, task)  # in the merge queue now
+
+
+def test_a_folder_with_a_server_still_running_from_it_is_not_cleaned_away(conn, repo):
+    """The agent was asked to leave a local server up: its run changed
+    nothing, but the folder the server runs from stays until it stops."""
+    task, run, root = worked(conn, repo)
+    git(root, "checkout", "--quiet", "--", ".")
+    (root / "agent.txt").unlink(missing_ok=True)  # the run changed nothing after all
+    script = root / "server.py"
+    created = worktree.Created(root, run["branch"], run["base_commit"])
+    place = worktree.locate(repo)
+    assert worktree.processes_in(root) == []
+    script.write_text("import time\ntime.sleep(60)\n")
+    server = subprocess.Popen([sys.executable, str(script)])
+    try:
+        for _ in range(100):
+            if server.pid in worktree.processes_in(root):
+                break
+            __import__("time").sleep(0.05)
+        assert server.pid in worktree.processes_in(root)
+        script.unlink()  # the server keeps running; the folder holds no change again
+        assert runner.settle_empty(created, place, "done") == "done" and root.is_dir()
+    finally:
+        server.kill()
+        server.wait()
+    assert runner.settle_empty(created, place, None) == "blocked" and not root.exists()
+
+
+def test_a_task_closes_without_merging_and_keeps_its_branch(client, conn, repo, token):
+    """The result is not the code (a render, an answer): the person closes the
+    task, nothing is merged, the branch stays and nothing warns about it."""
+    task, run, root = worked(conn, repo)
+    head = client.get(f"/tasks/{task}").text.split('id="review"', 1)[1].split("</header>", 1)[0]
+    assert "Close without merging" in head and f'action="/tasks/{task}/close-unmerged"' in head
+    before = git(repo, "rev-parse", "HEAD")
+    post(client, token, task, "close-unmerged")
+    assert store.get_task(conn, task)["status"] == "done"
+    assert git(repo, "rev-parse", "HEAD") == before  # nothing merged
+    assert worktree.branch_exists(repo, run["branch"]) and mergequeue.active_item(conn, task) is None
+    assert runchanges.stranded(conn, [task]) == {}
+    page = client.get(f"/tasks/{task}").text
+    assert "Closed without merging, as you chose" in page and "never merged" not in page
+    assert "Closed without merging: nothing was merged" in page
+    post(client, token, task, "accept")  # a change of mind: the branch is still there to merge
+    assert mergequeue.active_item(conn, task) is not None

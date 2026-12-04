@@ -375,6 +375,55 @@ read) and draft one document for every agent: a map of the folders, how the
 parts connect, where a change usually goes. Nothing is used until you approve
 the draft; you can edit it or write it yourself.
 
+### Your servers, clusters and databases
+
+A task often needs the real system: a log on the production server, a number
+from the production database. On the **Connections** tab you describe what
+agents may reach, once, and give it to projects; every agent of a chosen
+project then knows how to reach it and what it may do there, and Claude Code's
+safety check lets those actions through (in the Auto mode).
+
+- **A server** is a host of your `~/.ssh/config`, or an address with a port
+  and one of the keys in `~/.ssh`. You can paste the `ssh` command you use.
+- **A Kubernetes cluster** is one of the kubeconfig files in `~/.kube`, and,
+  if you like, the project's namespaces.
+- **A database** is its kind, where it runs and where its settings are: a
+  variable of the project's `.env`, or a host, a name and a user.
+
+You tick what is allowed: read files and logs, read a database with SELECT
+only, run the project's own commands. Writing to a database, restarting,
+deploying and deleting cannot be allowed from here. **Check connection** tries
+it before you save.
+
+No key and no password is kept: a key and a kubeconfig are named by their
+file, a password by the place it is in, and the agent is told to read it there
+and never to print it. These are instructions and permission rules, not a
+sandbox: "SELECT only" is certain only with a database user that can only
+read.
+
+### Reports
+
+What an agent writes for you and not for the product (an audit, a plan, a
+research note, a draft of texts) is saved in the project's own folder,
+`~/.vibetrack/reports/<PROJECT>/`, not in a repository, so it never travels
+with the code into a branch or a pull request. Every run of the project can
+read the earlier reports there, and a file named in a report opens in the
+dashboard like any other.
+
+### One task after another
+
+- **Continue in a new task**, on a task in Review or Done: choose the agent
+  and write the next step. The new task is made in the same project,
+  repository and epic, waits for this one, and its agent is given what this
+  task asked for and the report it ended with.
+- Any task that waits for others gets their texts and final reports the same
+  way.
+- An agent that finds a problem it may not fix itself (a reviewer, a tester)
+  creates a task for the agent whose work it is, with the findings in it. A
+  task a run creates like this for its own task starts by itself once that
+  task is closed; a run may queue three of them, and anything else a session
+  creates waits in Backlog for you.
+
 ## Home
 
 Home (`/`) answers, top to bottom: is anything wrong or waiting for me, what

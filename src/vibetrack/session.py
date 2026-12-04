@@ -60,6 +60,15 @@ def _write_new(path: Path, value: str, replace: bool) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def form_token() -> str:
+    """The token every form of the dashboard carries (see `require_token`
+    in web/app.py). Derived from the secret, not made anew by each process:
+    a page left open across a restart of the daemon keeps working, where a
+    per-process token made its buttons fail until the page was reloaded.
+    It changes when the secret does."""
+    return hmac.new(secret().encode(), b"vibetrack form token", hashlib.sha256).hexdigest()
+
+
 def secret() -> str:
     """The current secret, created on first use."""
     path = paths.secret_path()

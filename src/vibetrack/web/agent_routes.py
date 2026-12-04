@@ -63,6 +63,8 @@ def fields_from_form(form: dict, skills: list[str]) -> dict:
         del fields["max_parallel"]  # a form without the field leaves the agent's value as it is
     if "escalate_to" not in form:
         del fields["escalate_to"]  # likewise: a form without the picker keeps who the agent escalates to
+    if "area" not in form:
+        del fields["area"]  # likewise: the direction stays as it is
     if "icon" not in form:
         del fields["icon"]  # likewise: posting from a form without the picker keeps the icon
     presets = form.get("tool_preset") or []
@@ -99,8 +101,12 @@ def extras(form: dict, agent, notes: list[str] | None = None) -> dict:
         "role_chips": chips,
         "rule_groups": [{"name": name, "rules": [{"text": r, "on": r in rule_lines} for r in group]}
                         for name, group in roles.RULE_GROUPS],
-        "skills": [{"name": s, "checked": s in picked, "missing": False} for s in installed]
-                  + [{"name": s, "checked": True, "missing": True} for s in picked if s not in installed],
+        "skill_groups": roles.skill_groups(
+            [{"name": s, "checked": s in picked, "missing": False} for s in installed]
+            + [{"name": s, "checked": True, "missing": True} for s in picked if s not in installed],
+            first=form.get("area") or None),
+        "areas": [{"key": key, "label": label, "on": key == (form.get("area") or agents.DEFAULT_AREA)}
+                  for key, label in agents.AREAS],
         "model_pick": model_pick(form.get("model")),
         "model_picks": [("", "Default"), (AUTO_MODEL, "Auto")] + [(m, m.capitalize()) for m in agents.MODEL_ALIASES],
         "source": agent_import.source_link(source),
@@ -122,7 +128,7 @@ def form_page(request: Request, conn, *, form: dict, errors: dict, agent, status
 def blank_form(conn) -> dict:
     return {"name": "", "role": "", "color": str(len(agents.all_agents(conn)) % agents.COLORS), "icon": "",
             "model": "", "effort": "", "permission_mode": access.DEFAULT_MODE, "allowed_tools": "",
-            "use_browser": 0, "instructions": "", "source": "", "skip_review": 0}
+            "use_browser": 1, "instructions": "", "source": "", "skip_review": 0, "area": agents.DEFAULT_AREA}
 
 
 def role_form(conn, role: dict) -> dict:
@@ -132,7 +138,7 @@ def role_form(conn, role: dict) -> dict:
             "icon": role["icon"] or "",
             "model": role["model"] or "", "effort": role["effort"] or "",
             "permission_mode": role["permission_mode"], "allowed_tools": role["allowed_tools"] or "",
-            "use_browser": 0, "instructions": rules, "source": "", "skip_review": 0}
+            "use_browser": 1, "instructions": rules, "source": "", "skip_review": 0, "area": role["area"]}
 
 
 def gallery_cards() -> list[dict]:
@@ -151,7 +157,8 @@ def agent_new(request: Request, role: str | None = None, blank: str | None = Non
         return form_page(request, conn, form=role_form(conn, chosen), errors={}, agent=None)
     if blank:
         return form_page(request, conn, form=blank_form(conn), errors={}, agent=None)
-    return page(request, conn, "agent_gallery.html", nav="agents", cards=gallery_cards())
+    return page(request, conn, "agent_gallery.html", nav="agents",
+                groups=agents.by_area(gallery_cards(), lambda card: card["area"]))
 
 
 @router.get("/agents/{agent_id}/edit")

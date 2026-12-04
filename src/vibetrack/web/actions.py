@@ -5,11 +5,12 @@ or the form again with the error next to the field.
 """
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from vibetrack import (
-    access, actors, agents, attachments, claudecheck, claudesetup, connections, db, delivery, folders, guide, housekeeping, mergequeue, plans, queries, restart, reviews, runchanges,
-    runner, settings, store, taskqueue,
+    access, actors, agents, attachments, claudecheck, claudesetup, conncheck, connections, connstrings, db, delivery,
+    folders, guide, housekeeping, leftovers, mergequeue, plans, queries, restart, reviews, runchanges, runner, servers, settings,
+    store, taskqueue,
 )
 from vibetrack.web import views
 from vibetrack.web.app import (
@@ -28,6 +29,16 @@ async def form_data(request: Request) -> dict:
     for key in form.keys():
         values = [v for v in form.getlist(key) if isinstance(v, str)]
         data[key] = values if key in LIST_FIELDS else (values[-1] if values else "")
+    return data
+
+
+async def form_lists(request: Request) -> dict:
+    """The server form: `may` and `projects` are sets of checkboxes, the rest single values."""
+    form = await request.form()
+    data: dict = {}
+    for key in form.keys():
+        values = [v for v in form.getlist(key) if isinstance(v, str)]
+        data[key] = values if key in ("may", "projects") else (values[-1] if values else "")
     return data
 
 
@@ -447,6 +458,16 @@ def task_response(request: Request, conn, task_id: int, form: dict, default_back
     return fragment(request, "partials/runbox.html", d=detail, v="")
 
 
+@router.post("/tasks/{task_id}/continue")
+def task_continue(request: Request, task_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """The next step as a new task for the chosen agent, which gets this task's text and report."""
+    try:
+        new_id = store.continue_task(conn, task_id, form.get("body"), form.get("agent_id"))
+    except store.Invalid as exc:
+        return failed(request, conn, exc, f"/tasks/{task_id}")
+    return RedirectResponse(f"/tasks/{new_id}", status_code=303)
+
+
 @router.post("/tasks/{task_id}/deps")
 def dependency_add(request: Request, task_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
     """The task waits for another one (`depends_on`: its ref, like LAND-12)."""
@@ -522,6 +543,23 @@ def changes_accept(request: Request, task_id: int, form: dict = Depends(form_dat
     daemon merges in turn and settles conflicts with the agent (mergequeue.py).
     Why a merge then fails is shown in the Review panel (merge_problem.html)."""
     return changes_response(request, conn, task_id, form, runchanges.accept)
+
+
+@router.post("/tasks/{task_id}/close-unmerged")
+def changes_keep(request: Request, task_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """Close the task without merging: its changes stay on the run's branch."""
+    return changes_response(request, conn, task_id, form, runchanges.keep)
+
+
+@router.post("/tasks/{task_id}/stop-left-running")
+def left_running_stop(request: Request, task_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """Stop the processes the task's agent left running (leftovers.py)."""
+    try:
+        store.get_task(conn, task_id)
+    except store.NotFound:
+        raise not_found() from None
+    leftovers.stop(conn, task_id)
+    return reload_task(request, task_id, form)
 
 
 @router.post("/tasks/{task_id}/close-empty")
@@ -695,7 +733,7 @@ def comment_add(request: Request, task_id: int, form: dict = Depends(form_data),
     Progress, Send to agent), "handover" (the task goes to the agent picked
     in `handover_to`, which gets the comment: see `store.hand_over`) or
     "reopen" (a closed task back to In progress, sending the comment if there
-    is one)."""
+    is one); "go" answers a Blocked task with `store.GO_AHEAD`."""
     send = form.get("send") or "note"
     actor_id = current_actor_id(request)  # the logged-in user's person
     try:
@@ -703,6 +741,8 @@ def comment_add(request: Request, task_id: int, form: dict = Depends(form_data),
             # in Review the reply is the reviewer's verdict (see store.submit_review)
             store.submit_review(conn, task_id, reviews.APPROVE if send == "approve" else reviews.REQUEST_CHANGES,
                                 form.get("body", ""), reviewer_id=actor_id)
+        elif send == "go":  # the Blocked panel's "Yes, go ahead": a reply nobody has to type
+            store.send_to_agent(conn, task_id, form.get("body", "").strip() or store.GO_AHEAD, actor_id)
         elif send == "agent":
             store.send_to_agent(conn, task_id, form.get("body", ""), actor_id)
         elif send == "handover":
@@ -715,7 +755,7 @@ def comment_add(request: Request, task_id: int, form: dict = Depends(form_data),
         return reload_task(request, task_id)  # approved: its changes went to the merge queue (see the feed)
     except store.Invalid as exc:
         return failed(request, conn, exc, f"/tasks/{task_id}")
-    if send in ("agent", "handover", "reopen", "approve", "changes"):
+    if send in ("agent", "go", "handover", "reopen", "approve", "changes"):
         # Status, run box and the review panel all change: reload the page.
         if is_htmx(request):
             return redirect_htmx(f"/tasks/{task_id}")
@@ -920,6 +960,16 @@ def project_merge(request: Request, project_id: int, form: dict = Depends(form_d
     return project_edit_response(request, conn, project_id, form, "merge", "Merge settings saved.")
 
 
+@router.post("/projects/{project_id}/timeout")
+def project_timeout(request: Request, project_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """The project's time limit of a run, in minutes (store.set_project_timeout)."""
+    try:
+        store.set_project_timeout(conn, project_id, form.get("run_timeout", ""))
+    except store.Invalid as exc:
+        return project_edit_response(request, conn, project_id, form, "timeout", None, error=exc)
+    return project_edit_response(request, conn, project_id, form, "timeout", "Time limit saved.")
+
+
 def delivery_ctx(conn, project_id: int, readiness: dict | None = None) -> dict:
     return {"dv": views.delivery_view(conn, project_id, readiness)}
 
@@ -990,6 +1040,169 @@ def pull_request_retry(request: Request, pr_id: int, form: dict = Depends(form_d
         return back(form, f"/tasks/{row['task_id']}")
     return fragment(request, "partials/pull_request.html", t=task, pr=delivery.for_task(conn, row["task_id"]),
                     way=delivery.way(conn, task), v="")
+
+
+# ---------------------------------------------------------------- servers
+
+
+SERVER_FIELDS = ("kind", "kubeconfig", "namespace", "name", "note", "how", "address", "port", "key", "source", "env",
+                 "tunnels")
+
+
+def server_args(form: dict) -> dict:
+    """The server's fields; a pasted `ssh` command fills those left empty
+    (the page does it as it is pasted, this is for a page without scripts)."""
+    if (form.get("command") or "").strip() and form.get("source") != "env" and form.get("kind", "ssh") == "ssh":
+        found = connstrings.parse_ssh(form["command"])
+        form = {**form, "address": form.get("address") or found["address"],
+                "port": form.get("port") or found["port"], "key": form.get("key") or found["key"],
+                "tunnels": form.get("tunnels") or found["tunnels"]}
+    return {"address": form.get("address"), "port": form.get("port"), "key": form.get("key"),
+            "kind": form.get("kind"), "kubeconfig": form.get("kubeconfig"), "namespace": form.get("namespace"),
+            "source": form.get("source"), "env": form.get("env"), "tunnels": form.get("tunnels")}
+
+
+def server_back(form: dict) -> dict:
+    """The server form as it was sent, to show it again."""
+    return {**{field: form.get(field) or "" for field in SERVER_FIELDS}, "kind": form.get("kind") or "ssh",
+            "may": form.get("may") or [], "project_ids": [int(v) for v in form.get("projects") or [] if str(v).isdigit()]}
+
+
+def probe_answer(request: Request, conn, found: dict, what: str, form: dict):
+    """A Check from the form: a line under it (htmx), or the page again with the form as it was."""
+    if is_htmx(request):
+        return render(request, "partials/conn_probe.html", probe=found)
+    if what == "server":
+        return connections_page(request, conn, server=server_back(form), server_probe=found, add="server")
+    return connections_page(request, conn, database=database_back(form), database_probe=found, add="database")
+
+
+@router.post("/servers")
+def server_save(request: Request, conn=Depends(get_conn), form: dict = Depends(form_lists)):
+    """What agents may do on one of the owner's servers and which projects get it (servers.py)."""
+    try:
+        name = servers.save(conn, form.get("name"), form.get("note"), form.get("may") or [], form.get("how"),
+                            form.get("projects") or [], **server_args(form))
+    except store.Invalid as exc:
+        return connections_page(request, conn, status=422, server_error=exc, server=server_back(form), add="server")
+    servers.check(name, conn)  # the page then says whether this Mac reaches it
+    return RedirectResponse("/connections?show=servers", status_code=303)
+
+
+@router.post("/servers/try")
+def server_try(request: Request, conn=Depends(get_conn), form: dict = Depends(form_lists)):
+    """The form's Check: reach the server as it is typed, without saving it."""
+    try:
+        name, item = servers.build(conn, form.get("name"), form.get("note"), form.get("may") or [], form.get("how"),
+                                   form.get("projects") or [], draft=True, **server_args(form))
+        found = conncheck.server(name, item, conncheck.folders(conn, item["projects"]))
+    except store.Invalid as exc:
+        found = {"ok": False, "error": str(exc)}
+    return probe_answer(request, conn, found, "server", form)
+
+
+@router.post("/servers/check")
+def server_check(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    try:
+        servers.check(form.get("name"), conn)
+    except store.Invalid as exc:
+        return connections_page(request, conn, status=422, server_error=exc, add="server")
+    return RedirectResponse("/connections?show=servers", status_code=303)
+
+
+@router.post("/servers/remove")
+def server_remove(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    try:
+        servers.remove(form.get("name"))
+    except store.Invalid as exc:
+        return connections_page(request, conn, status=422, server_error=exc, add="server")
+    return RedirectResponse("/connections?show=servers", status_code=303)
+
+
+DATABASE_FIELDS = ("kind", "server", "container", "host", "port", "database", "user", "secret", "note", "source", "env")
+
+
+def database_back(form: dict) -> dict:
+    """The database form as it was sent, without the pasted connection
+    string (it may hold a password): its fields come back instead."""
+    back = {"name": form.get("name") or "", **{field: form.get(field) or "" for field in DATABASE_FIELDS},
+            "project_ids": [int(v) for v in form.get("projects") or [] if str(v).isdigit()]}
+    try:
+        parsed = connstrings.parse_dsn(form["dsn"]) if (form.get("dsn") or "").strip() else {}
+    except store.Invalid:
+        parsed = {}
+    for field in ("kind", "host", "port", "database", "user"):
+        back[field] = back[field] or (parsed.get(field) or "")
+    return back
+
+
+def dsn_password(form: dict) -> str | None:
+    try:
+        return connstrings.parse_dsn(form["dsn"])["password"] if (form.get("dsn") or "").strip() else None
+    except store.Invalid:
+        return None
+
+
+@router.post("/databases")
+def database_save(request: Request, conn=Depends(get_conn), form: dict = Depends(form_lists)):
+    """Describe a database agents may read: where it runs and where its password is kept (servers.py)."""
+    try:
+        name = servers.save_database(conn, form.get("name"), projects=form.get("projects") or [], dsn=form.get("dsn"),
+                                     **{field: form.get(field) for field in DATABASE_FIELDS})
+    except store.Invalid as exc:
+        return connections_page(request, conn, status=422, database_error=exc, database=database_back(form),
+                                add="database")
+    servers.check_database(conn, name, dsn_password(form))  # a pasted password is used here, and dropped
+    return RedirectResponse("/connections?show=databases", status_code=303)
+
+
+@router.post("/databases/try")
+def database_try(request: Request, conn=Depends(get_conn), form: dict = Depends(form_lists)):
+    """The form's Check: log in to the database as it is typed, without saving it."""
+    try:
+        _, item = servers.build_database(conn, form.get("name"), projects=form.get("projects") or [],
+                                         dsn=form.get("dsn"), draft=True,
+                                         **{field: form.get(field) for field in DATABASE_FIELDS})
+        found = conncheck.database(item, conncheck.folders(conn, item["projects"]), servers.load()["servers"],
+                                   password=item.pop("_password", None))
+    except store.Invalid as exc:
+        found = {"ok": False, "error": str(exc), "note": None}
+    return probe_answer(request, conn, found, "database", form)
+
+
+@router.post("/databases/check")
+def database_check(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    try:
+        servers.check_database(conn, form.get("name"))
+    except store.Invalid as exc:
+        return connections_page(request, conn, status=422, database_error=exc, add="database")
+    return RedirectResponse("/connections?show=databases", status_code=303)
+
+
+@router.post("/databases/remove")
+def database_remove(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    try:
+        servers.remove_database(form.get("name"))
+    except store.Invalid as exc:
+        return connections_page(request, conn, status=422, database_error=exc, add="database")
+    return RedirectResponse("/connections?show=databases", status_code=303)
+
+
+@router.post("/connections/parse")
+def connection_parse(form: dict = Depends(form_data)):
+    """An `ssh` command or a connection string taken apart, for the form to
+    fill its fields. A password in the string is never sent back: only
+    whether there was one."""
+    try:
+        if form.get("what") == "dsn":
+            found = connstrings.parse_dsn(form.get("text"))
+            found["has_password"] = found.pop("password") is not None
+        else:
+            found = connstrings.parse_ssh(form.get("text"))
+            found["key_known"] = not found["key"] or found["key"] in servers.ssh_keys()
+    except store.Invalid as exc:
+        return JSONResponse({"ok": False, "error": str(exc)})
+    return JSONResponse({"ok": True, **found})
 
 
 # ------------------------------------------------------------ connections

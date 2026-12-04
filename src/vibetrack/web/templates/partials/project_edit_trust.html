@@ -1,6 +1,7 @@
 <section id="project-edit-trust" class="project-panel" aria-labelledby="project-trust-title">
   <h2 id="project-trust-title">Trusted actions</h2>
   <p class="muted">What agents of this project may do without asking, in your own words: which servers and services are yours, and what is allowed there. A background run has nobody to ask, so without this Claude Code's safety check stops such an action and the task ends up Blocked.</p>
+  <p class="muted">A server of yours needs no text here: pick it in <a href="/connections#servers">Connections, Your servers</a>, tick what agents may do there and for which projects, and it is added to this by itself.</p>
   <form method="post" action="/projects/{{ p.id }}/trust" hx-post="/projects/{{ p.id }}/trust"
         hx-target="#project-edit-trust" hx-swap="outerHTML" hx-disabled-elt="find button" class="project-name-form">
     <input type="hidden" name="_token" value="{{ token }}">
