@@ -9,6 +9,16 @@ title in italics on the next line, then `### Added`, `### Changed` and
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-06
+_Processes: what runs on your Mac, and a button to stop it_
+
+### Added
+- **Processes**: a new page of the programs agents have running on this Mac, one block per task with its project. Each program shows a short name, how long it has been up and how much memory it takes; **Open app** opens a local server it serves, and **Details** holds the command (passwords, tokens and keys in it are hidden), the folder, the process id and the processor share. The page refreshes every five seconds. **Stop** ends one program, **Stop group** ends what one task left, and **Stop all** ends everything on the page that no running task needs. The agent's own process is stopped by stopping its run.
+- **Other programs**: the same page lists the Python, Node and other development programs you started yourself from a terminal or an editor, by folder and with the project when the folder belongs to one. Each has its own Stop, and Stop all stops them too. Applications, Claude Code and VibeTrack itself are not listed.
+
+### Changed
+- **Hand over to another agent**: in a blocked task, the agent that takes the work over is chosen in the same picker as on the task form, with the button next to it.
+
 ## [0.9.0] - 2026-12-04
 _Servers and databases for agents, skills and directions, tasks that hand work on_
 

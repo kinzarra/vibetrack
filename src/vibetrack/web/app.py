@@ -471,6 +471,16 @@ def pages_router():
     def usage_page(request: Request, saved: str | None = None, conn=Depends(get_conn)):
         return page(request, conn, "usage.html", nav="usage", u=spend.page(conn), saved=saved)
 
+    @router.get("/processes")
+    def processes_page(request: Request, stopped: int | None = None, conn=Depends(get_conn)):
+        o, mine = leftovers.overview(conn, fresh=True), leftovers.own(conn)
+        return page(request, conn, "processes.html", nav="processes", o=o, mine=mine, stopped=stopped,
+                    v_processes=digest(request, "partials/processes_list.html", o=o, mine=mine))
+
+    @router.get("/partials/processes")
+    def processes_list(request: Request, conn=Depends(get_conn)):
+        return poll(request, "partials/processes_list.html", o=leftovers.overview(conn), mine=leftovers.own(conn))
+
     @router.get("/partials/home/attention")
     def home_attention(request: Request, conn=Depends(get_conn)):
         attn = dashboard.attention(conn, db.now(), views.scheduler_state(conn))

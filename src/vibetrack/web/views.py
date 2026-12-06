@@ -3,6 +3,7 @@
 Nothing here writes to the database.
 """
 
+import re
 import shlex
 from datetime import datetime
 from pathlib import Path
@@ -109,6 +110,38 @@ def tilde(path: str | None) -> str:
     if path == home:
         return "~"
     return "~" + path[len(home):] if path.startswith(home + "/") else path
+
+
+def process_name(process: dict) -> str:
+    """A short program name keeps command arguments out of the main process list."""
+    command = process.get("command") or ""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    if not words:
+        return "Program"
+    program = Path(words[0]).name.lower()
+    if any(Path(word).name == "mcp-remote" for word in words[:4]):
+        return "MCP connector"
+    if program.startswith("claude"):
+        return "Claude Code"
+    if program.startswith("next"):
+        return "Next.js server"
+    runtime = ("Node.js" if program in ("node", "nodejs", "npm", "npx", "pnpm", "yarn", "bun")
+               else "Python" if program.startswith("python") or program == "uv" else None)
+    if runtime:
+        return runtime + (" server" if process.get("ports") else " program")
+    return Path(words[0]).name[:60]
+
+
+def process_command(command: str) -> str:
+    """The details can show a command, but never its recognizable credential arguments or headers."""
+    command = trust.mask(command)
+    value = r'''(?:"[^"]*"|'[^']*'|[^\s'\"]+)'''
+    secret = r"[\w-]*(?:password|passwd|secret|token|api[-_]?key)[\w-]*"
+    command = re.sub(r"(--" + secret + r"(?:\s+|=))" + value, r"\1***", command, flags=re.I)
+    return re.sub(r"(\b" + secret + r"\s*:\s*)" + value, r"\1***", command, flags=re.I)
 
 
 def repo_option(repo) -> str:
@@ -251,6 +284,8 @@ def icon_svg(key: str | None) -> Markup:
 
 
 FILTERS = {
+    "process_name": process_name,
+    "process_command": process_command,
     "icon_svg": icon_svg,
     "avatar": agents.avatar,
     "without_verdict": lambda text: runner.split_verdict(text)[1],

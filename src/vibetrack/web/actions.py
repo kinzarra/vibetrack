@@ -562,6 +562,29 @@ def left_running_stop(request: Request, task_id: int, form: dict = Depends(form_
     return reload_task(request, task_id, form)
 
 
+@router.post("/processes/stop")
+def processes_stop(request: Request, form: dict = Depends(form_data), conn=Depends(get_conn)):
+    """The Stop buttons of the Processes page: one process an agent started
+    (`pid`), what one task's ended runs left (`task_id`), a program no agent
+    started (`own_pid`) or all of them in a folder (`own_folder`); with none
+    of these, Stop all: everything ended runs left and every program no agent
+    started. What belongs to a run in progress keeps going."""
+    pid, task_id = str(form.get("pid") or ""), str(form.get("task_id") or "")
+    own_pid, own_folder = str(form.get("own_pid") or ""), str(form.get("own_folder") or "")
+    if own_pid.isdigit():
+        count = leftovers.stop_own(pid=int(own_pid))
+    elif own_folder:
+        count = leftovers.stop_own(folder=own_folder)
+    elif pid.isdigit():
+        count = leftovers.stop_process(conn, int(pid))
+    elif task_id.isdigit():
+        count = leftovers.stop(conn, int(task_id))
+    else:
+        count = leftovers.stop_all(conn) + leftovers.stop_own(everything=True)
+    url = f"/processes?stopped={count}"
+    return redirect_htmx(url) if is_htmx(request) else RedirectResponse(url, status_code=303)
+
+
 @router.post("/tasks/{task_id}/close-empty")
 def changes_close_empty(request: Request, task_id: int, form: dict = Depends(form_data), conn=Depends(get_conn)):
     """Close a task whose run changed nothing: its worktree and branch go."""

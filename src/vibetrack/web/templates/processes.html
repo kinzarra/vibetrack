@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% from "macros.html" import page_head %}
+{% block title %}Processes{% endblock %}
+{% block content %}
+{% call page_head("Processes", "Programs running on this Mac. Open a local app or stop what you no longer need.", "run") %}{% endcall %}
+{% if stopped is not none %}
+<p class="usage-note ok" role="status">{% if stopped %}Stopped {{ stopped }} {{ "process" if stopped == 1 else "processes" }}.{% else %}Nothing was stopped: it had already ended, or it belongs to a run that is still going.{% endif %}</p>
+{% endif %}
+{% with v=v_processes %}{% include "partials/processes_list.html" %}{% endwith %}
+{% endblock %}
