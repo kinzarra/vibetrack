@@ -241,8 +241,8 @@ def test_changelog_never_raises():
 
 def test_repository_changelog_is_complete():
     releases = about.load_changelog(REPO_CHANGELOG)
-    assert [r["version"] for r in releases] == ["0.9.0", "0.8.1", "0.8.0", "0.7.0", "0.6.0", "0.5.0", "0.4.0", "0.3.0", "0.2.0", "0.1.0"]
-    assert releases[0]["title"] == "Servers and databases for agents, skills and directions, tasks that hand work on"
+    assert [r["version"] for r in releases] == ["0.9.1", "0.9.0", "0.8.1", "0.8.0", "0.7.0", "0.6.0", "0.5.0", "0.4.0", "0.3.0", "0.2.0", "0.1.0"]
+    assert releases[0]["title"] == "Processes: what runs on your Mac, and a button to stop it"
     assert all(r["date"] and r["groups"] for r in releases)
 
 
@@ -257,7 +257,7 @@ def test_current_version_is_linked_from_about_and_highlighted_in_release_notes(c
     assert response.status_code == 200 and ">Installed<" in response.text
     assert 'href="/about/releases?version=0.3.0" aria-current="page"' in response.text
     newest = client.get("/about/releases").text
-    assert "Servers and databases for agents, skills and directions, tasks that hand work on" in newest and ">Installed<" not in newest
+    assert "Processes: what runs on your Mac, and a button to stop it" in newest and ">Installed<" not in newest
     assert client.get("/about/releases?version=99.0.0").status_code == 404
 
 
@@ -265,7 +265,7 @@ def test_unknown_version_shows_latest_entry(client, monkeypatch):
     monkeypatch.setattr(vibetrack, "__version__", "0.0.1")
     html = client.get("/about").text
     assert "is-current" not in html
-    assert "What's new in 0.9.0" in html
+    assert "What's new in 0.9.1" in html
     assert "Released <time" not in html
 
 

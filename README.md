@@ -541,6 +541,27 @@ agent already changed stay as they are; look at them with `git status`. A
 run that already ended cannot be stopped, and the dashboard and the terminal
 say so.
 
+### Processes
+
+Asked to start a server and leave it up, an agent does, and the program then
+outlives the run. The **Processes** page lists what is running on this Mac:
+
+- **Programs of agents**, one block per task with its project: a short name,
+  how long each has been up and how much memory it takes. **Open app** opens a
+  local server it serves; **Details** holds the command (passwords, tokens and
+  keys in it are hidden), the folder, the process id and the processor share.
+- **Other programs**: the Python, Node and other development programs you
+  started yourself from a terminal or an editor, by folder. Applications,
+  Claude Code and VibeTrack itself are not listed.
+
+**Stop** ends one program, **Stop group** ends what one task left or what runs
+in one folder, and **Stop all** ends everything on the page that no running
+task needs. A program is asked to quit first and killed three seconds later if
+it is still there; files are not touched. What belongs to a task that is still
+running is marked and kept by Stop all, and the agent's own process is stopped
+by stopping its run. The task's page shows the same programs under **Still
+running from this task**.
+
 ## What "reliable" means here
 
 - If the Mac was asleep or off at the scheduled time, the task runs once

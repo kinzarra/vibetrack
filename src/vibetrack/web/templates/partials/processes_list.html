@@ -1,0 +1,93 @@
+{# Polls preserve details[data-fold] through app.js. Stop actions retain their original scope. #}
+{% macro stop_form(label, confirm, name=none, value=none, cls="btn sm") -%}
+<form class="inline" method="post" action="/processes/stop" hx-post="/processes/stop" hx-confirm="{{ confirm }}" hx-disabled-elt="find button">
+  <input type="hidden" name="_token" value="{{ token }}">
+  {% if name %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endif %}
+  <button class="{{ cls }}" type="submit">{{ label }}</button>
+</form>
+{%- endmacro %}
+{% macro program_icon() -%}
+<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></svg>
+{%- endmacro %}
+{% macro process_row(p, own=false, live=false, run_id=none) -%}
+<li class="proc-item">
+  <div class="proc-item-main">
+    <span class="proc-program-icon">{{ program_icon() }}</span>
+    <div class="proc-item-copy">
+      <h3>{{ p|process_name }}</h3>
+      <p class="proc-item-meta"><span>Running {{ p.seconds|duration }}</span><span>{{ p.memory|filesize }} memory</span>{% if p.cpu >= 50 %}<span class="proc-hot">High CPU · {{ "%.0f"|format(p.cpu) }}%</span>{% endif %}</p>
+    </div>
+  </div>
+  <div class="proc-item-actions">
+    {% for port in p.ports %}
+    <a class="btn sm proc-open" href="http://127.0.0.1:{{ port }}/" target="_blank" rel="noopener noreferrer" aria-label="Open app on port {{ port }}">Open app <span class="proc-port">:{{ port }}</span><span aria-hidden="true">↗</span></a>
+    {% endfor %}
+    {% if p.get("agent") %}<a class="btn sm" href="/runs/{{ run_id }}">Open run</a>
+    {% else %}{{ stop_form("Stop", "Stop this program?" ~ (" The running task may still need it." if live else " Any app it serves will close.") ~ " Files are not touched.", "own_pid" if own else "pid", p.pid, "btn sm proc-stop") }}{% endif %}
+  </div>
+  <details class="proc-details" data-fold="process-{{ 'own-' if own }}{{ p.pid }}">
+    <summary>Details</summary>
+    <dl>
+      <div class="proc-command"><dt>Command</dt><dd><code>{{ p.command|process_command }}</code></dd></div>
+      {% if p.get("folder") %}<div><dt>Folder</dt><dd>{{ p.folder|tilde }}</dd></div>{% endif %}
+      <div><dt>Process ID</dt><dd>pid {{ p.pid }}</dd></div>
+      <div><dt>CPU</dt><dd>{{ "%.1f"|format(p.cpu) }}%</dd></div>
+      {% if p.get("agent") %}<div><dt>To stop</dt><dd>Open the run and stop the run.</dd></div>{% endif %}
+    </dl>
+  </details>
+</li>
+{%- endmacro %}
+<section id="processes" class="proc" aria-label="Processes on this Mac"
+         hx-get="/partials/processes?v={{ v }}" hx-trigger="every 5s" hx-swap="outerHTML" hx-sync="this:abort">
+  {% set own_total = mine|sum(attribute="count") %}
+  {% set stoppable = o.left + own_total %}
+  {% if o.groups or mine %}
+  <header class="proc-total">
+    <dl>
+      <div><dt>Started by agents</dt><dd>{{ o.left + o.busy }}</dd></div>
+      <div><dt>Other programs</dt><dd>{{ own_total }}</dd></div>
+      <div><dt>Memory</dt><dd>{{ (o.memory + mine|sum(attribute="memory"))|filesize }}</dd></div>
+    </dl>
+    {% if stoppable %}
+    <div class="proc-bulk">
+      {{ stop_form("Stop all", "Stop " ~ ("this program" if stoppable == 1 else "all " ~ stoppable ~ " programs") ~ ": " ~ o.left ~ " left by agents and " ~ own_total ~ " started outside agent tasks? Apps they serve will close. Files are not touched." ~ (" Tasks that are running keep theirs." if o.busy else ""), cls="btn sm proc-stop") }}
+      <span>{{ stoppable }} {{ "program" if stoppable == 1 else "programs" }}{% if o.busy %} · running tasks keep theirs{% endif %}</span>
+    </div>
+    {% endif %}
+  </header>
+  {% endif %}
+  {% if o.groups %}
+  {% for g in o.groups %}
+  <article class="proc-group" aria-labelledby="proc-{{ g.task_id }}">
+    <header class="proc-group-head">
+      <div class="proc-group-title">
+        <p>{{ g.project }} <span class="proc-status{{ ' is-live' if g.live }}"><span aria-hidden="true"></span>{{ "Task running" if g.live else "Task finished" }}</span></p>
+        <h2 id="proc-{{ g.task_id }}"><a href="/tasks/{{ g.task_id }}"><span class="ref">{{ g.ref }}</span> {{ g.title }}</a></h2>
+      </div>
+      {% if g.live %}<a class="btn sm" href="/runs/{{ g.run_id }}">Open the run</a>
+      {% elif g.processes|length > 1 %}{{ stop_form("Stop group", "Stop the " ~ g.processes|length ~ " programs of " ~ g.ref ~ "? Apps they serve will close. Files are not touched.", "task_id", g.task_id, "btn sm proc-stop") }}{% endif %}
+    </header>
+    <ul class="proc-items">{% for p in g.processes %}{{ process_row(p, live=g.live, run_id=g.run_id) }}{% endfor %}</ul>
+  </article>
+  {% endfor %}
+  {% else %}
+  <div class="proc-empty"><span class="proc-empty-icon">{{ program_icon() }}</span><h2>Agents have nothing running</h2><p>Programs started by your agents will appear here.</p></div>
+  {% endif %}
+  {% if mine %}
+  {% set own_count = namespace(total=0) %}{% for g in mine %}{% set own_count.total = own_count.total + g.processes|length %}{% endfor %}
+  <details class="proc-other" data-fold="process-other-programs">
+    <summary><span><strong>Other programs</strong><span>Started outside agent tasks · {{ own_count.total }} {{ "program" if own_count.total == 1 else "programs" }}</span></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary>
+    <div class="proc-other-body">
+      {% for g in mine %}
+      <article class="proc-group is-own" aria-label="{{ g.project or 'Other programs' }}">
+        <header class="proc-group-head">
+          <div class="proc-group-title"><h2>{{ g.project or (g.folder.rsplit('/', 1)[-1] if g.folder else "Unknown folder") }}</h2>{% if g.folder %}<p class="proc-own-folder">{{ g.folder|tilde }}</p>{% endif %}</div>
+          {% if g.folder and g.processes|length > 1 %}{{ stop_form("Stop group", "Stop the " ~ g.processes|length ~ " programs in this folder? Files are not touched.", "own_folder", g.folder, "btn sm proc-stop") }}{% endif %}
+        </header>
+        <ul class="proc-items">{% for p in g.processes %}{{ process_row(p, own=true) }}{% endfor %}</ul>
+      </article>
+      {% endfor %}
+    </div>
+  </details>
+  {% endif %}
+</section>

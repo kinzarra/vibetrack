@@ -46,14 +46,25 @@
   {% if ho and not d.active %}
   {# Its agent may not change files (agents.can_change_files): an agent that may takes over the task and
      gets the text, or a default request to apply the fixes (store.hand_over). #}
-  <span class="composer-handover">
-    <label for="handover-to">{{ ho.from.name }} {{ "can change only some of the files" if ho.narrow else "cannot change files" }}. Hand the fixes to an agent that can:</label>
-    <select id="handover-to" name="handover_to">
-      {% for a in ho.to %}<option value="{{ a.actor_id }}"{% if a.id == ho.pick.id %} selected{% endif %}>{{ a.name }}{% if a.role %} ({{ a.role }}){% endif %}</option>{% endfor %}
-    </select>
-    <button class="btn sm" type="submit" name="send" value="handover" formnovalidate
-            title="The task is assigned to the chosen agent, which continues it with your text (or, if you wrote none, a request to apply the changes from the report).">Hand over and continue</button>
-  </span>
+  <div class="composer-handover">
+    <p id="handover-hint">{{ ho.from.name }} {{ "can change only some of the files" if ho.narrow else "cannot change files" }}. Hand the fixes to an agent that can:</p>
+    <div class="handover-controls">
+      <div class="handover-agent">
+        <label for="handover-to">Continue with</label>
+        {% from "partials/task_choice.html" import task_choice %}
+        {% call task_choice("agent") %}
+          <select id="handover-to" name="handover_to" aria-describedby="handover-hint">
+            {% for a in ho.to %}<option value="{{ a.actor_id }}"{% if a.id == ho.pick.id %} selected{% endif %}>{{ a.name }}{% if a.role %} · {{ a.role }}{% endif %}</option>{% endfor %}
+          </select>
+        {% endcall %}
+      </div>
+      <button class="btn sm handover-submit" type="submit" name="send" value="handover" formnovalidate
+              title="The task is assigned to the chosen agent, which continues it with your text (or, if you wrote none, a request to apply the changes from the report).">
+        Hand over and continue
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 8h10M9 4l4 4-4 4"/></svg>
+      </button>
+    </div>
+  </div>
   {% endif %}
   {% endif %}
 </div>
