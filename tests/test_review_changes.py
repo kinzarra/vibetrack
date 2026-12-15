@@ -672,6 +672,40 @@ def test_a_file_of_the_run_opens_in_the_dashboard(client, conn, repo):
         assert client.get(f"/runs/{run['id']}/files/{bad}").status_code == 404
 
 
+def test_a_pdf_of_the_reports_is_shown_and_any_file_can_be_downloaded(client, conn, repo):
+    """A PDF the agent wrote to the project's reports folder shows in the
+    browser's own viewer and downloads; other binaries download only."""
+    from vibetrack import reports
+    task, run, root = worked(conn, repo)
+    project = conn.execute("SELECT project_id FROM tasks WHERE id = ?", (task,)).fetchone()[0]
+    kept = reports.folder(conn, project)
+    (kept / "Отчёт guide.pdf").write_bytes(b"%PDF-1.4\n\0binary")
+    (root / "data.bin").write_bytes(b"\0\1\2")
+    worktree.save_changes(root, "a binary")
+    name = "%40reports/%D0%9E%D1%82%D1%87%D1%91%D1%82%20guide.pdf"  # as the page writes it
+    page = client.get(f"/runs/{run['id']}/files/{name}")
+    assert page.status_code == 200 and f'<iframe class="file-pdf" src="/runs/{run["id"]}/raw/{name}"' in page.text
+    assert "frame-src 'self'" in page.headers["content-security-policy"]
+    assert f'href="/runs/{run["id"]}/download/{name}" download' in page.text
+    raw = client.get(f"/runs/{run['id']}/raw/{name}")
+    assert raw.status_code == 200 and raw.headers["content-type"] == "application/pdf"
+    policy = raw.headers["content-security-policy"]
+    assert "default-src 'none'" in policy and "frame-ancestors 'self'" in policy and "script" not in policy
+    saved = client.get(f"/runs/{run['id']}/download/{name}")
+    assert saved.status_code == 200 and saved.content.startswith(b"%PDF")
+    assert saved.headers["content-disposition"].startswith("attachment;")
+    assert saved.headers["content-type"] == "application/octet-stream"
+    # a binary file of the branch: not shown, not sent raw, but downloadable
+    assert "Download it to open it" in client.get(f"/runs/{run['id']}/files/data.bin").text
+    assert client.get(f"/runs/{run['id']}/raw/data.bin").status_code == 404
+    worktree.remove(root)
+    got = client.get(f"/runs/{run['id']}/download/data.bin")
+    assert got.status_code == 200 and got.content == b"\0\1\2"
+    assert got.headers["content-disposition"] == "attachment; filename*=utf-8''data.bin"
+    for bad in ("../repo/app.py", "nothing.bin", ".git/config", "@reports/../x", "@reports"):
+        assert client.get(f"/runs/{run['id']}/download/{bad}").status_code == 404
+
+
 def test_a_file_is_read_from_the_branch_when_the_worktree_is_gone(client, conn, repo):
     task, run, root = worked(conn, repo)
     (root / "later.txt").write_text("kept\n")

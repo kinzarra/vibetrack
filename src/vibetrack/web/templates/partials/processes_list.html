@@ -20,7 +20,7 @@
   </div>
   <div class="proc-item-actions">
     {% for port in p.ports %}
-    <a class="btn sm proc-open" href="http://127.0.0.1:{{ port }}/" target="_blank" rel="noopener noreferrer" aria-label="Open app on port {{ port }}">Open app <span class="proc-port">:{{ port }}</span><span aria-hidden="true">↗</span></a>
+    <a class="btn sm proc-open" href="http://localhost:{{ port }}/" target="_blank" rel="noopener noreferrer" aria-label="Open app on port {{ port }}">Open app <span class="proc-port">:{{ port }}</span><span aria-hidden="true">↗</span></a>
     {% endfor %}
     {% if p.get("agent") %}<a class="btn sm" href="/runs/{{ run_id }}">Open run</a>
     {% else %}{{ stop_form("Stop", "Stop this program?" ~ (" The running task may still need it." if live else " Any app it serves will close.") ~ " Files are not touched.", "own_pid" if own else "pid", p.pid, "btn sm proc-stop") }}{% endif %}
@@ -81,7 +81,7 @@
       {% for g in mine %}
       <article class="proc-group is-own" aria-label="{{ g.project or 'Other programs' }}">
         <header class="proc-group-head">
-          <div class="proc-group-title"><h2>{{ g.project or (g.folder.rsplit('/', 1)[-1] if g.folder else "Unknown folder") }}</h2>{% if g.folder %}<p class="proc-own-folder">{{ g.folder|tilde }}</p>{% endif %}</div>
+          <div class="proc-group-title">{% if g.get("task") %}<p>{{ g.project or "Working folder of a task" }} · started by hand in the task's working folder</p><h2><a href="/tasks/{{ g.task.task_id }}"><span class="ref">{{ g.task.ref }}</span> {{ g.task.title }}</a></h2>{% else %}<h2>{{ g.project or (g.folder.rsplit('/', 1)[-1] if g.folder else "Unknown folder") }}</h2>{% endif %}{% if g.folder %}<p class="proc-own-folder">{{ g.folder|tilde }}</p>{% endif %}</div>
           {% if g.folder and g.processes|length > 1 %}{{ stop_form("Stop group", "Stop the " ~ g.processes|length ~ " programs in this folder? Files are not touched.", "own_folder", g.folder, "btn sm proc-stop") }}{% endif %}
         </header>
         <ul class="proc-items">{% for p in g.processes %}{{ process_row(p, own=true) }}{% endfor %}</ul>

@@ -5,7 +5,7 @@ import socket
 import pytest
 from conftest import logged_in
 
-from vibetrack import conncheck, connstrings, db, servers, store
+from vibetrack import conncheck, connstrings, db, keychain, runner, servers, store
 from vibetrack.web.app import create_app
 
 BASE = "http://127.0.0.1:7878"
@@ -94,28 +94,88 @@ def test_a_server_from_a_pasted_command_or_from_env(conn, shop, monkeypatch):
     assert not servers.check("shop-env", conn)["ok"]
 
 
+def fake_psql(monkeypatch, returncode=2, stderr="psql: error: password authentication failed for topsecret"):
+    """psql that answers as told; the commands and environments it got are returned."""
+    seen = []
+
+    class Done:
+        pass
+    Done.returncode, Done.stderr = returncode, stderr
+    monkeypatch.setattr(conncheck, "client", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(conncheck.subprocess, "run", lambda cmd, **kw: seen.append((cmd, kw["env"])) or Done())
+    return seen
+
+
 def test_a_database_from_env_by_default_and_its_check(conn, shop, monkeypatch):
     project, folder = shop
     servers.save_database(conn, "shop-db", kind="postgres", projects=[project],
-                          dsn="postgresql+asyncpg://ro:topsecret@127.0.0.1:5432/shop")
+                          dsn="postgresql+asyncpg://ro@127.0.0.1:5432/shop")
     item = servers.load()["databases"]["shop-db"]
     assert item["source"] == "env" and item["env"] == "DATABASE_URL" and (item["host"], item["port"]) == ("127.0.0.1", 5432)
-    assert "topsecret" not in servers.path().read_text()
+    assert not item["keychain"]
     text = servers.trust_text(project)
     assert "variable `DATABASE_URL`" in text and "at `127.0.0.1:5432`" in text
     # the check takes the password from the project's .env, gives it to psql by the environment, never shows it
     (folder / ".env").write_text("DATABASE_URL=postgresql+asyncpg://ro:topsecret@127.0.0.1:5432/shop\n")
-    seen = []
-
-    class Done:
-        returncode, stderr = 2, "psql: error: password authentication failed for topsecret"
-    monkeypatch.setattr(conncheck, "client", lambda name: "/usr/bin/" + name)
-    monkeypatch.setattr(conncheck.subprocess, "run", lambda cmd, **kw: seen.append((cmd, kw["env"])) or Done())
+    seen = fake_psql(monkeypatch)
     found = servers.check_database(conn, "shop-db")
     assert not found["ok"] and "topsecret" not in found["error"] and "***" in found["error"]
+    assert found["target"] == "ro@127.0.0.1:5432/shop"
     cmd, env = seen[0]
     assert "topsecret" not in " ".join(cmd) and env["PGPASSWORD"] == "topsecret" and env["PGPORT"] == "5432"
     assert servers.databases(conn)[0]["check"]["ok"] is False
+
+
+def test_a_typed_password_is_kept_in_the_keychain_and_given_to_runs(conn, shop, monkeypatch):
+    project, folder = shop
+    servers.save_database(conn, "prod", kind="postgres", projects=[project],
+                          dsn="postgresql://reader:to%40psecret@81.4.165.98:5432/shop")
+    item = servers.load()["databases"]["prod"]
+    assert item["keychain"] and keychain.get("prod") == "to@psecret"
+    assert "psecret" not in servers.path().read_text()
+    text = servers.trust_text(project)
+    assert "`VIBETRACK_DB_PROD_PASSWORD`" in text and "`VIBETRACK_DB_PROD_URL`" in text and "psecret" not in text
+    assert 'PGPASSWORD="$VIBETRACK_DB_PROD_PASSWORD" psql' in text  # by the environment, not in the process list
+    assert 'psql "$VIBETRACK_DB_PROD_URL"' not in text
+    env = runner.agent_env(project)
+    assert env["VIBETRACK_DB_PROD_PASSWORD"] == "to@psecret"
+    assert env["VIBETRACK_DB_PROD_URL"] == "postgresql://reader:to%40psecret@81.4.165.98:5432/shop"
+    assert "VIBETRACK_DB_PROD_URL" not in runner.agent_env(None)
+    # the project's .env points to a local copy: the check goes where the database was saved, with the kept password
+    (folder / ".env").write_text("DATABASE_URL=postgresql://postgres:local@localhost:5432/shop\n")
+    seen = fake_psql(monkeypatch, 0, "")
+    found = servers.check_database(conn, "prod")
+    assert found["ok"] and found["target"] == "reader@81.4.165.98:5432/shop"
+    assert seen[0][1]["PGHOST"] == "81.4.165.98" and seen[0][1]["PGPASSWORD"] == "to@psecret"
+    # saved again without a password, it keeps the one it has; a new one replaces it
+    servers.save_database(conn, "prod", kind="postgres", projects=[project], host="81.4.165.98", port="5432",
+                          database="shop", user="reader")
+    assert servers.load()["databases"]["prod"]["keychain"] and keychain.get("prod") == "to@psecret"
+    servers.save_database(conn, "prod", kind="postgres", projects=[project], host="81.4.165.98", port="5432",
+                          database="shop", user="reader", password="new")
+    assert keychain.get("prod") == "new"
+    # a password the Keychain lost is said so, not checked against something else
+    keychain.forget("prod")
+    assert "not in the Keychain" in servers.check_database(conn, "prod")["error"]
+    assert "VIBETRACK_DB_PROD_URL" not in runner.agent_env(project)
+    servers.save_database(conn, "prod", kind="postgres", projects=[project], host="81.4.165.98", password="x")
+    servers.remove_database("prod")
+    assert keychain.get("prod") is None
+
+
+def test_env_names_only_its_own_variable_and_never_another_host(conn, shop, monkeypatch):
+    """The yoloco case: the saved database was a production one, the check
+    read `POSTGRES_DSN` of another project's .env (localhost) and said OK."""
+    project, folder = shop
+    servers.save_database(conn, "yoloco", kind="postgres", projects=[project], source="env",
+                          host="81.4.165.98", port="5432", database="yoloco_backend", user="yoloco")
+    (folder / ".env").write_text("POSTGRES_DSN=postgresql://postgres:local@localhost:5432/sponsorship\n")
+    seen = fake_psql(monkeypatch, 0, "")
+    found = servers.check_database(conn, "yoloco")
+    assert not found["ok"] and "no DATABASE_URL" in found["error"] and "Keychain" in found["error"] and seen == []
+    (folder / ".env").write_text("DATABASE_URL=postgresql://postgres:local@localhost:5432/yoloco_backend\n")
+    found = servers.check_database(conn, "yoloco")
+    assert not found["ok"] and "for host localhost, not 81.4.165.98" in found["error"] and seen == []
 
 
 def test_a_database_without_a_client_is_checked_by_its_port(conn, shop, monkeypatch):
@@ -169,3 +229,46 @@ def test_the_page_parses_checks_without_saving_and_never_echoes_a_password(conn,
                                                                  ["8200:127.0.0.1:8200"])
     page = client.get("/connections?show=servers").text
     assert 'value="servers" checked' in page and "-L 8200:127.0.0.1:8200" in page and 'class="conn-sticker">Shop' in page
+
+
+def test_the_form_keeps_a_typed_password_and_never_shows_it(conn, shop, monkeypatch):
+    project, _ = shop
+    app = create_app(7878)
+    client = logged_in(app, BASE)
+    token = app.state.token
+    tried = []
+    monkeypatch.setattr(conncheck, "database", lambda item, f, s, password=None: tried.append(password) or
+                        {"ok": True, "error": None, "note": None, "target": "ro@db:5432/shop"})
+    answer = client.post("/databases/try", headers={"HX-Request": "true"}, data={
+        "_token": token, "kind": "postgres", "source": "env", "host": "db", "port": "5432", "database": "shop",
+        "user": "ro", "password": "typed-secret", "projects": [str(project)]})
+    assert tried == ["typed-secret"] and "<code>ro@db:5432/shop</code>" in answer.text and "typed-secret" not in answer.text
+    saved = client.post("/databases", follow_redirects=False, data={
+        "_token": token, "name": "shop-prod", "kind": "postgres", "source": "env", "host": "db", "port": "5432",
+        "database": "shop", "user": "ro", "password": "typed-secret", "projects": [str(project)]})
+    assert saved.status_code == 303 and keychain.get("shop-prod") == "typed-secret"
+    assert tried[-1] == "typed-secret"  # the check after saving used the kept password
+    page = client.get("/connections?show=databases").text
+    assert "typed-secret" not in page and "in the Keychain of this Mac" in page and "VIBETRACK_DB_SHOP_PROD_URL" in page
+    form = client.get("/connections/new?database=shop-prod").text
+    assert "A password is kept already" in form and "typed-secret" not in form
+    base = {"_token": token, "name": "shop-prod", "kind": "postgres", "source": "env", "port": "5432",
+            "database": "shop", "user": "ro", "projects": [str(project)]}
+    client.post("/databases/try", headers={"HX-Request": "true"}, data={**base, "host": "db"})
+    assert tried[-1] == "typed-secret"  # the form of the saved database checks with the kept password
+    client.post("/databases/try", headers={"HX-Request": "true"}, data={**base, "host": "elsewhere.example"})
+    assert tried[-1] is None  # never sent to a host typed in since
+
+
+def test_a_check_saved_before_targets_were_kept_still_shows(conn, shop, monkeypatch):
+    project, _ = shop
+    app = create_app(7878)
+    client = logged_in(app, BASE)
+    monkeypatch.setattr(conncheck, "database", lambda item, f, s, password=None:
+                        {"ok": True, "error": None, "note": None})  # as the checks of older versions were kept
+    saved = client.post("/databases", follow_redirects=False, data={
+        "_token": app.state.token, "name": "shop-old", "kind": "postgres", "source": "env", "host": "db",
+        "port": "5432", "database": "shop", "user": "ro", "projects": [str(project)]})
+    assert saved.status_code == 303
+    page = client.get("/connections?show=databases")
+    assert page.status_code == 200 and "Logs in" in page.text

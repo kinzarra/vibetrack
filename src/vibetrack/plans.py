@@ -10,13 +10,16 @@ the subtasks in To do: subtasks of the epic, assigned, with their
 dependencies, so the queue hands them to the agents in a safe order. Two
 subtasks that change the same area never run side by side: the later one
 waits for the earlier one (fewer merge conflicts). When every subtask is
-closed the epic comes back to Review by itself (`settle_epics`).
+closed the epic comes back to Review by itself (`settle_epics`), with its
+final report (`final_report`): the branches of its subtasks that are not
+merged yet, repository by repository, and what the last subtask reported.
 """
 
 import json
 import re
+from pathlib import Path
 
-from vibetrack import actors, agents, db, router, store
+from vibetrack import actors, agents, db, router, store, worktree
 
 PURPOSE = "plan"
 MAX_SUBTASKS = 20
@@ -327,30 +330,228 @@ def reject(conn, task_id: int) -> None:
 
 
 def settle_epics(conn) -> list[int]:
-    """Epics In progress whose subtasks are all closed go to Review with a
-    short report. Returns their ids."""
+    """Epics In progress whose subtasks are all closed go to Review with
+    their final report (`final_report`). Returns their ids."""
     rows = conn.execute(
         "SELECT t.id FROM tasks t WHERE t.is_epic = 1 AND t.status = 'in_progress' "
         "AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id) "
         "AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id AND c.status NOT IN ('done', 'canceled')) "
         "AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = t.id AND r.status IN ('queued', 'running'))"
     ).fetchall()
+    from vibetrack import repomrs  # repomrs builds on this module
+
     done = []
     for row in rows:
+        made = repomrs.open_for_epic(conn, row["id"])  # git, outside the transaction
+        if made:
+            # the epic waits for its merge requests: it settles again once their tasks are closed
+            with db.tx(conn):
+                refs = ", ".join(store.ref_of(conn, i) for i in made)
+                store.add_comment(conn, row["id"], f"All subtasks are closed. Their code is on branches that are not "
+                                  f"merged yet: each goes in a merge request of its own, carried by {refs}. The epic "
+                                  "comes back to Review with its final report once those are merged.",
+                                  actors.system_id(conn))
+            continue
+        report = final_report(conn, row["id"])  # git, outside the transaction
         with db.tx(conn):
-            stats = conn.execute(
-                "SELECT count(*) AS n, sum(c.status = 'done') AS ok, "
-                "(SELECT round(sum(coalesce(r.cost_usd, 0)), 2) FROM runs r JOIN tasks s ON s.id = r.task_id "
-                " WHERE s.parent_id = ?) AS cost FROM tasks c WHERE c.parent_id = ?", (row["id"], row["id"])
-            ).fetchone()
             store.set_status(conn, row["id"], "review")
-            store.add_comment(
-                conn, row["id"],
-                f"All {stats['n']} subtasks are closed ({stats['ok'] or 0} done). "
-                f"Runs of the subtasks cost about ${stats['cost'] or 0} at API prices. Check the result and close the epic.",
-                actors.system_id(conn))
+            store.add_comment(conn, row["id"], report, actors.system_id(conn), limit=REPORT_LIMIT)
         done.append(row["id"])
     return done
+
+
+REPORT_MAX = 8000  # characters of the last subtask's report quoted in the epic's final report
+REPORT_LIMIT = REPORT_MAX + 6000  # the whole final report: a comment of the system, longer than a person's
+
+
+def final_report(conn, epic_id: int) -> str:
+    """What the epic's page says when its subtasks are all closed: what they
+    cost, which of their branches are not merged yet (`unmerged`) and the
+    report of the subtask closed last, which is usually the review or the
+    release check of the whole epic."""
+    stats = conn.execute(
+        "SELECT count(*) AS n, sum(c.status = 'done') AS ok, "
+        "(SELECT round(sum(coalesce(r.cost_usd, 0)), 2) FROM runs r JOIN tasks s ON s.id = r.task_id "
+        " WHERE s.parent_id = ?) AS cost FROM tasks c WHERE c.parent_id = ? AND c.delivers IS NULL", (epic_id, epic_id)
+    ).fetchone()
+    parts = [f"All {stats['n']} subtasks are closed ({stats['ok'] or 0} done). "
+             f"Runs of the subtasks cost about ${stats['cost'] or 0} at API prices."]
+    requests = merge_requests(conn, epic_id)
+    if requests:
+        parts.append("**Merge requests:**\n" + "\n".join(requests))
+    left = unmerged(conn, epic_id)
+    if left:
+        lines = ["**Not merged yet.** The code of the subtasks is on these branches, "
+                 "not in the branch checked out in its repository:"]
+        for item in left:
+            holds = ", ".join(item["holds"])
+            lines.append(
+                f"- {item['label']} (`{item['repo']}`): `{item['branch']}`, "
+                f"{item['ahead']} commit{'' if item['ahead'] == 1 else 's'} ahead of "
+                f"`{item['base']}`" + (f", {item['stat']}" if item["stat"] else "")
+                + (f". It holds the work of {holds}" if holds else "") + "."
+            )
+        lines.append("Merge them, or open merge requests from them, before you close the epic.")
+        parts.append("\n".join(lines))
+    last = last_report(conn, epic_id)
+    if last is not None:
+        text = last["summary"].strip()
+        if len(text) > REPORT_MAX:
+            text = text[:REPORT_MAX].rstrip() + "\n\n(cut here: the whole report is on the subtask's page)"
+        parts.append(f"**Final report**, from {store.ref_of(conn, last['task_id'])}, {last['title']}:\n\n{text}")
+    parts.append("Check the result and close the epic.")
+    report = "\n\n".join(parts)
+    return report if len(report) <= REPORT_LIMIT else report[:REPORT_LIMIT - 20].rstrip() + "\n\n(cut here)"
+
+
+def merge_requests(conn, epic_id: int) -> list[str]:
+    """A line per merge request task of the epic (repomrs.py): its link and where it stands."""
+    from vibetrack import delivery, repomrs
+
+    lines = []
+    for task in repomrs.tasks_of(conn, epic_id):
+        row = delivery.latest(conn, task["id"])
+        if row is None:
+            continue
+        stage = delivery.STAGES.get(delivery.stage(row), "").format(word=delivery.word(row), landed=0, total=0)
+        mark = f"!{row['number']}" if row["provider"] == "gitlab" else f"#{row['number']}"
+        link = f"[{row['repo_slug'] or 'merge request'}{mark}]({row['url']})" if row["url"] and row["number"] else (
+            f"`{task['delivers']}`")
+        lines.append(f"- {link}: {stage or row['state']}, task {store.ref_of(conn, task['id'])}.")
+    return lines
+
+
+def last_report(conn, epic_id: int):
+    """The latest summary of the epic's subtask closed last as done, or None."""
+    return conn.execute(
+        "SELECT r.summary, r.task_id, c.title FROM tasks c JOIN runs r ON r.task_id = c.id "
+        "WHERE c.parent_id = ? AND c.status = 'done' AND r.status = 'ok' AND coalesce(r.summary, '') != '' "
+        "AND c.delivers IS NULL "  # a merge request task closes last, when merged: its fix is not the report
+        "ORDER BY c.closed_at DESC, r.id DESC LIMIT 1", (epic_id,)
+    ).fetchone()
+
+
+def unmerged(conn, epic_id: int) -> list[dict]:
+    """The epic's branches that are not in the branch checked out in their
+    repository, one per line of work: a branch another one already contains
+    is named in its `holds`, not on its own line.
+
+    A run's own branch is `vibetrack/KEY-N-run-R` in its first repository,
+    and `vibetrack/KEY-N-run-R-<label>` in the project's other repositories
+    (siderepos.py; older runs' agents made their own `vibetrack/KEY-N-...`).
+    All are found by the task number, in every repository of the project. Each item: {"label", "repo", "base",
+    "branch", "ahead", "stat", "holds"}."""
+    epic = store.get_task(conn, epic_id)
+    project = store.get_project(conn, epic["project_id"])
+    key = project["key"]
+    numbers = {r["number"] for r in conn.execute(
+        "WITH RECURSIVE below(id) AS (SELECT id FROM tasks WHERE parent_id = ? "
+        "UNION SELECT t.id FROM tasks t JOIN below b ON t.parent_id = b.id) "
+        "SELECT t.number FROM tasks t JOIN below b ON b.id = t.id", (epic_id,))}
+    numbers.add(epic["number"])
+    name = re.compile(rf"^vibetrack/{re.escape(key)}-(\d+)-")
+    from vibetrack import repomrs  # repomrs builds on this module
+
+    taken = repomrs.carried(conn, epic_id)
+    found, seen = [], set()
+    for repo in conn.execute("SELECT * FROM repos WHERE project_id = ? ORDER BY id", (epic["project_id"],)):
+        try:
+            # a folder registered apart inside a repository of the project (`frontend` of a monorepo) has
+            # the same branches: they are listed once, under the first folder of that repository
+            same = worktree.common_dir(repo["path"])
+            if same is not None and same in seen:
+                continue
+            if same is not None:
+                seen.add(same)
+            found += repo_unmerged(repo, key, name, numbers, taken.get(str(Path(repo["path"])), []),
+                                   agents.field(project, "pr_base"))
+        except worktree.WorktreeError:
+            continue  # a folder that is gone or not git: nothing to say about it
+    return found
+
+
+def picked(top, sha: str, into: str) -> bool:
+    """Every commit of `sha` that `into` lacks is there already as the same change (a cherry-pick, a rebase)."""
+    marks = [line[:1] for line in worktree.run_git(top, "cherry", into, sha, check=False).stdout.splitlines()
+             if line.strip()]
+    return bool(marks) and "+" not in marks
+
+
+RUN_IN_BRANCH = re.compile(r"-run-(\d+)")
+
+
+def repo_unmerged(repo, key: str, name, numbers: set, taken=(), pr_base: str | None = None) -> list[dict]:
+    """`taken`: commits merge requests already carry; a branch at or inside one of them is not listed.
+    `pr_base`: the project's base branch for pull requests, when it sets one (else the host's default)."""
+    top = repo["path"]
+    if not worktree.run_git(top, "rev-parse", "--git-dir", check=False).returncode == 0:
+        return []
+    base = worktree.current_branch(top) or "HEAD"
+    # merged on the host already (the owner merged its merge request): in the fetched origin/<base>, where
+    # <base> is the host's default branch, not the branch checked out here: a local branch the host does not
+    # have (a feature branch whose merge request was merged and deleted) holds what the merge queue put in
+    # it, and against it the epic's work looked merged and got no merge request
+    from vibetrack import delivery  # delivery builds on this module
+
+    remote = None
+    if delivery.origin_url(top):
+        host_base, remote = None, None
+        # the project's base where this repository has it (another repository may have no such branch)
+        for candidate in (pr_base, delivery.remote_base(top) or delivery.local_default(top)):
+            remote = delivery.fetch_base(top, candidate) if candidate else None
+            if remote is not None:
+                host_base = candidate
+                break
+        if remote is None and base != "HEAD":
+            remote = delivery.fetch_base(top, base)
+        elif remote is not None:
+            base = host_base
+    taken = [*taken, *([remote] if remote else [])]
+    # With a host, merged means merged there: a project that delivers locally
+    # merges its subtasks into the local base, which the host has not seen.
+    against = remote or base
+    listed = worktree.run_git(
+        top, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short) %(objectname)",
+        f"refs/heads/vibetrack/{key}-*",
+    ).stdout.split()
+    branches = []
+    for ref, sha in zip(listed[::2], listed[1::2]):
+        match = name.match(ref)
+        if (match and int(match.group(1)) in numbers and not worktree.is_ancestor(top, sha, against)
+                and not any(worktree.is_ancestor(top, sha, done) for done in taken)
+                and not (remote and picked(top, sha, remote))):
+            run = RUN_IN_BRANCH.search(ref)
+            branches.append({"branch": ref, "sha": sha, "number": int(match.group(1)),
+                             "order": (int(run.group(1)) if run else 0, int(match.group(1)))})
+    # the tips: a branch whose commit another branch contains goes under it
+    def within(inner, outer) -> bool:
+        if inner["sha"] == outer["sha"]:
+            # the later runs only started from that commit: the first one made it
+            return inner["order"] > outer["order"]
+        if worktree.is_ancestor(top, inner["sha"], outer["sha"]):
+            return True
+        # the same changes picked over to the other branch (a cherry-pick, a rebase)
+        cherry = worktree.run_git(top, "cherry", outer["sha"], inner["sha"], against, check=False).stdout.split("\n")
+        marks = [line[:1] for line in cherry if line.strip()]
+        return bool(marks) and "+" not in marks
+
+    tips = [{**b, "held": set()} for b in branches if not any(within(b, o) for o in branches if o is not b)]
+    tips.sort(key=lambda t: -t["number"])
+    for item in branches:
+        home = next((t for t in tips if t["branch"] != item["branch"] and within(item, t)), None)
+        if home is not None:
+            if item["sha"] != home["sha"]:  # a branch at the very same commit added nothing of its own
+                home["held"].add(item["number"])
+    found = []
+    for tip in tips:
+        ahead = worktree.run_git(top, "rev-list", "--count", f"{against}..{tip['sha']}").stdout.strip()
+        stat = worktree.run_git(top, "diff", "--shortstat", f"{against}...{tip['sha']}", check=False).stdout.strip()
+        found.append({
+            "label": repo["label"] or Path(top).name, "repo": top, "base": base, "branch": tip["branch"],
+            "ahead": int(ahead or 0), "stat": stat, "number": tip["number"],
+            "holds": [store.ref_text(key, n) for n in sorted(tip["held"] - {tip["number"]})],
+        })
+    return found
 
 
 def set_epic(conn, task_id: int, on: bool) -> None:

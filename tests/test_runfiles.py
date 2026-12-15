@@ -87,11 +87,43 @@ def test_worktree_shows_new_files_but_not_ignored_secrets(repo):
     assert runfiles._local(src, "leak.md") is None  # points outside the repository
 
 
+def test_an_ignored_text_the_run_wrote_opens_but_secrets_and_older_files_stay_closed(repo):
+    """A brief the agent put into an ignored folder on purpose (`studio/briefs/`)."""
+    import os
+    import time
+
+    (repo / "out").mkdir()
+    for name in ("publish.md", "old.md", "api-token.txt", "server.key"):
+        (repo / "out" / name).write_text("x")
+    (repo / "out" / ".env").write_text("KEY=1")
+    now = time.time()
+    os.utime(repo / "out" / "old.md", (now - 3600, now - 3600))  # there before the run
+    src = runfiles.Source(repo, "HEAD", repo, "the run's working folder", window=(now - 600, now + 60))
+    assert runfiles._local(src, "out/publish.md") is not None
+    for closed in ("out/old.md", "out/api-token.txt", "out/server.key", "out/.env"):
+        assert runfiles._local(src, closed) is None, closed
+    assert runfiles._local(runfiles.Source(repo, "HEAD", repo, "x"), "out/publish.md") is None  # no window
+
+
 def test_code_span_becomes_a_file_link():
     link = lambda text: "/runs/7/files/docs/brief.md" if text == "docs/brief.md" else None  # noqa: E731
     out = str(markdown.render("See `docs/brief.md` and `uv run x`.", link))
     assert '<a class="file-link" href="/runs/7/files/docs/brief.md"><code>docs/brief.md</code></a>' in out
     assert "<code>uv run x</code>" in out and out.count("<a ") == 1
+
+
+def test_a_list_item_that_starts_with_a_file_name_links_it():
+    """Agents list the files of a folder without backticks (YOLOMO-48):
+    `- report-ru.md (texts for the channel)`."""
+    known = {"report-ru.md", "cover-ru.png", "out/a.mp4"}
+    link = lambda text: f"/runs/7/files/{text}" if text in known else None  # noqa: E731
+    out = str(markdown.render("Files:\n- report-ru.md (texts)\n- cover-ru.png\n1. out/a.mp4, the video\n"
+                              "- missing.md\n- Run report-ru.md again\n\nSee report-ru.md here.", link))
+    for name in ("report-ru.md", "cover-ru.png", "out/a.mp4"):
+        assert f'<a class="file-link" href="/runs/7/files/{name}"><code>{name}</code></a>' in out
+    assert "<li>missing.md</li>" in out  # not a file of the run: left as it is
+    assert out.count("<a ") == 3  # a name inside an item or in running text is not guessed at
+    assert "<li>" + "x" * 50 + ".md</li>" in str(markdown.render("- " + "x" * 50 + ".md"))  # no linker: plain
 
 
 def test_file_link_address_is_escaped():

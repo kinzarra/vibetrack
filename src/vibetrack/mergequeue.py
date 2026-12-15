@@ -63,7 +63,7 @@ import threading
 import time
 from pathlib import Path
 
-from vibetrack import actors, agents, db, paths, repolock, restart, store, worktree
+from vibetrack import actors, agents, datacheck, db, paths, repolock, restart, store, worktree
 
 BRANCH_PREFIX = "vibetrack/"
 CHECK_TIMEOUT_SEC = 15 * 60
@@ -843,8 +843,10 @@ def _move_main(ctx: Context, tip: str, branch: str | None = None) -> Done:
             if parked is not None:
                 parked.restore()
             raise MainMoved()
+        cleared = _clear_same_strays(top, before, tip)
         moved = _git(top, "merge", "--ff-only", "--quiet", tip, check=False, timeout=worktree.ADD_TIMEOUT)
         if moved.returncode != 0:
+            _put_back(top, cleared)
             note = parked.restore() if parked is not None else ""
             raise Fail(f"Git refused to move {worktree.current_branch(top) or 'your branch'} forward to the merged "
                        "commit. Nothing was merged; your working copy is as it was. Check for files of yours that are "
@@ -854,6 +856,48 @@ def _move_main(ctx: Context, tip: str, branch: str | None = None) -> Done:
         if parked is not None and not note:
             note = "Your uncommitted changes were stashed for the merge and put back."
     return Done(None if before == tip else tip, note, before)
+
+
+STRAY_MAX = 5 * 1024 * 1024  # bytes of untracked files kept in memory to put back
+
+
+def _clear_same_strays(top, before: str, tip: str) -> dict[Path, bytes]:
+    """Untracked files of the working copy that stand where `tip` adds a file
+    with exactly the same bytes (a copy left by an earlier merge, a stash, the
+    owner copying the agent's work): git refuses to overwrite them, and the
+    merge would fail on every Retry although nothing of the owner's would be
+    lost. They are taken away; returns them (path -> bytes) so that a failed
+    move can put them back. A file that differs stays, and git names it."""
+    added = _git(top, "diff", "--name-only", "--diff-filter=A", "-z", before, tip, check=False)
+    if added.returncode != 0:
+        return {}
+    root = Path(top)
+    cleared: dict[Path, bytes] = {}
+    total = 0
+    for name in filter(None, added.stdout.split("\0")):
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        if _git(top, "ls-files", "--", name, check=False).stdout.strip():
+            continue  # tracked: not a stray
+        size = path.stat().st_size
+        if total + size > STRAY_MAX:
+            break
+        mine = _git(top, "hash-object", "--no-filters", "--", name, check=False).stdout.strip()
+        theirs = _git(top, "rev-parse", "--verify", "--quiet", f"{tip}:{name}", check=False).stdout.strip()
+        if not mine or mine != theirs:
+            continue
+        cleared[path] = path.read_bytes()
+        total += size
+        path.unlink()
+    return cleared
+
+
+def _put_back(top, cleared: dict[Path, bytes]) -> None:
+    for path, data in cleared.items():
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
 
 
 def checked_out_at(top, branch: str) -> Path | None:
@@ -1026,6 +1070,7 @@ def _merge(ctx: Context) -> None:
         tip = worktree.head_commit(ctx.mroot)
         if tip == head:
             raise Done(None)  # main has all of it already
+        check_data(ctx, branch, head, tip, into)  # step c2
         if check:  # step d
             ctx.step("check")
             ok, output = run_check(check, str(worktree.cwd_in(ctx.mroot, ctx.prefix)), ctx.stopping,
@@ -1042,6 +1087,24 @@ def _merge(ctx: Context) -> None:
             continue
     raise Fail(f"{into} kept changing while the merge was prepared ({MAX_LOOPS} rounds). Press Retry when "
                "things are quieter.")
+
+
+def check_data(ctx: Context, branch: str, head: str, tip: str, into: str) -> None:
+    """Step c2: what the merge adds to `into` holds none of the owner's data
+    (datacheck.py): no attached file, no new data file, no value from the
+    task's attachments. Raises Fail, and the task goes back to its agent to
+    take the data out; nothing is merged."""
+    try:
+        findings = datacheck.scan(ctx.top, head, tip, datacheck.task_attachments(ctx.conn, ctx.task["id"]))
+    except datacheck.Unreadable as exc:
+        raise Fail(f"The changes could not be checked for the owner's data, so nothing was merged into {into} "
+                   f"({exc}). Press Retry.") from None
+    if not findings:
+        return
+    listed = "; ".join(findings)
+    raise Fail(f"The changes hold the owner's data, so nothing was merged into {into}: {listed}", "\n".join(findings),
+               "data", agent=datacheck.fix_message(f"[merge-queue] Merging your branch `{branch}` into `{into}` "
+                                                   "was stopped", findings))
 
 
 def _restart_unit(ctx: Context, top: Path) -> None:

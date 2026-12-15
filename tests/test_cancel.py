@@ -162,6 +162,22 @@ def test_a_stop_from_another_process_reaches_the_daemons_run(conn, home):
     assert store.get_task(conn, task_id)["retry_at"] is None
 
 
+def test_a_run_that_stays_up_after_its_final_message_ends_with_it(conn, monkeypatch):
+    """`claude --print` waits for a background task after the agent's last
+    message; nobody resumes the agent, so the run must not hang until the
+    time limit kills it as a timeout."""
+    monkeypatch.setattr(runner, "RESULT_GRACE", 0.5)
+    task_id = once_task(conn, "SPAWN LINGER")
+    run_id = store.run_now(conn, task_id)
+    live = Running(conn, run_id)
+    started = time.monotonic()
+    assert live.finish() == "ok"
+    assert time.monotonic() - started < 15
+    run = row(conn, run_id)
+    assert run["status"] == "ok" and run["error"] is None and run["outcome"] == "done"
+    assert not alive(live.pid) and not alive(live.child)
+
+
 def test_the_cli_stops_a_task_by_its_key(conn):
     task_id = once_task(conn, "SLEEP")
     run_id = store.run_now(conn, task_id)

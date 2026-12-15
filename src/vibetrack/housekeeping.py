@@ -26,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-from vibetrack import attachments, db, paths, session, settings, worktree
+from vibetrack import attachments, db, paths, session, settings, siderepos, worktree
 
 LOG_DAYS_ENV = settings.SETTINGS["log_days"].env
 DEFAULT_LOG_DAYS = settings.SETTINGS["log_days"].default
@@ -34,7 +34,7 @@ ATTACH_DAYS_ENV = settings.SETTINGS["attach_days"].env
 INTERVAL_SEC = 3600
 DAEMON_LOG_MAX = 5 * 1024 * 1024
 RUN_LOG = re.compile(r"(run-\d+\.jsonl|merge-\d+\.log)")  # a run's log, or the output of a merge check
-RUN_WORKTREE = re.compile(r"\d+")
+RUN_WORKTREE = re.compile(r"\d+(-[A-Za-z0-9._-]+)?")  # a run's, or one of its other repositories (siderepos.py)
 
 
 def log_days() -> int:
@@ -127,6 +127,19 @@ def prune_worktrees(conn, now: float | None = None, days: int | None = None) -> 
             "GROUP BY r.worktree HAVING min(t.status IN ('done', 'canceled')) = 1"
         )
     }
+    # the worktrees of the other repositories (siderepos.py) go with their run's
+    for row in conn.execute(
+        "SELECT r.side_worktrees, r.status, coalesce(r.finished_at, r.started_at, r.queued_at) AS last, "
+        "t.status IN ('done', 'canceled') AS shut FROM runs r JOIN tasks t ON t.id = r.task_id "
+        "WHERE r.side_worktrees IS NOT NULL"
+    ):
+        for side in siderepos.recorded(row):
+            real = os.path.realpath(side["root"])
+            if row["status"] in ("queued", "running"):
+                in_use.add(real)
+            last_run[real] = max(last_run.get(real) or 0, row["last"] or 0)
+            if row["shut"]:
+                closed.add(real)
     try:
         entries = list(os.scandir(paths.worktrees_dir()))
     except OSError:

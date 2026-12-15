@@ -1,6 +1,10 @@
 """Hand over: a task whose agent may not change files (a read-only reviewer)
 goes, with the reply, to an agent that may, in one step from the composer."""
 
+import os
+import re
+from pathlib import Path
+
 import pytest
 
 from conftest import logged_in, plain_project
@@ -223,6 +227,40 @@ def test_a_task_that_offers_nothing_cannot_be_handed_over(conn, team):
     with pytest.raises(store.Invalid, match="cannot be handed over now"):
         store.hand_over(conn, task_id, actor_of(conn, team["docs"]), "Fix it")
     assert store.get_task(conn, task_id)["agent_id"] == team["backend"]
+
+
+def keep_session(root: Path, session: str) -> None:
+    """The session file Claude Code leaves for a folder (see agents.session_exists)."""
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(root.resolve()))
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / slug
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{session}.jsonl").write_text("{}\n")
+
+
+def test_the_new_agent_starts_fresh_instead_of_continuing_the_reviewers_session(conn, team, tmp_path):
+    """Continuing the reviewer's session, the new agent read the reviewer's
+    "I may not change files" as its own and changed nothing (INFLUE-48)."""
+    task_id = task_of(conn, team, status="review")
+    finished_run(conn, task_id, team["reviewer"], 100)
+    conn.execute("UPDATE runs SET session_id = '11111111-1111-4111-8111-111111111111', summary = 'Fix the dash' WHERE task_id = ?",
+                 (task_id,))
+    keep_session(tmp_path / "repo", "11111111-1111-4111-8111-111111111111")
+    task = store.get_task(conn, task_id)
+    assert store.resumable_session(conn, task) == "11111111-1111-4111-8111-111111111111"  # the session itself can be continued
+    run_id = store.hand_over(conn, task_id, actor_of(conn, team["backend"]), "")
+    run = conn.execute("SELECT resume_session, agent_id FROM runs WHERE id = ?", (run_id,)).fetchone()
+    assert run["resume_session"] is None and run["agent_id"] == team["backend"]
+    assert "you may, and its limits are not yours" in store.HANDOVER_MESSAGE
+
+
+def test_a_reply_to_the_same_agent_still_continues_its_session(conn, team, tmp_path):
+    task_id = task_of(conn, team, agent="backend", status="review")
+    finished_run(conn, task_id, team["backend"], 100)
+    conn.execute("UPDATE runs SET session_id = '22222222-2222-4222-8222-222222222222' WHERE task_id = ?", (task_id,))
+    keep_session(tmp_path / "repo", "22222222-2222-4222-8222-222222222222")
+    run_id = store.send_to_agent(conn, task_id, "One more thing")
+    run = conn.execute("SELECT resume_session FROM runs WHERE id = ?", (run_id,)).fetchone()
+    assert run["resume_session"] == "22222222-2222-4222-8222-222222222222"
 
 
 # ------------------------------------------- one press in Blocked; an agent limited to some folders

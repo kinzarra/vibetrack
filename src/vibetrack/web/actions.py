@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from vibetrack import (
     access, actors, agents, attachments, claudecheck, claudesetup, conncheck, connections, connstrings, db, delivery,
-    folders, guide, housekeeping, leftovers, mergequeue, plans, queries, restart, reviews, runchanges, runner, servers, settings,
+    folders, guide, housekeeping, keychain, leftovers, mergequeue, plans, queries, restart, reviews, runchanges, runner, servers, settings,
     store, taskqueue,
 )
 from vibetrack.web import views
@@ -1160,6 +1160,9 @@ def database_back(form: dict) -> dict:
 
 
 def dsn_password(form: dict) -> str | None:
+    """The password the form gives: typed in its field, else in the pasted connection string."""
+    if form.get("password"):
+        return form["password"]
     try:
         return connstrings.parse_dsn(form["dsn"])["password"] if (form.get("dsn") or "").strip() else None
     except store.Invalid:
@@ -1171,12 +1174,16 @@ def database_save(request: Request, conn=Depends(get_conn), form: dict = Depends
     """Describe a database agents may read: where it runs and where its password is kept (servers.py)."""
     try:
         name = servers.save_database(conn, form.get("name"), projects=form.get("projects") or [], dsn=form.get("dsn"),
+                                     password=form.get("password") or None,
                                      **{field: form.get(field) for field in DATABASE_FIELDS})
     except store.Invalid as exc:
         return connections_page(request, conn, status=422, database_error=exc, database=database_back(form),
                                 add="database")
-    servers.check_database(conn, name, dsn_password(form))  # a pasted password is used here, and dropped
+    servers.check_database(conn, name)  # with the password the Keychain now keeps, if one was given
     return RedirectResponse("/connections?show=databases", status_code=303)
+
+
+KEPT_PASSWORD_GOES_TO = ("kind", "host", "port", "user", "server", "container")
 
 
 @router.post("/databases/try")
@@ -1186,8 +1193,17 @@ def database_try(request: Request, conn=Depends(get_conn), form: dict = Depends(
         _, item = servers.build_database(conn, form.get("name"), projects=form.get("projects") or [],
                                          dsn=form.get("dsn"), draft=True,
                                          **{field: form.get(field) for field in DATABASE_FIELDS})
+        typed = dsn_password(form)
+        item.pop("_password", None)
+        if typed is None and form.get("name"):
+            saved = servers.load()["databases"].get(servers.clean_name(form.get("name")))
+            # the form of a database saved with one, still pointed where it was saved: a kept password never goes
+            # to a host, a port or a user typed in since
+            same = saved is not None and all((saved.get(k) or "") == (item.get(k) or "") for k in KEPT_PASSWORD_GOES_TO)
+            if same and saved.get("keychain"):
+                typed = keychain.get(servers.clean_name(form.get("name")))
         found = conncheck.database(item, conncheck.folders(conn, item["projects"]), servers.load()["servers"],
-                                   password=item.pop("_password", None))
+                                   password=typed)
     except store.Invalid as exc:
         found = {"ok": False, "error": str(exc), "note": None}
     return probe_answer(request, conn, found, "database", form)

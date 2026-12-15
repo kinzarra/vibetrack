@@ -12,13 +12,13 @@ What a run holds (a `Layout`), as lock keys (real paths, `Path.resolve()`:
     in a git repository. The run works in a git worktree of it (see
     worktree.py), so it never changes the user's folder. Both the folder and
     the top of its repository are named: the worktree is made from the top.
-  * exclusive: the folders the agent changes in place. A first repository
-    that is not in git (a project that allows runs without git), and every
-    repository after the first (`--add-dir`) that is outside the first one's
-    git repository. A folder inside it (a monorepo: `backend` and `web` of one
-    repository) is used from the run's worktree, so it is not held; a folder
-    below it that is a repository of its own (a submodule, a nested clone) is
-    not in that worktree and is held like any other. A task
+    Every other repository of the project in git (`--add-dir`) is isolated
+    too: a run that changes files gets a worktree of each (siderepos.py), and
+    one that only reads leaves the user's folder as it is.
+  * exclusive: the folders the agent changes in place: a repository that is
+    not in git (a project that allows runs without git). A folder inside the
+    first one's repository (a monorepo: `backend` and `web` of one
+    repository) is used from the run's worktree, so it is not held. A task
     limited to its own folder (`tasks.repo_only`) changes nothing else: its
     other folders are read, and not held either.
 
@@ -128,7 +128,17 @@ def arrange(paths, top, only: bool = False, cache: dict | None = None) -> Layout
         return Layout((), found[:1] if only else found)
     if only:
         return Layout(keys([found[0], top]), ())
-    return Layout(keys([found[0], top]), tuple(k for k in found[1:] if not same_repository(k, top, cache)))
+    # another git repository gets a worktree of its own (siderepos.py): isolated like the first
+    isolated, exclusive = list(keys([found[0], top])), []
+    for k in found[1:]:
+        if same_repository(k, top, cache):
+            continue
+        other = git_top(k, cache)
+        if other is not None:
+            isolated += [x for x in keys([k, other]) if x not in isolated]
+        else:
+            exclusive.append(k)
+    return Layout(tuple(isolated), tuple(exclusive))
 
 
 def same_repository(path, top, cache: dict | None = None) -> bool:

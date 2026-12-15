@@ -1,6 +1,10 @@
 """Usage settings, the auto model and epics planned by a Product Owner."""
 
 import json
+import os
+import re
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -236,6 +240,134 @@ def test_an_epic_comes_back_when_its_subtasks_are_closed(conn, project):
         store.set_status(conn, sub, "done")
     assert plans.settle_epics(conn) == [epic["id"]]
     assert store.get_task(conn, epic["id"])["status"] == "review"
+
+
+def git(folder, *args):
+    subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True,
+                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                        "GIT_COMMITTER_EMAIL": "t@t"})
+
+
+def commit(folder, name, text="x"):
+    (Path(folder) / name).write_text(text)
+    git(folder, "add", name)
+    git(folder, "commit", "-qm", name)
+
+
+def plans_rest(conn, epic_id, skip):
+    return [r["id"] for r in conn.execute("SELECT id FROM tasks WHERE parent_id = ?", (epic_id,)) if r["id"] not in skip]
+
+
+def last_comment(conn, task_id):
+    return conn.execute("SELECT body FROM comments WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                        (task_id,)).fetchone()["body"]
+
+
+def test_the_closed_epic_reports_its_unmerged_branches_and_the_last_report(conn, tmp_path):
+    backend, frontend = tmp_path / "backend", tmp_path / "frontend"
+    for folder in (backend, frontend):
+        folder.mkdir()
+        git(folder, "init", "-q", "-b", "main")
+        commit(folder, "README")
+    project = store.create_project(conn, "Site", "SITE", [str(backend), str(frontend)])
+    agent(conn, "Backend")
+    agent(conn, "Frontend")
+    epic = task(conn, project, "Plans feature")
+    plans.set_epic(conn, epic["id"], True)
+    plans.ingest(conn, epic, None, answer())
+    first, second, *_ = plans.approve(conn, epic["id"])
+    one, two = (store.ref_of(conn, i) for i in (first, second))
+    # backend: the first subtask's branch, then the second one built on it
+    git(backend, "checkout", "-qb", f"vibetrack/{one}-run-1-backend")
+    commit(backend, "api.py")
+    git(backend, "checkout", "-qb", f"vibetrack/{two}-run-2-backend")
+    commit(backend, "more.py")
+    # frontend: the first one merged already, the second one not; another project's branch is not ours
+    git(frontend, "checkout", "-qb", f"vibetrack/{one}-run-1")
+    commit(frontend, "page.ts")
+    git(frontend, "checkout", "-q", "main")
+    git(frontend, "merge", "-q", "--ff-only", f"vibetrack/{one}-run-1")
+    git(frontend, "branch", f"vibetrack/{two}-run-2")
+    git(frontend, "checkout", "-q", f"vibetrack/{two}-run-2")
+    commit(frontend, "style.css")
+    git(frontend, "branch", "vibetrack/OTHER-2-run-9")
+    git(frontend, "checkout", "-q", "main")
+    git(backend, "checkout", "-q", "main")
+    for sub in plans_rest(conn, epic["id"], (first, second)):
+        store.set_status(conn, sub, "done")
+    long_report = "Ready to ship: merge backend, then frontend.\n\n" + "A finding of the review. " * 200
+    for sub, summary in ((first, "first done"), (second, long_report)):
+        run_id = ran(conn, sub, "sonnet")
+        conn.execute("UPDATE runs SET summary = ? WHERE id = ?", (summary, run_id))
+        store.set_status(conn, sub, "done")
+
+    assert plans.settle_epics(conn) == [epic["id"]]
+    report = last_comment(conn, epic["id"])
+    assert f"`vibetrack/{two}-run-2-backend`, 2 commits ahead of `main`" in report
+    assert f"It holds the work of {one}." in report
+    assert f"`vibetrack/{two}-run-2`, 1 commit ahead of `main`" in report
+    assert f"vibetrack/{one}-run-1`" not in report  # merged into main already
+    assert f"vibetrack/{one}-run-1-backend" not in report  # inside the second one's branch
+    assert "OTHER" not in report
+    assert f"**Final report**, from {two}, " in report
+    assert "Ready to ship: merge backend, then frontend." in report
+    assert len(report) > store.COMMENT_MAX  # a long report is kept whole, not refused
+
+
+def test_work_merged_into_the_local_base_only_is_still_unmerged_for_the_host(tmp_path):
+    """A project that delivers locally merges its subtasks into the local
+    main; the host has not seen them, so they still need a merge request."""
+    host, repo = tmp_path / "host.git", tmp_path / "repo"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(host))
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    commit(repo, "README")
+    git(repo, "remote", "add", "origin", str(host))
+    git(repo, "push", "-q", "origin", "main")
+    # SITE-1 (run 5) is merged into the local main; SITE-2 and SITE-3 started from there and added nothing
+    git(repo, "checkout", "-qb", "vibetrack/SITE-1-run-5")
+    commit(repo, "scrub.py")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "Merge SITE-1", "vibetrack/SITE-1-run-5")
+    git(repo, "branch", "vibetrack/SITE-3-run-6")
+    git(repo, "branch", "vibetrack/SITE-2-run-7")
+    # SITE-4 is merged locally too, and pushed: merged on the host
+    git(repo, "checkout", "-qb", "vibetrack/SITE-4-run-8", "origin/main")
+    commit(repo, "done.py")
+    git(repo, "push", "-q", "origin", "vibetrack/SITE-4-run-8:main")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "-m", "Merge SITE-4", "vibetrack/SITE-4-run-8")
+    name = re.compile(r"^vibetrack/SITE-(\d+)-")
+    found = plans.repo_unmerged({"path": str(repo), "label": "service"}, "SITE", name, {1, 2, 3, 4})
+    # the merge is carried by the first run that stood on it (run 6, not run 7, which only started there)
+    assert [(f["branch"], f["ahead"], f["holds"]) for f in found] == [("vibetrack/SITE-3-run-6", 2, ["SITE-1"])]
+    # checked out: a branch of the owner the host does not have, into which everything was merged
+    git(repo, "checkout", "-qb", "fix/gone-on-the-host")
+    git(repo, "merge", "-q", "--no-ff", "-m", "Merge SITE-3", "vibetrack/SITE-3-run-6")
+    found = plans.repo_unmerged({"path": str(repo), "label": "service"}, "SITE", name, {1, 2, 3, 4})
+    assert [(f["branch"], f["base"]) for f in found] == [("vibetrack/SITE-3-run-6", "main")]
+    # a project whose pull requests go to `develop`, which holds that work already: nothing is left
+    git(repo, "push", "-q", "origin", "fix/gone-on-the-host:develop")
+    assert plans.repo_unmerged({"path": str(repo), "label": "service"}, "SITE", name, {1, 2, 3, 4},
+                               pr_base="develop") == []
+    git(repo, "checkout", "-q", "main")
+    # without a host, the local main is the base, and all of it is merged
+    git(repo, "remote", "remove", "origin")
+    assert plans.repo_unmerged({"path": str(repo), "label": "service"}, "SITE", name, {1, 2, 3, 4}) == []
+
+
+def test_an_epic_whose_work_is_merged_says_nothing_about_branches(conn, project):
+    agent(conn, "Backend")
+    agent(conn, "Frontend")
+    epic = task(conn, project, "Plans feature")
+    plans.set_epic(conn, epic["id"], True)
+    plans.ingest(conn, epic, None, answer())
+    for sub in plans.approve(conn, epic["id"]):
+        store.set_status(conn, sub, "done")
+    assert plans.settle_epics(conn) == [epic["id"]]
+    report = last_comment(conn, epic["id"])
+    assert "Not merged" not in report and "Final report" not in report
+    assert report.endswith("Check the result and close the epic.")
 
 
 def test_the_queue_plans_an_epic_instead_of_running_it(conn, project):

@@ -210,35 +210,45 @@ def test_a_project_that_allows_runs_without_git_keeps_one_run_per_folder(conn, t
     assert taskqueue.describe(entry) == f"Waits: repository without isolation is busy (AA-{first})"
 
 
-def test_an_added_repository_is_not_isolated_and_stays_locked(conn, tmp_path, isolated):
-    # AA works in `main` (isolated) and edits `shared` in place; BB uses `shared` as its own first repository
+def test_an_added_repository_is_isolated_too_so_both_run(conn, tmp_path, isolated):
+    # AA works in `main` and gets a worktree of `shared` too (siderepos.py); BB uses `shared` as its first repository
     project_a, (main, shared) = git_project(conn, tmp_path, "AA", "main", "shared")
     project_b = store.create_project(conn, "BB", "BB", [str(shared)])
     one, two = store.create_agent(conn, "One"), store.create_agent(conn, "Two")
-    first = store.create_task(conn, project_a, "first", "x", agent_id=one)
-    second = store.create_task(conn, project_b, "second", "x", agent_id=two)
-    assert len(taskqueue.claim(conn, workers=5)) == 1 and [r["task_id"] for r in active_runs(conn)] == [first]
-    entry = next(e for e in taskqueue.plan(conn, 5)["entries"] if e["task_id"] == second)
-    assert (entry["reason"], entry["blocker"]) == ("repo", f"AA-{first}")
+    store.create_task(conn, project_a, "first", "x", agent_id=one)
+    store.create_task(conn, project_b, "second", "x", agent_id=two)
+    assert len(taskqueue.claim(conn, workers=5)) == 2
 
 
-def test_two_projects_that_add_the_same_repository_do_not_run_together(conn, tmp_path, isolated):
+def test_two_projects_that_add_the_same_repository_run_together(conn, tmp_path, isolated):
     project_a, (main_a, shared) = git_project(conn, tmp_path, "AA", "main_a", "shared")
     project_b = store.create_project(conn, "BB", "BB", [str(make_repo(tmp_path, "main_b")), str(shared)])
+    one, two = store.create_agent(conn, "One"), store.create_agent(conn, "Two")
+    store.create_task(conn, project_a, "first", "x", agent_id=one)
+    store.create_task(conn, project_b, "second", "x", agent_id=two)
+    assert len(taskqueue.claim(conn, workers=5)) == 2
+
+
+def test_an_added_folder_outside_git_is_changed_in_place_and_stays_locked(conn, tmp_path, isolated):
+    project_a, (main_a,) = git_project(conn, tmp_path, "AA", "main_a")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    conn.execute("INSERT INTO repos (project_id, path, label) VALUES (?, ?, 'plain')", (project_a, str(plain)))
+    project_b = store.create_project(conn, "BB", "BB", [str(make_repo(tmp_path, "main_b")), str(plain)])
     one, two = store.create_agent(conn, "One"), store.create_agent(conn, "Two")
     store.create_task(conn, project_a, "first", "x", agent_id=one)
     store.create_task(conn, project_b, "second", "x", agent_id=two)
     assert len(taskqueue.claim(conn, workers=5)) == 1
 
 
-def test_a_task_that_picks_another_repository_isolates_that_one(conn, tmp_path, isolated):
+def test_tasks_in_different_repositories_of_a_project_run_together(conn, tmp_path, isolated):
     project_id, (front, back) = git_project(conn, tmp_path, "AA", "front", "back")
     repo_ids = {r["path"]: r["id"] for r in conn.execute("SELECT id, path FROM repos WHERE project_id = ?", (project_id,))}
     one, two = store.create_agent(conn, "One"), store.create_agent(conn, "Two")
     store.create_task(conn, project_id, "first", "x", agent_id=one, repo_id=repo_ids[str(front)])
     store.create_task(conn, project_id, "second", "x", agent_id=two, repo_id=repo_ids[str(back)])
-    # each task isolates its own repository and edits the other in place: they cannot start together
-    assert len(taskqueue.claim(conn, workers=5)) == 1
+    # each run has worktrees of both repositories: nothing is changed in place
+    assert len(taskqueue.claim(conn, workers=5)) == 2
 
 
 # ------------------------------------------------------ the usage limit

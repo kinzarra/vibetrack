@@ -69,7 +69,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from vibetrack import actors, agents, connections, db, mergequeue, paths, prhost, repolock, runchanges, store, worktree
+from vibetrack import actors, agents, connections, datacheck, db, mergequeue, paths, prhost, repolock, runchanges, store, worktree
 
 PURPOSE = "pr_fix"  # runs.purpose of a run that fixes failing checks of a pull request
 VERIFY_PURPOSE = "deploy_check"  # runs.purpose of the look at the live system after a deploy (deploys.py)
@@ -119,7 +119,11 @@ def project_delivery(project) -> str:
 def unit_of(conn, task):
     """The delivery unit of a task: the task itself, or for a subtask its
     topmost ancestor (the epic). The single place that decides it: a unit has
-    at most one live pull request, and a task belongs to one unit."""
+    at most one live pull request, and a task belongs to one unit. A merge
+    request task of an epic (repomrs.py) is a unit of its own: it carries
+    its own merge request."""
+    if agents.field(task, "delivers"):
+        return task
     seen = {task["id"]}
     while task["parent_id"] is not None:
         parent = conn.execute("SELECT * FROM tasks WHERE id = ?", (task["parent_id"],)).fetchone()
@@ -136,6 +140,9 @@ def way(conn, task) -> dict:
     like "pull request: project setting" or "merged locally: set on the task"."""
     if task["kind"] != "once":
         return {"way": "none", "unit_id": None, "text": "no pull request: recurring task"}
+    if agents.field(task, "delivers"):
+        epic = f" of {store.ref_of(conn, task['parent_id'])}" if task["parent_id"] else ""
+        return {"way": "pr", "unit_id": task["id"], "text": f"merge request: carries `{task['delivers']}`{epic}"}
     unit = unit_of(conn, task)
     project = conn.execute("SELECT delivery FROM projects WHERE id = ?", (unit["project_id"],)).fetchone()
     chosen = agents.field(unit, "delivery")
@@ -143,8 +150,16 @@ def way(conn, task) -> dict:
     # An agent of a direction that writes reports and plans, not code (an SEO
     # audit, a research note): its files never open a pull request by
     # themselves. A task that should, says so itself (`delivery` on the task).
+    # An epic counts by its subtasks too: one a Product Owner plans is still
+    # code when its subtasks go to engineers, and must not be merged into
+    # whatever branch the owner has checked out instead of a pull request.
     doer = agents.for_task(conn, unit) if value == "pr" and not chosen else None
-    quiet = doer is not None and agents.field(doer, "area") in agents.NO_PR_AREAS
+    quiet = doer is not None and agents.field(doer, "area") in agents.NO_PR_AREAS and all(
+        (agents.field(agent, "area") in agents.NO_PR_AREAS) if agent is not None else False
+        for agent in (agents.for_task(conn, row) for row in conn.execute(
+            "WITH RECURSIVE below(id) AS (SELECT id FROM tasks WHERE parent_id = ? "
+            "UNION SELECT t.id FROM tasks t JOIN below b ON t.parent_id = b.id) "
+            "SELECT t.* FROM tasks t JOIN below b ON b.id = t.id", (unit["id"],))))
     if quiet:
         value = "local"
     word = "pull request" if value == "pr" else "merged locally"
@@ -471,6 +486,8 @@ def continues_branch(conn, run, task) -> bool:
     continued when it can be, else a new one starts in the same worktree."""
     if agents.field(run, "purpose") == PURPOSE:
         return True
+    if agents.field(task, "delivers") and agents.field(run, "purpose") not in ("plan", VERIFY_PURPOSE):
+        return current(conn, task["id"]) is not None  # a merge request task works on the branch it carries
     if (agents.field(run, "purpose") in ("plan", VERIFY_PURPOSE) or task["kind"] != "once"
             or not is_pr_task(conn, task)):
         return False  # a check after the deploy reads the fresh base in a throwaway worktree
@@ -522,6 +539,22 @@ def fetch_base(top, base: str) -> str | None:
     return found.stdout.strip() or None if found.returncode == 0 else None
 
 
+def fetched_base(project, top) -> tuple[str | None, str | None]:
+    """The base branch and the commit `origin/<base>` is at after a fetch.
+    The repository's own `origin/HEAD` can name a branch the remote no
+    longer has (set once, then deleted on the host): when the fetch of that
+    branch fails, the remote's real default branch is asked of the remote."""
+    known = base_branch(project, top)
+    base = known or remote_base(top)
+    commit = fetch_base(top, base) if base else None
+    if commit is None and known and not agents.field(project, "pr_base"):
+        # only when the base came from `origin/HEAD` (else the remote was just asked) and the remote answers
+        real = remote_base(top)
+        if real and real != base:
+            base, commit = real, fetch_base(top, real)
+    return base, commit
+
+
 def fresh_start(conn, task, top) -> str | None:
     """The commit a new run's worktree starts from in a `pr` project: the
     freshly fetched `origin/<base>`. None (start from HEAD, as before) for a
@@ -534,8 +567,7 @@ def fresh_start(conn, task, top) -> str | None:
     project = store.get_project(conn, task["project_id"])
     if origin_url(top) is None:
         return None
-    base = base_branch(project, top) or remote_base(top)
-    return fetch_base(top, base) if base else None
+    return fetched_base(project, top)[1]
 
 
 # ------------------------------------------------------- an epic's branch
@@ -569,7 +601,11 @@ def ensure_integration(conn, unit, top) -> str:
         # from the fresh base with that work carried over, never with the merged changes again
         restart_branch(conn, unit, top, kept, kept["base_branch"] or base)
     if not worktree.branch_exists(top, branch):
-        start = (fetch_base(top, base) if base and origin_url(top) else None) or worktree.head_commit(top)
+        # the fetch only when the branch is made, not at every subtask's start
+        fetched = None
+        if origin_url(top):
+            base, fetched = fetched_base(project, top)
+        start = fetched or worktree.head_commit(top)
         with worktree.repo_lock(top):
             if not worktree.branch_exists(top, branch):
                 worktree.run_git(top, "branch", branch, start)
@@ -747,7 +783,12 @@ def landed(conn, task_id: int) -> None:
 
 def unit_worktree(conn, task, place) -> dict | None:
     """Where a run on an epic with a live pull request works: the integration
-    worktree (for runner.isolate, like the merge queue's worktree)."""
+    worktree (for runner.isolate, like the merge queue's worktree). A merge
+    request task works on the branch it carries (repomrs.py)."""
+    if agents.field(task, "delivers"):
+        from vibetrack import repomrs  # repomrs builds on this module
+
+        return repomrs.worktree_for(conn, task, place)
     row = current(conn, task["id"])
     if place is None or row is None or row["state"] not in LIVE or row["head_branch"] != integration_branch(conn, task):
         return None
@@ -887,6 +928,9 @@ def after_run(conn, run_id: int) -> int | None:
             or agents.field(run, "purpose") in ("plan", VERIFY_PURPOSE, *mergequeue.IN_MERGE_WORKTREE)):
         return None
     task = store.get_task(conn, run["task_id"])
+    if agents.field(task, "delivers"):
+        # a merge request task (repomrs.py): its run worked on the carried branch, whose merge request is live
+        return request(conn, task["id"], run_id) if current(conn, task["id"]) is not None else None
     if not is_pr_task(conn, task) or task["status"] not in ("review", "done") or is_subtask_of_unit(conn, task):
         return None  # a subtask lands in its epic's branch through the merge queue instead
     live = current(conn, task["id"])
@@ -1054,7 +1098,9 @@ def describe_pr(ctx: Context, run, root) -> tuple[str, str]:
     """(title, body): `KEY-N: title`, and the agent's result summary with the task's ref."""
     title = " ".join(f"{ctx.ref}: {ctx.task['title']}".split())[:TITLE_MAX]
     below = [t for t in subtasks_of(ctx.conn, ctx.task["id"]) if t["status"] == "done"]
-    if below:  # an epic: what landed in its branch
+    if agents.field(ctx.task, "delivers"):  # a merge request task: the epic's work in this repository
+        found = merge_request_text(ctx)
+    elif below:  # an epic: what landed in its branch
         found = "Subtasks in this pull request:\n" + "\n".join(
             f"- {store.ref_of(ctx.conn, t['id'])}: {' '.join(t['title'].split())}" for t in below)
     else:
@@ -1062,6 +1108,21 @@ def describe_pr(ctx: Context, run, root) -> tuple[str, str]:
     summary = clean_body(found or "", (root, ctx.top, paths.home()))
     body = (summary.strip() + "\n\n---\n" if summary.strip() else "") + f"VibeTrack task {ctx.ref}"
     return title, body
+
+
+def merge_request_text(ctx: Context) -> str:
+    """What a merge request task's merge request says: the epic, the subtasks
+    whose work is on the branch, and the report of the epic's last subtask."""
+    from vibetrack import plans  # plans builds on this module
+
+    epic = store.get_task(ctx.conn, ctx.task["parent_id"]) if ctx.task["parent_id"] else None
+    lines = [ctx.task["prompt"].split("\n\nVibeTrack pushes")[0]]
+    if epic is not None:
+        last = plans.last_report(ctx.conn, epic["id"])
+        if last is not None:
+            lines += ["", f"Report of {store.ref_of(ctx.conn, last['task_id'])} ({last['title']}):", "",
+                      last["summary"].strip()]
+    return "\n".join(lines)
 
 
 def conn_summary(conn, task_id: int) -> str | None:
@@ -1102,13 +1163,16 @@ def deliver(conn, row, logins: dict) -> None:
         ctx = Context(conn, row)
         run = conn.execute("SELECT * FROM runs WHERE id = ?", (row["run_id"],)).fetchone() if row["run_id"] else None
         epic = row["head_branch"] is not None and row["head_branch"] == integration_branch(conn, ctx.task)
-        if epic:
+        carried = agents.field(ctx.task, "delivers")  # a merge request task of an epic (repomrs.py)
+        if carried:
+            branch = carried
+        elif epic:
             branch = row["head_branch"]  # an epic's branch: its subtasks landed there
         elif run is None or not run["branch"]:
             raise Problem("The run's branch is gone (it was discarded), so there is nothing to push.")
         else:
             branch = run["branch"]
-        if not epic and row["head_branch"] and row["head_branch"] != branch and row["number"]:
+        if not epic and not carried and row["head_branch"] and row["head_branch"] != branch and row["number"]:
             row = supersede(ctx, row, branch)
             ctx.row = row
         if row["number"]:
@@ -1117,19 +1181,41 @@ def deliver(conn, row, logins: dict) -> None:
                 _set(conn, row["id"], push_wanted=0)
                 ended(ctx, get(conn, row["id"]), view)
                 return
-        base = base_branch(ctx.project, ctx.top) or ctx.host.default_branch(ctx.remote.slug)
+        # the host's default branch over the repository's `origin/HEAD`, which can name a deleted branch; an open
+        # pull request keeps the base it was opened to, and a token that may not read the repository falls back
+        base = (row["base_branch"] if row["number"] else None) or agents.field(ctx.project, "pr_base")
+        if not base:
+            try:
+                base = ctx.host.default_branch(ctx.remote.slug)
+            except prhost.HostError:
+                base = None
+            base = base or local_default(ctx.top)
         if not base:
             raise Problem("The base branch is not known: set it in the project's settings.")
         if branch == base:
             raise Problem(f"The run's branch is the base branch {base}; it is not pushed.")
-        root = integration_dir(conn, ctx.task) if epic else Path(run["worktree"]) if run["worktree"] else None
+        root = (integration_dir(conn, ctx.task) if epic else
+                Path(run["worktree"]) if run is not None and run["worktree"] else None)
         if root is not None and worktree.is_worktree_of(root, ctx.top):
             what = f"run {run['id']}" if run is not None else "the epic"
             worktree.save_changes(root, f"VibeTrack: changes of {what} ({ctx.ref})")
         if not worktree.branch_exists(ctx.top, branch):
             raise Problem(f"The branch {branch} is gone, so there is nothing to push.")
         head = worktree.run_git(ctx.top, "rev-parse", "--verify", f"refs/heads/{branch}").stdout.strip()
+        if carried and not row["number"]:
+            there = fetch_base(ctx.top, base)
+            if there and worktree.is_ancestor(ctx.top, head, there):
+                # merged on the host already (by an earlier merge request): nothing to open, the task is done
+                with db.tx(conn):
+                    _set(conn, row["id"], state="merged", push_wanted=0, finished_at=db.now(), head_branch=branch,
+                         base_branch=base, repo_top=str(ctx.top), error=None)
+                    _note(conn, row["task_id"], f"`{branch}` is in origin/{base} already, so no {ctx.word} was "
+                                                "opened for it.")
+                    if not store.has_active_run(conn, row["task_id"]):
+                        store.set_status(conn, row["task_id"], "done")
+                return
         if head != row["pushed_sha"]:
+            guard_data(ctx, row, base, head)
             push(ctx.top, branch, merged_head(conn, row, branch))
         opened = None
         if not row["number"]:
@@ -1154,6 +1240,38 @@ def deliver(conn, row, logins: dict) -> None:
             _set(conn, row["id"], **fields)
     except (Problem, prhost.HostError, worktree.WorktreeError, store.Invalid) as exc:
         _fail(conn, get(conn, row["id"]), str(exc))
+
+
+def guard_data(ctx: Context, row, base: str, head: str) -> None:
+    """Stop the push when the branch carries the owner's data (datacheck.py):
+    nothing is pushed, the agent is asked once per head to take the data out
+    (at most MAX_FIXES times per pull request), and the reason stays on the row."""
+    conn = ctx.conn
+    start = fetch_base(ctx.top, base) or base
+    try:
+        findings = datacheck.scan(ctx.top, start, head, datacheck.task_attachments(conn, ctx.task["id"]))
+    except datacheck.Unreadable as exc:
+        raise Problem(f"The branch could not be checked for the owner's data, so it was not pushed ({exc}). "
+                      "Press Retry.") from None
+    if not findings:
+        return
+    listed = "\n".join(f"- {line}" for line in findings)
+    reason = f"the branch carries the owner's data, so it was not pushed:\n{listed}"
+    if row["fix_sha"] != head:
+        person = actors.task_human(conn, ctx.task)
+        run_id = None
+        if person is None and row["fixes"] < MAX_FIXES:
+            message = datacheck.fix_message(f"[pull-request] VibeTrack did not push your branch "
+                                            f"`{row['head_branch'] or ''}`", findings)
+            with db.tx(conn):
+                run_id = queue_agent(conn, store.get_task(conn, row["task_id"]), PURPOSE, message)
+                _set(conn, row["id"], fix_sha=head, fixes=row["fixes"] + (1 if run_id is not None else 0))
+        else:
+            with db.tx(conn):
+                _set(conn, row["id"], fix_sha=head)
+        if run_id is not None:
+            reason += f"\nThe agent was asked to take it out (run {run_id})."
+    raise Problem(reason)
 
 
 def merged_head(conn, row, branch: str) -> str | None:
@@ -1216,6 +1334,14 @@ def watch(conn, row, logins: dict) -> None:
     except prhost.HostError as exc:
         with db.tx(conn):
             _set(conn, row["id"], error=str(exc)[:1000])
+    follow(conn, row["id"])
+
+
+def follow(conn, pr_id: int) -> None:
+    """A merge request task's status follows its merge request (repomrs.py)."""
+    from vibetrack import repomrs  # repomrs builds on this module
+
+    repomrs.follow(conn, get(conn, pr_id))
 
 
 def ended(ctx: Context, row, view: prhost.View) -> None:
@@ -1270,6 +1396,10 @@ def worktrees_of(conn, ctx: Context, row) -> list[Path]:
     place = integration_dir(conn, ctx.task)
     if head == integration_branch(conn, ctx.task) and worktree.is_worktree_of(place, top):
         found.append(place)
+    if head and head == agents.field(ctx.task, "delivers"):
+        from vibetrack import repomrs  # repomrs builds on this module
+
+        found += repomrs.worktrees(top, head)
     return [root for root in dict.fromkeys(found) if worktree.is_worktree_of(root, top)]
 
 

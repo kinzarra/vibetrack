@@ -427,7 +427,9 @@ def prompt_note(conn, task_id: int) -> str:
     note = ""
     if lines:
         note += ("\n\n---\nFiles attached to this task. Read them before you start; "
-                 "screenshots are images you can open by path:\n" + "\n".join(lines))
+                 "screenshots are images you can open by path:\n" + "\n".join(lines) +
+                 "\nThey are the owner's data: never copy them, or values from them, into the repository "
+                 "(no data files, no real rows or identifiers in tests, fixtures or docs; use made-up values).")
     if archived:
         note += ("\n\n" if note else "\n\n---\n") + (
             "These attachments are no longer available: their originals were deleted some time "

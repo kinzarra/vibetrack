@@ -13,8 +13,8 @@ from collections import deque
 from pathlib import Path
 
 from vibetrack import (
-    access, actors, agents, attachments, db, delivery, deploys, mergequeue, paths, plans, repolock, reports, reviews, router,
-    servers, store, taskqueue, trust, usage, worktree,
+    access, actors, agents, attachments, db, delivery, deploys, keychain, mergequeue, paths, plans, repolock, reports, reviews, router,
+    servers, siderepos, store, taskqueue, trust, usage, worktree,
 )
 
 MAX_ATTEMPTS = 3
@@ -34,6 +34,12 @@ STOPPED_NOTE = "Run stopped by the user"
 # of its repositories (see repolock.py); the scheduler takes it on a later tick.
 DEFERRED = "deferred"
 
+# Tools that wait for a later turn; an unattended run has none (deny_rules).
+UNATTENDED_TOOLS = ("ScheduleWakeup", "CronCreate")
+# How long `claude` may stay up after its final message (a background task of
+# its tools still running) before the run is closed by that message.
+RESULT_GRACE = 30.0
+
 SYSTEM_NOTE = (
     "You are running unattended as a VibeTrack task: nobody can answer "
     "questions or approve prompts. Do the task, then finish with a short "
@@ -41,6 +47,32 @@ SYSTEM_NOTE = (
     "meant for the owner, in the language the task is written in. Work economically: read only the files the task "
     "needs, and while you iterate run only the tests that cover your change; "
     "run the full test suite once, before you finish. "
+    "Your run ends with your final message: nothing wakes you up later. So "
+    "wait for every command you need in the foreground (give a long test run "
+    "or build a large Bash timeout, up to 10 minutes, or split it), never end a "
+    "message while a background task of your tools is still running, and do "
+    "not schedule wakeups. "
+    "If the owner asks to start something and leave it up (a local server to "
+    "look at the result, a preview), do it, never answer with steps to start "
+    "it themselves: install what it needs, start it so that it outlives this "
+    "run (`nohup <command> > <log file> 2>&1 &` in an ordinary shell command, "
+    "not as a background task of your tools), wait until it answers, and give "
+    "the address in your summary. The owner stops it on the Processes page. "
+    "Data the owner gives you (attached files, exports, database rows, answers of "
+    "their services) never goes into the repository: commit no data files (xlsx, "
+    "csv, dumps, archives) and no real values from them in code, tests, fixtures, "
+    "docs or commit messages; tests and examples use made-up values of the same "
+    "shape. Never run `git push`: VibeTrack pushes your branch after it checked "
+    "that the branch holds no such data. "
+    "Commit your work to your branch and end with `RESULT: DONE`: then VibeTrack "
+    "takes it further by itself. In a project that delivers by pull request it "
+    "pushes the branch and opens (or updates) the pull request; otherwise the "
+    "owner accepts it in Review and it is merged into the main branch. So never "
+    "ask the owner to push, to open a pull request or to merge, never end with "
+    "`RESULT: BLOCKED` for that, and never write that a pull request is missing "
+    "because you cannot push or have no `gh`. If a commit is refused, do not "
+    "stop for it: leave the changes in your folder, VibeTrack commits what is "
+    "left there when it takes the work further. "
     "End your final message with exactly one line: "
     "`RESULT: DONE` if the task was fully completed, or `RESULT: BLOCKED` if "
     "it was not (missing access or permissions, missing information, a step "
@@ -169,12 +201,15 @@ def child_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in drop}
 
 
-def agent_env() -> dict[str, str]:
+def agent_env(project_id: int | None = None) -> dict[str, str]:
     """The environment of an agent's Claude process. It carries `VIBETRACK_AGENT_RUN=1`
     and the live data folder, so any VibeTrack code the agent runs (its own worktree's
     copy, a test) refuses to write to the live database; the MCP server, which
-    is how the agent reports, is the one exception (see `db.allow_agent_writes`)."""
-    return {**child_env(), db.AGENT_RUN_ENV: "1", db.LIVE_HOME_ENV: str(paths.home())}
+    is how the agent reports, is the one exception (see `db.allow_agent_writes`).
+    A run of a project also gets the passwords of the databases it is given
+    that the Keychain keeps (servers.run_env); the prompt names the variables."""
+    kept = servers.run_env(project_id) if project_id is not None else {}
+    return {**child_env(), **kept, db.AGENT_RUN_ENV: "1", db.LIVE_HOME_ENV: str(paths.home())}
 
 
 def repos_note(repos: list[tuple[str, str | None]]) -> str | None:
@@ -444,6 +479,20 @@ def deny_rules(task_id: int | None = None) -> list[str]:
     for host in ("127.0.0.1", "localhost", "0.0.0.0"):
         rules.append(f"Bash(*{host}:{port}*)")
     rules += ["WebFetch(domain:127.0.0.1)", "WebFetch(domain:localhost)"]
+    # Database passwords are in the login Keychain (keychain.py), and a run gets
+    # only those of its project's databases, in its environment. `security` would
+    # hand any of them out without asking, since it put them there: an agent
+    # may not ask it, nor read the Keychain files.
+    rules += ["Bash(*find-generic-password*)", "Bash(*find-internet-password*)", "Bash(*dump-keychain*)",
+              f"Bash(*{keychain.SERVICE}*)", "Bash(*vibetrack.keychain*)", "Bash(*vibetrack import keychain*)",
+              f"Read(/{Path.home().resolve()}/Library/Keychains/**)"]
+    # Only VibeTrack pushes a run's branch, after it checked that the branch
+    # holds none of the owner's data (datacheck.py); an agent never pushes.
+    rules += ["Bash(git push:*)", "Bash(git push)"]
+    # A run ends with the agent's final message (`claude --print`): nothing
+    # wakes a scheduled wakeup or a cron job up, the process only hangs until
+    # the time limit kills it.
+    rules += [*UNATTENDED_TOOLS]
     return rules
 
 
@@ -804,7 +853,8 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     if not Path(cwd).is_dir():
         return finish(conn, run, task, "failed", error=f"repository not found: {cwd}")
 
-    created = None
+    created, sides = None, []
+    widens = writes_elsewhere(task, planning, verifying, reviewing, merging, only)
     if place is not None:
         was_resume = resume
         try:
@@ -827,6 +877,15 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
                 conn.execute("UPDATE runs SET branch = NULL, base_commit = NULL WHERE id = ?", (run_id,))
         except worktree.WorktreeError as exc:
             return finish(conn, run, task, "failed", error=f"cannot create a git worktree for this run: {exc}")
+        if created is not None and widens:
+            try:
+                sides = siderepos.prepare(conn, run, task, [(r["path"], r["label"], r["id"]) for r in repo_rows[1:]],
+                                          created, side_source(conn, run, created, again))
+            except worktree.WorktreeError as exc:
+                if created.fresh:
+                    discard_worktree(conn, run_id, created)
+                return finish(conn, run, task, "failed",
+                              error=f"cannot create a git worktree of another repository for this run: {exc}")
         if was_resume and not resume:
             # the earlier session cannot be continued from here: a new one starts
             session_id = str(uuid.uuid4())
@@ -837,16 +896,28 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         # in its settings runs here.
         return finish(conn, run, task, "failed", error=f"repository is not a git repository: {cwd}")
 
-    # Only the first repository is isolated. The others (`--add-dir` below) stay
-    # the user's own folders, writable by the agent: a run has one worktree
-    # record, and the other repositories are usually read for reference.
-    # A folder of the first one's git repository comes from the worktree
-    # instead (`other_folders`), and a task limited to its own folder may
-    # change nothing else (`SCOPE_NOTE`, `scope_rules`).
+    # The first repository is the run's worktree; the others (`--add-dir`
+    # below) are worktrees of their own when the run changes files
+    # (siderepos.py), else the user's folders, read only. A folder of the
+    # first one's git repository comes from the worktree instead
+    # (`other_folders`), and a task limited to its own folder may change
+    # nothing else (`SCOPE_NOTE`, `scope_rules`).
     # `repos_note` tells the agent which folder is which.
     others = other_folders(repo_rows[1:], place, created.root if created is not None else None)
+    # the other repositories' own worktrees stand in for the user's folders (siderepos.py)
+    by_path = {r["path"]: r["id"] for r in repo_rows[1:]}
+    side_of = {s["repo_id"]: s for s in sides}
+    user_folders = [path for path, _ in others if by_path.get(path) in side_of]
+    others = [(side_of[by_path[path]]["cwd"], label) if by_path.get(path) in side_of else (path, label)
+              for path, label in others]
     note = repos_note([(str(cwd), repo_rows[0]["label"])] + others)
     deny = None
+    if sides:
+        note = "\n\n".join(filter(None, [note, siderepos.note(sides)]))
+        deny = siderepos.deny_user_folders(user_folders)
+    elif created is not None and not (only or widens or planning or verifying or reviewing) and others:
+        # a run of the merge queue or of a merge request task works on one branch: the rest is read only
+        only = True
     if only:
         note = "\n\n".join(filter(None, [note, SCOPE_NOTE]))
         deny = scope_rules(cwd, created.root if created is not None else None, [path for path, _ in others])
@@ -885,7 +956,7 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         proc = subprocess.Popen(
             cmd,
             cwd=cwd,
-            env=agent_env(),
+            env=agent_env(None if verifying else task["project_id"]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -895,6 +966,7 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
             start_new_session=True,
         )
     except OSError as exc:
+        siderepos.discard(conn, run_id, sides)
         if planning or verifying:
             discard_reading(conn, run, created, prior, place)
         elif created is not None and created.fresh:
@@ -925,6 +997,20 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     timer.daemon = True
     timer.start()
 
+    # After its final message `claude --print` may stay up waiting for a
+    # background task of its tools (a test suite started with
+    # run_in_background): nobody resumes the agent, so the process would only
+    # hang until the time limit. The run ends with that message: past
+    # RESULT_GRACE the process is stopped and the run counts as finished.
+    # A new turn (the agent going on after a notification) holds it off.
+    lingered = threading.Event()
+    linger: threading.Timer | None = None
+
+    def on_linger() -> None:
+        if proc.poll() is None:
+            lingered.set()
+            kill_group(proc.pid)
+
     result = None
     tail: deque[str] = deque(maxlen=20)
     try:
@@ -945,16 +1031,28 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
             log.write(line, essential=isinstance(event, dict) and event.get("type") == "result")
             if isinstance(event, dict) and event.get("type") == "result":
                 result = event
+                if linger is not None:
+                    linger.cancel()
+                linger = threading.Timer(RESULT_GRACE, on_linger)
+                linger.daemon = True
+                linger.start()
+            elif isinstance(event, dict) and event.get("type") == "assistant" and linger is not None:
+                linger.cancel()
+                linger = None
             elif isinstance(event, dict) and event.get("type") == "rate_limit_event":
                 record_usage(conn, event)
         exit_code = proc.wait()
     finally:
         timer.cancel()
+        if linger is not None:
+            linger.cancel()
         registry.remove(run_id)
         log.close()
 
     # `finish` turns any non-ok end of a run the user asked to stop into `cancelled`.
-    if timed_out.is_set():
+    if lingered.is_set() and not timed_out.is_set() and result is not None and not result.get("is_error"):
+        status, error = "ok", None
+    elif timed_out.is_set():
         status, error = "timeout", (
             f"killed after {task['timeout_sec']}s: the run took longer than the task's time limit. If the work "
             "needs more (a render, a long build), raise Timeout under Edit task, or the limit of the whole "
@@ -1014,7 +1112,31 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
             delivery.after_run(conn, run_id)
         except Exception as exc:  # noqa: BLE001 - delivery must never fail the run that is recorded already
             print(f"run {run_id}: could not queue its pull request: {exc!r}", flush=True)
+    if sides:
+        try:
+            # the other repositories' changes: committed, and in a `pr` project a merge request task each
+            siderepos.settle(conn, run_id)
+        except Exception as exc:  # noqa: BLE001 - like delivery: the run is recorded already
+            print(f"run {run_id}: could not settle its other repositories: {exc!r}", flush=True)
     return ended
+
+
+def writes_elsewhere(task, planning, verifying, reviewing, merging, only) -> bool:
+    """The run changes files and may change the project's other repositories:
+    it gets worktrees of them (siderepos.py). One that only reads, a run of
+    the merge queue, a merge request task's run and a task limited to its
+    own folder do not."""
+    return not (planning or verifying or reviewing or merging or only or agents.field(task, "delivers"))
+
+
+def side_source(conn, run, created, again):
+    """The run whose side worktrees a continued run takes up: the latest one
+    that worked in the same first worktree."""
+    if again is None or created is None or created.fresh:
+        return None
+    return conn.execute("SELECT side_worktrees FROM runs WHERE task_id = ? AND worktree = ? AND id != ? "
+                        "AND side_worktrees IS NOT NULL ORDER BY id DESC LIMIT 1",
+                        (run["task_id"], str(created.root), run["id"])).fetchone()
 
 
 def record_usage(conn, event) -> None:
@@ -1117,7 +1239,8 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
                 column = "blocked"
                 reason = store.clean_reason(summary) or BLOCKED_NO_REASON
             elif (status == "ok" and outcome != "blocked" and not planning
-                  and skips_review(conn, run, task)):
+                  and not agents.field(task, "delivers") and skips_review(conn, run, task)):
+                # a merge request task (repomrs.py) closes when its merge request is merged, never by a run
                 # a subtask of a pull request epic does not close with its work left on
                 # the run's branch: it goes to the merge queue and closes once it lands
                 landing = mergequeue.epic_landing(conn, task)
@@ -1133,8 +1256,9 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
                 mergequeue.land_in_epic(conn, task, landing)
             elif moved and column == "review" and not planning:
                 store.queue_review(conn, store.get_task(conn, task["id"]))
-            if status == "ok" and outcome == "done" and not planning:
-                # a project that merges by itself puts the finished work in the merge queue
+            if status == "ok" and outcome == "done" and not planning and not agents.field(task, "delivers"):
+                # a project that merges by itself puts the finished work in the merge queue (not the work of a
+                # merge request task: it goes to its merge request, and the task closes when that is merged)
                 mergequeue.auto_enqueue(conn, run, task)
         plan_retry(conn, run, task, status, until)
     return status

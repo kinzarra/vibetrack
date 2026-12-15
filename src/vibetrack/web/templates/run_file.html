@@ -12,6 +12,7 @@
   <a class="btn" href="{{ here }}{{ '' if source else '?view=source' }}">{{ "Show as a document" if source else "Show the source" }}</a>
   {% endif %}
   {% if f and f.text %}<button type="button" class="btn copy" data-copy="{{ f.text }}">Copy text</button>{% endif %}
+  {% if f and f.kind != "folder" %}<a class="btn" href="/runs/{{ r.run.id }}/download/{{ f.path|urlencode }}" download>Download</a>{% endif %}
   <a class="btn" href="/tasks/{{ t.id }}">Open task</a>
 {% endcall %}
 <div class="task-view file-view">
@@ -39,8 +40,11 @@
   <video class="file-media" src="{{ raw }}" controls preload="metadata"></video>
   {% elif f.kind == "audio" %}
   <audio class="file-audio" src="{{ raw }}" controls preload="metadata"></audio>
+  {% elif f.kind == "pdf" %}
+  <iframe class="file-pdf" src="{{ raw }}" title="{{ f.name }}"></iframe>
+  <p class="muted"><a href="{{ raw }}" target="_blank" rel="noopener">Open the PDF in its own tab</a></p>
   {% elif f.kind == "binary" %}
-  <p class="rc-note">This is not a text file, so it cannot be shown here.</p>
+  <p class="rc-note">This is not a text file, so it cannot be shown here. Download it to open it.</p>
   {% elif f.kind == "markdown" and not source %}
   <div class="file-doc md" tabindex="0">{{ f.text|markdown(files) }}</div>
   {% else %}

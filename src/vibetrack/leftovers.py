@@ -312,8 +312,10 @@ def _is_runtime(command: str) -> bool:
 def own(conn=None) -> list[dict]:
     """Development programs running on this Mac that no agent started, by
     folder: [{"folder", "project" (a project whose repository holds the
-    folder, or None), "cpu", "memory", "count", "processes": [{"pid", "command",
-    "cpu", "memory", "seconds", "ports"}]}], the heaviest folder first.
+    folder, or None), "task" (the task whose run's working folder it is:
+    {"task_id", "ref", "title"}, or None), "cpu", "memory", "count",
+    "processes": [{"pid", "command", "cpu", "memory", "seconds", "ports"}]}],
+    the heaviest folder first.
     Left out: anything an agent's run started (it is in `overview`), what
     Claude Code starts for itself (its helper servers), applications and
     VibeTrack itself with whatever started it."""
@@ -339,11 +341,12 @@ def own(conn=None) -> list[dict]:
         found.append(row)
     _exact_commands(found)
     where, listening = folders([p["pid"] for p in found]), ports([p["pid"] for p in found])
-    repos = _repos(conn)
+    repos, tasks = _repos(conn), _worktree_tasks(conn)
     groups: dict[str, dict] = {}
     for p in found:
         folder = where.get(p["pid"]) or ""
-        group = groups.setdefault(folder, {"folder": folder, "project": _project_of(folder, repos), "processes": []})
+        group = groups.setdefault(folder, {"folder": folder, "project": _project_of(folder, repos),
+                                           "task": _inside(folder, tasks), "processes": []})
         program, _, rest = p["command"].partition(" ")
         group["processes"].append({"pid": p["pid"], "command": f"{program.rsplit('/', 1)[-1]} {rest}".strip(), "cpu": p["cpu"], "memory": p["memory"],
                                    "seconds": p["seconds"], "ports": sorted(listening.get(p["pid"], []))})
@@ -362,8 +365,25 @@ def _repos(conn) -> list[tuple[str, str]]:
         "SELECT r.path, p.name FROM repos r JOIN projects p ON p.id = r.project_id ORDER BY length(r.path) DESC")]
 
 
+def _worktree_tasks(conn) -> list[tuple[str, dict]]:
+    """The working folders of runs, each with its task: a program someone
+    started there by hand belongs to that task, though no agent started it."""
+    if conn is None:
+        return []
+    return [(os.path.realpath(row["worktree"]), {"task_id": row["task_id"], "ref": f"{row['key']}-{row['number']}",
+                                                 "title": row["title"]})
+            for row in conn.execute(
+                "SELECT r.worktree, t.id AS task_id, t.title, t.number, p.key FROM runs r "
+                "JOIN tasks t ON t.id = r.task_id JOIN projects p ON p.id = t.project_id "
+                "WHERE r.worktree IS NOT NULL AND r.worktree != '' ORDER BY r.id DESC")]
+
+
+def _inside(folder: str, places: list[tuple[str, object]]):
+    return next((what for path, what in places if folder == path or folder.startswith(path + "/")), None)
+
+
 def _project_of(folder: str, repos: list[tuple[str, str]]) -> str | None:
-    return next((name for path, name in repos if folder == path or folder.startswith(path + "/")), None)
+    return _inside(folder, repos)
 
 
 def stop_own(pid: int | None = None, folder: str | None = None, everything: bool = False) -> int:

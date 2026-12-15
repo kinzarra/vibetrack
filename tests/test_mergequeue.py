@@ -906,3 +906,57 @@ def test_a_task_handed_to_a_person_never_wakes_an_agent_in_the_merge_queue(conn,
     assert git(repo, "rev-parse", "HEAD") == head and no_merge_head(repo)
     with pytest.raises(store.Invalid, match="assigned to Ann, a person"):
         mergequeue.return_to_agent(conn, row["id"])
+
+
+# ------------------------------------------------------------- owner's data
+
+
+def test_values_of_an_attachment_stop_the_merge_and_go_back_to_the_agent(conn, project, repo):
+    task, run = work(conn, project, "Load receipts", {"loader.py": "def load(): ...\n",
+                                                     "fixture.py": "DOC = '00ЦБ-000137'\n"})
+    store.add_attachment(conn, task, "receipts.csv", "doc;qty\n00ЦБ-000137;2\n".encode())
+    before = git(repo, "rev-parse", "HEAD")
+    mergequeue.enqueue(conn, task)
+    drain(conn, rounds=1)
+    row = item(conn, task)
+    assert row["status"] == "failed" and row["problem"] == "data"
+    assert "fixture.py:1" in row["reason"] and "00цб-000137" in row["reason"]
+    assert git(repo, "rev-parse", "HEAD") == before and not (repo / "fixture.py").exists()  # main untouched
+    back = conn.execute("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
+    assert back["id"] != run["id"] and back["purpose"] == "merge_return" and back["status"] == "queued"
+    assert "made-up values" in back["message"] and "fixture.py:1" in back["message"]
+
+
+def test_a_new_data_file_stops_the_merge(conn, project, repo):
+    task, _ = work(conn, project, "Export", {"export.xlsx": "not really a workbook\n"})
+    mergequeue.enqueue(conn, task)
+    drain(conn, rounds=1)
+    row = item(conn, task)
+    assert row["status"] == "failed" and "`export.xlsx` is a data file" in row["reason"]
+    assert not (repo / "export.xlsx").exists()
+
+
+def test_an_untracked_copy_of_the_agents_new_file_does_not_stop_the_merge(conn, project, repo):
+    """A file the owner's working copy holds untracked, byte for byte what the
+    merge adds (a leftover of an earlier merge): git would refuse to overwrite
+    it on every Retry. It is taken away and the merge goes through."""
+    task, _ = work(conn, project, "Banner", {"banner.ts": "export const X = 1;\n", "other.ts": "y\n"})
+    (repo / "banner.ts").write_text("export const X = 1;\n")
+    mergequeue.enqueue(conn, task)
+    drain(conn, rounds=1)
+    assert item(conn, task)["status"] == "merged"
+    assert (repo / "banner.ts").read_text() == "export const X = 1;\n"
+    assert git(repo, "status", "--porcelain").strip() == ""
+
+
+def test_an_untracked_file_that_differs_still_stops_the_merge_and_stays(conn, project, repo):
+    task, _ = work(conn, project, "Banner", {"banner.ts": "export const X = 1;\n", "same.ts": "s\n"})
+    (repo / "banner.ts").write_text("my own draft\n")
+    (repo / "same.ts").write_text("s\n")  # identical, but the move fails anyway: it is put back
+    before = git(repo, "rev-parse", "HEAD")
+    mergequeue.enqueue(conn, task)
+    drain(conn, rounds=1)
+    row = item(conn, task)
+    assert row["status"] == "failed" and "banner.ts" in row["detail"]
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert (repo / "banner.ts").read_text() == "my own draft\n" and (repo / "same.ts").read_text() == "s\n"

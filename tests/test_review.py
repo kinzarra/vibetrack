@@ -108,6 +108,11 @@ def in_review(conn, project, prompt="Write the word one", summary="Wrote one.", 
     return task_id, run_id
 
 
+def same_agent(conn, run_id, agent_id):
+    """The run was the agent's own: its session is continued only by that agent (store.resumable_session)."""
+    conn.execute("UPDATE runs SET agent_id = ? WHERE id = ?", (agent_id, run_id))
+
+
 def snapshot(conn):
     return [[tuple(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
             for table in ("projects", "repos", "tasks", "runs", "comments", "attachments", "agents")]
@@ -186,7 +191,7 @@ def test_the_owner_database_upgrades_with_every_row_and_reference(tmp_path):
     assert sorted(set(indexes) - set(later_indexes)) == old_tasks[2]
     assert [c[1] for c in columns[len(old_tasks[0]):]] == [
         "closed_at", "parent_id", "priority", "due_at", "number", "assignee_id", "is_epic", "reviewer_id", "blocked_reason", "repo_only",
-        "delivery"]
+        "delivery", "delivers"]
     assert sorted((k[0], k[2], k[4]) for k in later_keys) == [("actors", "id", "SET NULL"), ("actors", "id", "SET NULL"), ("tasks", "id", "SET NULL")]
     sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'tasks'").fetchone()[0]
     assert "'review'" in sql and "tasks_new" not in sql
@@ -466,8 +471,9 @@ def test_just_comment_keeps_review_and_runs_nothing(client, conn, project, token
 def test_back_to_in_progress_sends_the_comment_to_the_agent(client, conn, project, repo, home, token):
     save_session(home, repo)
     agent = store.create_agent(conn, "Backend")
-    task_id, _ = in_review(conn, project)
+    task_id, run_id = in_review(conn, project)
     store.set_task_agent(conn, task_id, agent)
+    same_agent(conn, run_id, agent)
     response = client.post(f"/tasks/{task_id}/comments", data={
         "_token": token, "body": "Now also <b>two</b>", "send": "agent"}, headers={"HX-Request": "true"})
     assert response.status_code == 200 and response.headers["HX-Redirect"] == f"/tasks/{task_id}"
@@ -714,8 +720,9 @@ def test_a_person_approves_and_the_task_is_done(conn, project):
 def test_a_person_requests_changes_and_an_agent_assignee_gets_the_text(conn, project, home, repo):
     save_session(home, repo)
     agent = store.create_agent(conn, "Backend")
-    task_id, _ = in_review(conn, project)
+    task_id, run_id = in_review(conn, project)
     store.set_task_agent(conn, task_id, agent)
+    same_agent(conn, run_id, agent)
     review_id = store.submit_review(conn, task_id, "request_changes", "Add a test")
     run = runs_of(conn, task_id)[-1]
     assert (run["status"], run["message"], run["agent_id"], run["resume_session"]) == ("queued", "Add a test", agent, SESSION)
@@ -789,8 +796,9 @@ def test_requesting_changes_inside_the_review_run_reaches_the_assignee_when_it_e
     save_session(home, repo)
     worker = store.create_agent(conn, "Worker")
     reviewer = store.create_agent(conn, "Reviewer")
-    task_id, _ = in_review(conn, project)
+    task_id, work_run = in_review(conn, project)
     store.set_task_agent(conn, task_id, worker)
+    same_agent(conn, work_run, worker)
     store.set_task_reviewer(conn, task_id, actor_of_agent(conn, reviewer))
     run_id, _ = start_review_run(conn, task_id)
     store.submit_review(conn, task_id, "request_changes", "Add a test", reviewer_id=actor_of_agent(conn, reviewer),

@@ -42,6 +42,11 @@ ENTITY_MAX = 12  # the longest entity `html.escape` writes is `&quot;`
 BOLD = re.compile(r"\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*")
 ITALIC = re.compile(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])")
 STASH = re.compile("\x00(\\d+)\x00")
+# A list item that starts with a file name written without backticks
+# (`- report.md (texts for the channel)`): the name, with an extension, up to
+# a space or punctuation. Only the start of a list item is read this way, so a
+# word with a dot in running text never turns into a link by accident.
+LEADING_FILE = re.compile(r"([\w@~./-]*\w\.[A-Za-z0-9]{1,10})(?=$|[\s,:;)])")
 
 
 def autolink(match: re.Match[str]) -> str:
@@ -93,6 +98,15 @@ def inline(text: str, files=None) -> str:
     text = BOLD.sub(r"<strong>\1</strong>", text)
     text = ITALIC.sub(r"<em>\1</em>", text)
     return STASH.sub(lambda m: kept[int(m.group(1))], text)
+
+
+def file_item(text: str, files=None) -> str:
+    """A list item whose first word names a file of the run gets that word
+    as a code span, so it becomes a link like a name in backticks."""
+    found = LEADING_FILE.match(text) if files else None
+    if found is None or not files(found.group(1)):
+        return text
+    return f"`{found.group(1)}`{text[found.end():]}"
 
 
 def cells(line: str) -> list[str]:
@@ -179,7 +193,7 @@ def render(text: str | None, files=None) -> Markup:
             if paragraph or (items and list_tag != tag):
                 flush()
             list_tag = tag
-            items.append(inline((bullet or numbered).group(1), files))
+            items.append(inline(file_item((bullet or numbered).group(1), files), files))
             continue
         if items and line.startswith((" ", "\t")):
             items[-1] += "<br>" + inline(line.strip(), files)  # a wrapped list item

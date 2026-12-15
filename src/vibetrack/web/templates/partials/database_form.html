@@ -1,5 +1,5 @@
 {# A database agents may read (servers.py): where its settings are (the project's .env, as usual, or here), where it
-   runs, for which projects. A pasted connection string is taken apart; its password is never kept or shown again. #}
+   runs, for which projects. A pasted connection string is taken apart; its password goes to the Keychain (keychain.py) and is never shown again. #}
 {% from "partials/project_picker.html" import project_picker %}
 {% from "partials/task_choice.html" import task_choice %}
 {% from "partials/connection_test.html" import connection_test %}
@@ -12,7 +12,7 @@
     <label for="db-dsn">Paste the connection string <span>(optional)</span></label>
     <input id="db-dsn" class="mono" name="dsn" type="text" maxlength="1000" data-parse="dsn" autocomplete="off"
            placeholder="postgresql+asyncpg://user:password@127.0.0.1:5432/shop" spellcheck="false" autocapitalize="off" aria-describedby="db-dsn-hint">
-    <p class="hint" id="db-dsn-hint" data-parse-status>The kind, host, port, name and user go into the fields below. A password in it is used only to check the connection: it is never kept.</p>
+    <p class="hint" id="db-dsn-hint" data-parse-status>The kind, host, port, name and user go into the fields below. A password in it is kept in the Keychain of this Mac, like one typed below.</p>
   </div>
   <div class="server-row">
     <div class="merge-field">
@@ -58,6 +58,11 @@
     </div>
   </div>
   <p class="hint server-row-hint" id="db-user-hint">A user that can only read keeps "SELECT only" true whatever an agent does.</p>
+  <div class="merge-field">
+    <label for="db-password">Password <span>(optional)</span></label>
+    <input id="db-password" class="mono" name="password" type="password" maxlength="500" value="" autocomplete="new-password" aria-describedby="db-password-hint">
+    <p class="hint" id="db-password-hint">{% if g.get("keychain") %}A password is kept already; type one only to replace it. {% endif %}Kept in the Keychain of this Mac, never in a file of VibeTrack. Runs of the chosen projects get it in their environment, and the check then uses these fields, not the project's <code>.env</code>.</p>
+  </div>
   <div class="only-here merge-field">
     <label for="db-secret">Where the password is</label>
     <input id="db-secret" class="mono" name="secret" type="text" maxlength="200" value="{{ g.get('secret', '') }}" spellcheck="false"

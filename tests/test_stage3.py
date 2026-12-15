@@ -411,3 +411,11 @@ def test_new_tasks_run_in_auto_mode_and_locked_runs_in_dont_ask(conn, tmp_path):
 
     with pytest.raises(store.Invalid):
         store.update_task(conn, task_id, permission_mode="bypassPermissions")
+
+
+def test_the_note_tells_an_agent_to_leave_a_server_up_when_asked():
+    """Asked for a local server to look at the result, an agent answered with
+    steps to start it by hand: an unattended session, it reasoned, must leave
+    nothing running."""
+    note = runner.SYSTEM_NOTE
+    assert "leave it up" in note and "nohup" in note and "Processes page" in note

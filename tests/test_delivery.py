@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from vibetrack import connections, db, delivery, mcp_server, mergequeue, prhost, repolock, runner, store
+from vibetrack import connections, db, delivery, mcp_server, mergequeue, prhost, repolock, runner, store, worktree
 
 FAKE_CLAUDE = Path(__file__).parent / "fake_claude.py"
 IDENT = ("-c", "user.name=T", "-c", "user.email=t@example.com")
@@ -657,6 +657,24 @@ def test_fresh_base_from_origin_and_offline_fallback(conn, env, origin, repo, st
     assert run["base_commit"] == git(repo, "rev-parse", "main")
 
 
+def test_a_stale_origin_head_is_not_the_base(conn, env, origin, repo, stub):
+    """`origin/HEAD` set once to a branch the host has since deleted: the run
+    starts from the host's real default branch and the pull request targets it
+    (the host refused "target_branch does not exist")."""
+    project = pr_project(conn, repo)
+    git(repo, "push", "--quiet", "origin", "main:feature/gone")
+    git(repo, "fetch", "--quiet", "origin")
+    git(repo, "remote", "set-head", "origin", "feature/gone")
+    git(repo, "push", "--quiet", "origin", "--delete", "feature/gone")
+    assert delivery.local_default(repo) == "feature/gone"
+    task, run_id = run_task(conn, project)
+    run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    assert run["base_commit"] == git(origin, "rev-parse", "main")
+    tick(conn)
+    assert row_of(conn, task)["state"] == "open"
+    assert stub.pulls[1]["base"] == "main"
+
+
 def test_project_delivery_setting_is_validated(conn, repo):
     project = store.create_project(conn, "Site", "SITE", [str(repo)])
     assert store.get_project(conn, project)["delivery"] == "local"
@@ -801,6 +819,14 @@ def test_which_way_a_task_goes(conn, env, origin, repo):
     coder = store.create_agent(conn, "Dev", role="Backend engineer")
     assert delivery.way(conn, store.get_task(conn, store.create_task(conn, project, "Code", "x", agent_id=coder)))[
         "way"] == "pr"
+    # an epic a Product Owner plans is code once an engineer has a subtask of it
+    owner = store.create_agent(conn, "PO", role="Product Owner")
+    epic = store.create_task(conn, project, "Epic", "x", agent_id=owner)
+    notes = store.create_task(conn, project, "Notes", "x", parent_id=epic, agent_id=seo)
+    assert delivery.way(conn, store.get_task(conn, notes))["way"] == "local"  # reports only so far
+    part = store.create_task(conn, project, "Backend part", "x", parent_id=epic, agent_id=coder)
+    for one in (epic, notes, part):
+        assert delivery.way(conn, store.get_task(conn, one))["way"] == "pr"
     nightly = store.create_task(conn, project, "Nightly", "x", schedule="daily 09:00")
     assert delivery.way(conn, store.get_task(conn, nightly)) == {
         "way": "none", "unit_id": None, "text": "no pull request: recurring task"}
@@ -1215,3 +1241,340 @@ def test_an_unreachable_repository_does_not_end_an_epic(conn, env, repo, stub):
     delivery.retry(conn, row["id"])
     tick(conn)
     assert row_of(conn, epic)["state"] == "open" and len(stub.pulls) == 1
+
+
+# ------------------------------------------------------------- owner's data
+
+
+def xlsx(values: list[str]) -> bytes:
+    """A minimal workbook whose shared strings are `values`."""
+    import io
+    import zipfile
+    strings = "".join(f"<si><t>{v}</t></si>" for v in values)
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as book:
+        book.writestr("xl/workbook.xml", "<workbook/>")
+        book.writestr("xl/sharedStrings.xml",
+                      f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{strings}</sst>')
+    return out.getvalue()
+
+
+def test_values_of_an_attachment_are_not_pushed_and_the_agent_takes_them_out(conn, repo, stub):
+    project = pr_project(conn, repo)
+    task = store.create_task(conn, project, "Load receipts", "WRITE the loader, LEAK 00ЦБ-000137 into a test")
+    store.add_attachment(conn, task, "receipts.xlsx", xlsx(["00ЦБ-000137", "Платье", "6000.0", "2026-04-23"]))
+    store.set_status(conn, task, "in_progress")
+    assert runner.execute(db.queue_run(conn, task, "manual"), threading.Event(), runner.Registry()) == "ok"
+    tick(conn)
+    row = row_of(conn, task)
+    assert row["state"] == "failed" and row["number"] is None and not stub.pulls  # nothing reached origin
+    assert "fixture.py:1" in row["error"] and "00цб-000137" in row["error"]
+    assert row["fixes"] == 1
+    fix = conn.execute("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
+    assert fix["status"] == "queued" and fix["purpose"] == delivery.PURPOSE
+    assert "made-up values" in fix["message"]
+    run_queued(conn)  # the agent removes the file
+    tick(conn)
+    row = row_of(conn, task)
+    assert row["state"] == "open" and row["number"] == 1
+    assert "fixture.py" not in git(repo, "ls-tree", "-r", "--name-only", row["pushed_sha"])
+
+
+def test_a_new_data_file_is_not_pushed(conn, repo, stub):
+    project = pr_project(conn, repo)
+    task, _ = run_task(conn, project, prompt="WRITE DATAFILE")
+    tick(conn)
+    row = row_of(conn, task)
+    assert row["state"] == "failed" and not stub.pulls and "`export.csv` is a data file" in row["error"]
+
+
+def test_the_attached_file_itself_is_found(env, repo, monkeypatch):
+    from vibetrack import attachments, datacheck
+    data = env / "prices.bin"
+    data.write_bytes(b"\x00\x01binary")
+    (repo / "copy.bin").write_bytes(data.read_bytes())
+    git(repo, "checkout", "--quiet", "-b", "vibetrack/X-1-run-1")
+    commit_all(repo, "copy")
+    row = {"sha256": "x", "name": "prices.bin", "stored": "prices.bin", "task_id": 1}
+    monkeypatch.setattr(attachments, "file_path", lambda r: data)
+    found = datacheck.scan(repo, "main", "HEAD", [row])
+    assert found == ["`copy.bin` is the attached file «prices.bin»."]
+
+
+def test_tokens_keep_identifiers_and_skip_numbers_and_dates():
+    from vibetrack import datacheck
+    got = datacheck.tokens("art 010285, card 000019420, doc 00ЦБ-000137 price 6000.0 on 2026-04-23 year 2026 TELA")
+    assert got == {"010285", "000019420", "00цб-000137"}
+
+
+def test_added_lines_read_non_ascii_paths_and_lines_that_look_like_headers(repo):
+    from vibetrack import datacheck
+    git(repo, "checkout", "--quiet", "-b", "vibetrack/X-1-run-2")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "отчёт.md").write_text("intro\n++ ART-010285\nend\n")
+    (repo / "z.py").write_text("x = 'CARD-000019420'\n")
+    commit_all(repo, "data")
+    got = datacheck.added_lines(repo, "main", "HEAD")
+    assert ("docs/отчёт.md", 2, "++ ART-010285") in got
+    assert ("docs/отчёт.md", 3, "end") in got  # the `+++ ...` line did not end the file
+    assert ("z.py", 1, "x = 'CARD-000019420'") in got
+
+
+def test_a_diff_git_cannot_give_stops_the_check(repo):
+    from vibetrack import datacheck
+    with pytest.raises(datacheck.Unreadable):
+        datacheck.scan(repo, "main", "no-such-branch", [])
+
+
+# ------------------------------------------------------- merge request tasks
+
+
+def test_an_epic_s_branch_goes_in_a_merge_request_task_whose_status_follows_it(conn, env, origin, stub):
+    from vibetrack import plans, repomrs
+
+    repo = make_repo(env, origin, url="https://gitlab.com/acme/site.git")
+    project = store.create_project(conn, "Site", "SITE", [str(repo)])  # merged locally, as the project says
+    connections.save("gitlab.com", "gitlab", TOKEN)
+    epic = store.create_task(conn, project, "Big feature", "do it")
+    plans.set_epic(conn, epic, True)
+    store.set_status(conn, epic, "in_progress")
+    sub = store.create_task(conn, project, "Part", "part", parent_id=epic)
+    branch = f"vibetrack/{store.ref_of(conn, sub)}-run-9-backend"  # an agent's own branch, not merged
+    git(repo, "checkout", "--quiet", "-b", branch)
+    (repo / "agent.txt").write_text("work\n")
+    commit_all(repo, "work")
+    git(repo, "checkout", "--quiet", "main")
+    store.set_status(conn, sub, "done")
+
+    assert plans.settle_epics(conn) == []  # the epic waits for its merge request
+    [mr] = repomrs.tasks_of(conn, epic)
+    assert mr["delivers"] == branch and mr["status"] == "in_progress" and mr["repo_id"] is not None
+    assert "merge request" in notes(conn, epic) and store.ref_of(conn, mr["id"]) in notes(conn, epic)
+    assert plans.settle_epics(conn) == [] and len(repomrs.tasks_of(conn, epic)) == 1  # not opened twice
+
+    tick(conn)  # pushed and opened
+    assert stub.pulls[1]["head"] == branch and stub.sha(branch) == git(repo, "rev-parse", branch)
+    assert "Big feature" in stub.pulls[1]["title"] and "Opened merge request #1" in notes(conn, mr["id"])
+    shown = delivery.for_task(conn, mr["id"])
+    assert shown["number"] == 1 and shown["unit_task_id"] == mr["id"]  # its own, not the epic's
+    assert delivery.way(conn, store.get_task(conn, mr["id"]))["text"].startswith("merge request: carries")
+    stub.pipeline = {"id": 5, "status": "running"}
+    tick(conn)
+    assert store.get_task(conn, mr["id"])["status"] == "in_progress"
+    stub.pipeline = {"id": 5, "status": "success"}
+    tick(conn)
+    assert store.get_task(conn, mr["id"])["status"] == "review"  # waits for your merge
+
+    conn.execute("UPDATE pull_requests SET fixes = ? WHERE task_id = ?", (delivery.MAX_FIXES, mr["id"]))
+    stub.pipeline = {"id": 6, "status": "failed"}
+    stub.failed_jobs = [{"id": 31, "name": "pytest", "allow_failure": False}]
+    tick(conn)
+    blocked = store.get_task(conn, mr["id"])
+    assert blocked["status"] == "blocked" and "fail" in blocked["blocked_reason"]
+
+    stub.pipeline = {"id": 7, "status": "success"}
+    squash_merge(env, origin, stub, 1)
+    stub.pulls[1]["state"] = "merged"
+    tick(conn)
+    assert store.get_task(conn, mr["id"])["status"] == "done"
+    assert plans.settle_epics(conn) == [epic]
+    report = conn.execute("SELECT body FROM comments WHERE task_id = ? ORDER BY id DESC LIMIT 1", (epic,)).fetchone()[0]
+    assert "[acme/site!1](https://gitlab.com/acme/site/-/merge_requests/1)" in report
+    assert "Not merged" not in report
+
+
+def test_a_folder_inside_the_repository_gets_no_merge_request_task_of_its_own(conn, env, origin, stub):
+    """A monorepo with `frontend` registered apart: one branch, one merge request task."""
+    from vibetrack import plans, repomrs
+
+    repo = make_repo(env, origin, url="https://gitlab.com/acme/site.git")
+    (repo / "frontend").mkdir()
+    (repo / "frontend" / "app.js").write_text("1\n")
+    commit_all(repo, "frontend")
+    git(repo, "push", "--quiet", "origin", "main")
+    project = store.create_project(conn, "Site", "SITE", [str(repo), str(repo / "frontend")])
+    connections.save("gitlab.com", "gitlab", TOKEN)
+    epic = store.create_task(conn, project, "Big feature", "do it")
+    plans.set_epic(conn, epic, True)
+    store.set_status(conn, epic, "in_progress")
+    sub = store.create_task(conn, project, "Part", "part", parent_id=epic)
+    branch = f"vibetrack/{store.ref_of(conn, sub)}-run-9"
+    git(repo, "checkout", "--quiet", "-b", branch)
+    (repo / "frontend" / "app.js").write_text("2\n")
+    commit_all(repo, "work")
+    git(repo, "checkout", "--quiet", "main")
+    store.set_status(conn, sub, "done")
+    assert [item["branch"] for item in plans.unmerged(conn, epic)] == [branch]
+    plans.settle_epics(conn)
+    assert len(repomrs.tasks_of(conn, epic)) == 1
+
+
+def test_a_failing_merge_request_goes_to_the_agent_on_the_carried_branch(conn, env, origin, stub):
+    from vibetrack import plans, repomrs
+
+    repo = make_repo(env, origin, url="https://gitlab.com/acme/site.git")
+    project = store.create_project(conn, "Site", "SITE", [str(repo)])
+    connections.save("gitlab.com", "gitlab", TOKEN)
+    epic = store.create_task(conn, project, "Big feature", "do it")
+    plans.set_epic(conn, epic, True)
+    store.set_status(conn, epic, "in_progress")
+    sub = store.create_task(conn, project, "Part", "part", parent_id=epic)
+    branch = f"vibetrack/{store.ref_of(conn, sub)}-run-9"
+    git(repo, "checkout", "--quiet", "-b", branch)
+    (repo / "agent.txt").write_text("work\n")
+    commit_all(repo, "work")
+    git(repo, "checkout", "--quiet", "main")
+    store.set_status(conn, sub, "done")
+    plans.settle_epics(conn)
+    [mr] = repomrs.tasks_of(conn, epic)
+    tick(conn)
+    before = stub.sha(branch)
+    stub.pipeline = {"id": 6, "status": "failed"}
+    stub.failed_jobs = [{"id": 31, "name": "pytest", "allow_failure": False}]
+    tick(conn)
+    run = conn.execute("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (mr["id"],)).fetchone()
+    assert run["purpose"] == delivery.PURPOSE and "`pytest`" in run["message"]
+    assert store.get_task(conn, mr["id"])["status"] == "in_progress"
+    run_queued(conn)  # the stand-in agent stops at the word FAIL in the log: the fix is made by hand below
+    run = conn.execute("SELECT * FROM runs WHERE id = ?", (run["id"],)).fetchone()
+    root = Path(run["worktree"])
+    assert root.name == f"mr-{mr['id']}" and git(root, "rev-parse", "--abbrev-ref", "HEAD") == branch
+    assert git(repo, "branch", "--list", "vibetrack/*").count("vibetrack/") == 1  # no branch of its own
+    (root / "agent.txt").write_text("fixed\n")
+    commit_all(root, "fix")
+    conn.execute("UPDATE runs SET status = 'ok', outcome = 'done' WHERE id = ?", (run["id"],))
+    store.set_status(conn, mr["id"], "review")
+    assert delivery.after_run(conn, run["id"]) is not None
+    tick(conn)  # the fix is pushed to the same merge request
+    assert stub.sha(branch) != before and stub.sha(branch) == git(root, "rev-parse", "HEAD") and len(stub.pulls) == 1
+
+
+def test_a_merge_request_task_is_not_reviewed_by_an_agent_and_closes_only_when_merged(conn, env, origin, stub):
+    """With an agent reviewer, a merge request task in Review got a review run,
+    which moved it to In progress, which refused the verdict, which put it back
+    in Review and queued another review: for ever. A run on it of an agent that
+    closes tasks without review left it Done with the merge request open."""
+    from vibetrack import actors, plans, repomrs
+
+    repo = make_repo(env, origin, url="https://gitlab.com/acme/site.git")
+    project = store.create_project(conn, "Site", "SITE", [str(repo)])
+    connections.save("gitlab.com", "gitlab", TOKEN)
+    reviewer = store.create_agent(conn, "Reviewer", "reviews code")
+    store.set_project_reviewer(conn, project, actors.of_agent(conn, reviewer))
+    epic = store.create_task(conn, project, "Big feature", "do it")
+    plans.set_epic(conn, epic, True)
+    store.set_status(conn, epic, "in_progress")
+    sub = store.create_task(conn, project, "Part", "part", parent_id=epic)
+    branch = f"vibetrack/{store.ref_of(conn, sub)}-run-9"
+    git(repo, "checkout", "--quiet", "-b", branch)
+    (repo / "agent.txt").write_text("work\n")
+    commit_all(repo, "work")
+    git(repo, "checkout", "--quiet", "main")
+    store.set_status(conn, sub, "done")
+    plans.settle_epics(conn)
+    [mr] = repomrs.tasks_of(conn, epic)
+    tick(conn)
+    stub.pipeline = {"id": 5, "status": "success"}
+    tick(conn)
+    tick(conn)
+    assert store.get_task(conn, mr["id"])["status"] == "review"
+    assert conn.execute("SELECT COUNT(*) FROM runs WHERE task_id = ?", (mr["id"],)).fetchone()[0] == 0
+
+    closer = store.create_agent(conn, "Closer", "fixes", skip_review=True)
+    store.set_project_reviewer(conn, project, None)
+    conn.execute("UPDATE tasks SET assignee_id = ? WHERE id = ?", (actors.of_agent(conn, closer), mr["id"]))
+    store.set_status(conn, mr["id"], "in_progress")
+    run_id = db.queue_run(conn, mr["id"], "manual", agent_id=closer)
+    runner.execute(run_id, threading.Event(), runner.Registry())
+    assert store.get_task(conn, mr["id"])["status"] == "review"  # not Done: the merge request is still open
+    stub.pulls[1]["state"] = "merged"
+    squash_merge(env, origin, stub, 1)
+    tick(conn)
+    assert store.get_task(conn, mr["id"])["status"] == "done"
+
+
+def test_a_branch_merged_on_the_host_already_gets_no_merge_request(conn, env, origin, stub):
+    from vibetrack import plans, repomrs
+
+    repo = make_repo(env, origin, url="https://gitlab.com/acme/site.git")
+    project = store.create_project(conn, "Site", "SITE", [str(repo)])
+    connections.save("gitlab.com", "gitlab", TOKEN)
+    epic = store.create_task(conn, project, "Big feature", "do it")
+    plans.set_epic(conn, epic, True)
+    store.set_status(conn, epic, "in_progress")
+    sub = store.create_task(conn, project, "Part", "part", parent_id=epic)
+    branch = f"vibetrack/{store.ref_of(conn, sub)}-run-9"
+    git(repo, "checkout", "--quiet", "-b", branch)
+    (repo / "agent.txt").write_text("work\n")
+    commit_all(repo, "work")
+    git(repo, "checkout", "--quiet", "main")
+    store.set_status(conn, sub, "done")
+    # the owner merged it on the host by hand; the local main was not pulled
+    git(repo, "push", "--quiet", "origin", f"{branch}:main")
+    assert plans.settle_epics(conn) == [epic] and repomrs.tasks_of(conn, epic) == []  # nothing left to open
+    # a task made before the merge opens nothing either: it is done
+    store.set_status(conn, epic, "in_progress")
+    with db.tx(conn):
+        task = store.create_task(conn, project, "MR", "x", parent_id=epic, status="in_progress")
+        conn.execute("UPDATE tasks SET delivers = ? WHERE id = ?", (branch, task))
+        conn.execute("INSERT INTO pull_requests (task_id, state, push_wanted, head_branch, created_at, updated_at) "
+                     "VALUES (?, 'opening', 1, ?, 0, 0)", (task, branch))
+    tick(conn)
+    assert stub.pulls == {} and row_of(conn, task)["state"] == "merged"
+    assert store.get_task(conn, task)["status"] == "done"
+
+
+# ------------------------------------------------- the project's other repositories
+
+
+def two_repo_project(conn, env, origin, repo):
+    """A `pr` project of `repo` and `front`, a second clone pushing to the same host repository."""
+    front = env / "front"
+    subprocess.run(["git", "clone", "--quiet", str(origin), str(front)], check=True)
+    url = "https://github.com/acme/site.git"
+    git(front, "remote", "set-url", "origin", url)
+    git(front, "config", f"url.{origin}.insteadOf", url)
+    project = pr_project(conn, repo)
+    conn.execute("INSERT INTO repos (project_id, path, label) VALUES (?, ?, 'front')", (project, str(front)))
+    return project, front
+
+
+def test_a_change_in_another_repository_goes_in_a_merge_request_of_its_own(conn, env, origin, repo, stub):
+    project, front = two_repo_project(conn, env, origin, repo)
+    task, run_id = run_task(conn, project, prompt="WRITE OTHERREPOS")
+    run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    side = json.loads(run["side_worktrees"])[0]
+    # the agent worked in a worktree of `front`, never in the user's folder
+    assert not (front / "side.txt").exists() and git(front, "status", "--porcelain") == ""
+    assert side["branch"] == run["branch"] + "-front" and side["root"] == run["worktree"] + "-front"
+    assert git(front, "show", f"{side['branch']}:side.txt").startswith(side["root"])
+    # its change is a merge request task under the task, beside the task's own pull request
+    mr = conn.execute("SELECT * FROM tasks WHERE parent_id = ?", (task,)).fetchone()
+    assert mr["delivers"] == side["branch"] and mr["title"] == "MR front: Add a page"
+    assert store.get_task(conn, task)["status"] == "review"
+    assert f"carried by {store.ref_of(conn, mr['id'])}" in notes(conn, task)
+    tick(conn)
+    assert {p["head"] for p in stub.pulls.values()} == {run["branch"], side["branch"]}
+    assert row_of(conn, mr["id"])["state"] == "open"
+    # another run of the task on the same branches pushes to the same merge request
+    store.send_to_agent(conn, task, "OTHERREPOS once more")
+    assert run_queued(conn)
+    assert conn.execute("SELECT count(*) FROM tasks WHERE parent_id = ?", (task,)).fetchone()[0] == 1
+    assert row_of(conn, mr["id"])["push_wanted"] == 1
+
+
+def test_a_task_whose_only_change_is_in_another_repository_waits_in_review(conn, env, origin, repo, stub):
+    project, front = two_repo_project(conn, env, origin, repo)
+    task, run_id = run_task(conn, project, prompt="OTHERREPOS VERDICT")
+    assert row_of(conn, task) is None  # nothing of its own to push
+    mr = conn.execute("SELECT * FROM tasks WHERE parent_id = ?", (task,)).fetchone()
+    assert mr is not None and store.get_task(conn, task)["status"] == "review"  # not Done: not shipped
+
+
+def test_an_untouched_other_repository_leaves_no_worktree_or_branch(conn, env, origin, repo, stub):
+    project, front = two_repo_project(conn, env, origin, repo)
+    task, run_id = run_task(conn, project)
+    run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    assert run["side_worktrees"] is None and not Path(run["worktree"] + "-front").exists()
+    assert not worktree.branch_exists(front, run["branch"] + "-front")
+    assert conn.execute("SELECT count(*) FROM tasks WHERE parent_id = ?", (task,)).fetchone()[0] == 0

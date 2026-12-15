@@ -123,9 +123,12 @@ def test_a_repository_of_its_own_inside_the_first_one_is_used_where_it_is(conn, 
     project = store.create_project(conn, "Mono", "MONO", [str(mono), str(mono / "backend"), str(nested)])
     seen = run(conn, env, store.create_task(conn, project, "t", "do it"))
     root = Path(seen["run"]["worktree"])
-    # the worktree has no checkout of it (a submodule is not initialised there): the real folder is used
-    assert seen["dirs"] == [str(root / "backend"), str(nested)]
-    assert json.loads(seen["run"]["repo_keys"]) == {"isolated": [str(mono)], "exclusive": [str(nested)]}
+    # the worktree has no checkout of it (a submodule is not initialised there): it gets a worktree of its own
+    side = Path(f"{root}-lib")
+    assert seen["dirs"] == [str(root / "backend"), str(side)]
+    assert not side.exists()  # the run changed nothing there: it went, with its branch
+    assert f"Edit(/{nested}/**)" in seen["deny"]  # the user's own folder is not changed
+    assert json.loads(seen["run"]["repo_keys"]) == {"isolated": [str(mono), str(nested)], "exclusive": []}
     assert repolock.same_repository(mono / "backend", mono) and not repolock.same_repository(nested, mono)
 
 

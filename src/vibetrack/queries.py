@@ -185,6 +185,18 @@ def last_agent_comment(conn, task_id: int):
     ).fetchone()
 
 
+def epic_report(conn, task_id: int):
+    """The final report of an epic whose subtasks are all closed: the newest
+    comment VibeTrack itself wrote on it (plans.settle_epics), or None."""
+    return conn.execute(
+        "SELECT c.* FROM comments c JOIN actors a ON a.id = c.actor_id JOIN tasks t ON t.id = c.task_id "
+        "WHERE c.task_id = ? AND a.kind = 'system' AND t.is_epic = 1 "
+        "AND EXISTS (SELECT 1 FROM tasks s WHERE s.parent_id = t.id) "
+        "AND NOT EXISTS (SELECT 1 FROM tasks s WHERE s.parent_id = t.id AND s.status NOT IN ('done', 'canceled')) "
+        "ORDER BY c.id DESC LIMIT 1", (task_id,)
+    ).fetchone()
+
+
 # ------------------------------------------------------------------ the board
 
 

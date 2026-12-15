@@ -172,23 +172,34 @@ def tunnel(name: str, item: dict, found_folders, host: str, port: int):
 
 def settings(item: dict, found_folders, password: str | None = None) -> dict:
     """Host, port, name, user and password of a database: what the form or
-    the saved item says, completed from the projects' env files."""
+    the saved item says, completed from the projects' env files.
+
+    A given password (typed, pasted or kept in the Keychain) goes with the
+    saved host, name and user: the env files are not read then, since a
+    project's `.env` usually points to a local copy of the database. Without
+    one, only the variables the database names are read (no other variable
+    that happens to hold some connection string), and one that names another
+    host or database than the saved one is refused instead of followed."""
     host, port = servers.split_host(item.get("host") or "", item.get("port"))
     out = {"kind": item.get("kind"), "host": host, "port": port, "database": item.get("database") or "",
            "user": item.get("user") or "", "password": password}
     files = connstrings.env_files(found_folders)
-    if item.get("source") == "env":
+    if item.get("source") == "env" and password is None:
         names = (item.get("env") or servers.DB_ENV_DEFAULT).split(", ")
-        values = connstrings.read_env(files, [*names, *connstrings.DSN_VARS])
-        dsn = next((values[n] for n in [*names, *connstrings.DSN_VARS] if values.get(n, "").count("://")), "")
+        values = connstrings.read_env(files, names)
+        dsn = next((values[n] for n in names if values.get(n, "").count("://")), "")
         if not dsn:
             where = "no .env in the folders of the chosen projects" if not files else \
                 f"no {names[0]} in the projects' env files"
-            raise store.Invalid(where, "env")
+            raise store.Invalid(f"{where}: type the password in the form to keep it in the Keychain", "env")
         parsed = connstrings.parse_dsn(dsn)
-        # what the env file says wins: it is what the project itself uses
+        for field in ("host", "database"):
+            if out[field] and parsed[field] and parsed[field] != out[field]:
+                raise store.Invalid(f"{names[0]} in the projects' env files is for {field} {parsed[field]}, not "
+                                    f"{out[field]}: type the password in the form to keep it in the Keychain",
+                                    "env")
         out.update({k: parsed[k] or out[k] for k in ("host", "port", "database", "user")})
-        out["password"] = parsed["password"] if parsed["password"] is not None else out["password"]
+        out["password"] = parsed["password"]
         out["kind"] = out["kind"] or parsed["kind"]
     elif out["password"] is None and item.get("secret"):
         file, var = connstrings.secret_hint(item["secret"])
@@ -200,6 +211,13 @@ def settings(item: dict, found_folders, password: str | None = None) -> dict:
     return out
 
 
+def target(found: dict) -> str:
+    """Where a check went, for the page: `user@host:port/database`."""
+    user = f"{found['user']}@" if found.get("user") else ""
+    name = f"/{found['database']}" if found.get("database") else ""
+    return f"{user}{found['host']}:{found['port']}{name}"
+
+
 def database(item: dict, found_folders=(), servers_by_name=None, password: str | None = None) -> dict:
     """{"ok", "error", "note"}: whether the database lets its user in, or at
     least whether its port answers when this Mac has no client for it."""
@@ -208,12 +226,12 @@ def database(item: dict, found_folders=(), servers_by_name=None, password: str |
         if not found["port"]:
             return {"ok": False, "error": "give the port to check it", "note": None}
         host_server = (servers_by_name or {}).get(item.get("server") or "")
+        where = target(found)
         if item.get("server") and host_server is not None:
             with tunnel(item["server"], host_server, found_folders, found["host"], found["port"]) as local:
                 result = login({**found, "host": "127.0.0.1", "port": local})
-            return {**result, "note": f"through a tunnel to {item['server']}" + (
-                f"; {result['note']}" if result.get("note") else "")}
-        return login(found)
+            return {**result, "target": f"{where} through {item['server']}", "note": result.get("note")}
+        return {**login(found), "target": where}
     except store.Invalid as exc:
         return {"ok": False, "error": str(exc), "note": None}
 

@@ -18,7 +18,7 @@ import pkgutil
 import secrets
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
@@ -46,6 +46,8 @@ CSP = (
     "'sha256-OUoShR0c3lqWNHEaHdorwfYnp/0EJHI/7QhTEUtan9w='; "
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
+# A PDF of a run, framed by its file page only: nothing it holds may run or load.
+PDF_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'"
 SECURITY_HEADERS = {
     "Content-Security-Policy": CSP,
     "X-Content-Type-Options": "nosniff",
@@ -111,6 +113,11 @@ def preload_code() -> list[str]:
         except Exception:  # noqa: BLE001 - a module that needs an optional extra
             missing.append(found.name)
     return missing
+
+
+def content_disposition(name: str) -> str:
+    """An attachment named `name`, any characters in it (RFC 6266)."""
+    return f"attachment; filename*=utf-8''{quote(name, safe='')}"
 
 
 def static_response(request: Request, name: str) -> Response:
@@ -255,6 +262,10 @@ def create_app(port: int | None = None, registry=None) -> FastAPI:
             policy += "; frame-src https://www.youtube-nocookie.com"
         if getattr(request.state, "about_avatar", False):
             policy = policy.replace("img-src 'self' blob:", "img-src 'self' blob: https://github.com https://avatars.githubusercontent.com")
+        if getattr(request.state, "pdf", False):
+            policy = PDF_CSP
+        elif getattr(request.state, "pdf_page", False):
+            policy += "; frame-src 'self'"
         response.headers["Content-Security-Policy"] = policy
         return response
 
@@ -912,12 +923,13 @@ def pages_router():
         except runfiles.NotThere as exc:
             problem = str(exc)
         nav = "recurring" if detail["task"]["kind"] == "recurring" else "tasks"
+        request.state.pdf_page = found is not None and found.kind == "pdf"
         return page(request, conn, "run_file.html", status=200 if found else 404, nav=nav, r=detail,
                     f=found, problem=problem, path=path, source=view == "source",
                     files=runfiles.linker(conn, detail["task"]["id"]))
 
     @router.get("/runs/{run_id}/raw/{path:path}")
-    def run_file_raw(run_id: int, path: str, conn=Depends(get_conn)):
+    def run_file_raw(request: Request, run_id: int, path: str, conn=Depends(get_conn)):
         """The bytes of a picture, a video or a sound of the run, for the page
         above. Nothing else is sent as it is: an HTML or SVG file written by
         an agent can never run in the dashboard's origin."""
@@ -928,9 +940,28 @@ def pages_router():
             local, data, mime = runfiles.raw(conn, run, path)
         except runfiles.NotThere:
             raise not_found() from None
+        if mime == "application/pdf":
+            # The browser's PDF viewer shows it in the file's page; the
+            # document gets no script and no other origin's frame.
+            request.state.pdf = True
         if local is not None:
             return FileResponse(local, media_type=mime)
         return Response(data, media_type=mime)
+
+    @router.get("/runs/{run_id}/download/{path:path}")
+    def run_file_download(run_id: int, path: str, conn=Depends(get_conn)):
+        """Any file of the run, to save: sent as an attachment, never shown."""
+        run = queries.run_view(conn, run_id)
+        if run is None:
+            raise not_found()
+        try:
+            local, data, name = runfiles.download(conn, run, path)
+        except runfiles.NotThere:
+            raise not_found() from None
+        if local is not None:
+            return FileResponse(local, media_type="application/octet-stream", filename=name)
+        return Response(data, media_type="application/octet-stream",
+                        headers={"Content-Disposition": content_disposition(name)})
 
     @router.get("/partials/claude-banner")
     def claude_banner(request: Request, next: str = "/", conn=Depends(get_conn)):

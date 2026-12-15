@@ -1888,3 +1888,26 @@ def test_a_project_page_sets_the_time_limit_of_a_run(client, conn, data, token):
     assert refused.status_code == 422 and "between 1 and 240 minutes" in refused.text
     # a new task made from the form with the field left blank takes the project's limit
     assert 'placeholder="Project limit"' in client.get("/tasks/new?kind=once").text
+
+
+def test_a_finished_epic_shows_its_final_report_at_the_top(client, conn, repo):
+    from vibetrack import actors, plans
+
+    project = plain_project(conn, "Site", "SITE", [str(repo)])
+    epic = store.create_task(conn, project, "Big feature", "do it")
+    plans.set_epic(conn, epic, True)
+    store.set_status(conn, epic, "in_progress")
+    run_id = db.queue_run(conn, epic, "manual")
+    conn.execute("UPDATE runs SET status = 'ok', outcome = 'done', summary = 'Plan ready: 2 subtasks.', "
+                 "started_at = ?, finished_at = ? WHERE id = ?", (db.now() - 60, db.now() - 30, run_id))
+    sub = store.create_task(conn, project, "Part", "part", parent_id=epic)
+    store.set_status(conn, sub, "done")
+    assert plans.settle_epics(conn) == [epic]
+    with db.tx(conn):
+        store.add_comment(conn, epic, "**Merge requests:** [backend!7](https://gitlab.example/mr/7)",
+                          actors.system_id(conn))
+    page = client.get(f"/tasks/{epic}").text
+    panel = page[page.index('id="review"'):page.index("</section>", page.index('id="review"'))]
+    assert "final report" in panel
+    assert 'href="https://gitlab.example/mr/7"' in panel
+    assert "Plan ready" not in panel

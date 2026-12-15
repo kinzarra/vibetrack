@@ -105,13 +105,14 @@
           {%- if d.database %} · <code>{{ d.database }}</code>{% endif %}{% if d.user %} · user <code>{{ d.user }}</code>{% endif %}</span>
       </div>
       <p class="conn-state">
-        {%- if d.check and d.check.ok %}<span class="conn-mark" aria-hidden="true">✓</span>{{ "Answers" if d.check.note else "Logs in" }}{% if d.check.note %} ({{ d.check.note }}){% endif %}
-        {%- elif d.check %}<span class="conn-mark" aria-hidden="true">!</span>Not reached: {{ d.check.error }}
+        {%- if d.check and d.check.ok %}<span class="conn-mark" aria-hidden="true">✓</span>{{ "Answers" if d.check.note else "Logs in" }}{% if d.check.get("target") %} at <code>{{ d.check.target }}</code>{% endif %}{% if d.check.note %} ({{ d.check.note }}){% endif %}
+        {%- elif d.check %}<span class="conn-mark" aria-hidden="true">!</span>Not reached{% if d.check.get("target") %} at <code>{{ d.check.target }}</code>{% endif %}: {{ d.check.error }}
         {%- else %}Not checked yet{% endif %}
       </p>
       <p class="conn-meta muted">{% if d.note %}{{ d.note }}. {% endif %}Read only (SELECT).
         {% if d.server %}Runs on the server {{ d.server }}{% else %}Reached from this Mac{% endif %}{% if d.container %}, container <code>{{ d.container }}</code>{% endif %}.
-        {% if d.source != "env" %}Password: {{ d.secret or "in the project's env files" }}.{% endif %}</p>
+        {% if d.keychain %}Password: in the Keychain of this Mac; runs get it as <code>{{ d.env_names[0] }}</code> and <code>{{ d.env_names[1] }}</code>.
+        {%- elif d.source != "env" %}Password: {{ d.secret or "in the project's env files" }}.{% endif %}</p>
       <ul class="conn-projects" aria-label="Projects">{% for p in d.projects %}<li class="conn-sticker">{{ p.name }}</li>{% else %}<li class="muted">no project (removed)</li>{% endfor %}</ul>
       <div class="conn-actions">
         <form class="inline" method="post" action="/databases/check">

@@ -43,6 +43,8 @@ def never_touch_real_launchd(monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "run", run)
     # no look at the user's Claude Code config either (`install` checks the MCP registration)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    # nor at the Keychain: database passwords live in a file of the test (keychain.py)
+    monkeypatch.setenv("VIBETRACK_KEYCHAIN_FILE", str(tmp_path / "keychain.json"))
     yield
 
 

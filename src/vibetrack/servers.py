@@ -23,7 +23,10 @@ a password in it is used for a check at most, never kept.
 Only names and choices are kept, in `<home>/servers.json`: no key and no
 password, ever. A key is named by its file, a password by the env file and
 variable that hold it; the text tells the agent to read it there and never
-to print it.
+to print it. A database's password typed or pasted on the page goes to the
+Keychain of this Mac instead (keychain.py): a run of a project the database
+is given to then gets it in its environment (`run_env`), and the text names
+the variables, never the value.
 """
 
 import json
@@ -32,7 +35,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from vibetrack import connstrings, db, paths, store, trust
+from vibetrack import connstrings, db, keychain, paths, store, trust
 
 FILE = "servers.json"
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -330,14 +333,27 @@ def clean_word(value, field: str, what: str, pattern=WORD_RE) -> str:
 
 
 def save_database(conn, name, kind=None, server=None, container=None, host=None, database=None, user=None,
-                  secret=None, note=None, projects=(), source=None, env=None, port=None, dsn=None) -> str:
+                  secret=None, note=None, projects=(), source=None, env=None, port=None, dsn=None,
+                  password=None) -> str:
     """Describe a database agents may read (SELECT only): what it is, where
-    it runs and where its password is kept. The password itself is never
-    kept, even when a pasted connection string has one. Raises Invalid."""
+    it runs and where its password is. A password typed in the form, or
+    else the one of a pasted connection string, goes to the Keychain
+    (keychain.py), never to servers.json; saved again without one, the
+    database keeps the password it has. Raises Invalid."""
     name, item = build_database(conn, name, kind=kind, server=server, container=container, host=host,
                                 database=database, user=user, secret=secret, note=note, projects=projects,
-                                source=source, env=env, port=port, dsn=dsn)
+                                source=source, env=env, port=port, dsn=dsn, draft=True)
+    if not item["projects"]:
+        clean_projects(conn, projects, "database")  # raises: a saved database is for some project
+    given = password if (password or "") != "" else item.pop("_password", None)
+    item.pop("_password", None)
     data = load()
+    before = data["databases"].get(name) or {}
+    if given:
+        keychain.save(name, given)
+        item["keychain"] = True
+    else:
+        item["keychain"] = bool(before.get("keychain")) and keychain.get(name) is not None
     data["databases"][name] = item
     data["db_checks"].pop(name, None)
     _write(data)
@@ -401,6 +417,7 @@ def remove_database(name) -> None:
         raise store.Invalid(f"no database {name}", "name")
     data["db_checks"].pop(name, None)
     _write(data)
+    keychain.forget(name)
 
 
 def check(name, conn=None) -> dict:
@@ -428,6 +445,14 @@ def check_database(conn, name, password: str | None = None) -> dict:
     item = data["databases"].get(name)
     if item is None:
         raise store.Invalid(f"no database {name}", "name")
+    if password is None and item.get("keychain"):
+        password = keychain.get(name)
+        if password is None:
+            found = {"ok": False, "error": "its password is not in the Keychain any more: type it in the form "
+                                           "and save again", "note": None}
+            data["db_checks"][name] = {**found, "at": db.now()}
+            _write(data)
+            return {"name": name, **found}
     found = conncheck.database(item, conncheck.folders(conn, item.get("projects")), data["servers"], password)
     data = load()
     data["db_checks"][name] = {**found, "at": db.now()}
@@ -473,6 +498,7 @@ def databases(conn) -> list[dict]:
         out.append({**{k: item.get(k) or "" for k in ("kind", "server", "container", "database", "user",
                                                        "secret", "note", "env")},
                     "host": host, "port": port or "", "source": item.get("source") or "here",
+                    "keychain": bool(item.get("keychain")), "env_names": env_names(name),
                     "check": data["db_checks"].get(name),
                     "name": name, "kind_label": kinds.get(item.get("kind"), "Database"),
                     "project_ids": [i for i in item.get("projects", ()) if i in names],
@@ -523,7 +549,26 @@ def describe_database(name: str, item: dict, servers_by_name: dict) -> str:
              f"user `{item['user']}`" if item.get("user") else "",
              f"client `{client}`" if client else ""]
     lines.append("Where: " + ", ".join(where) + ". " + "; ".join(filter(None, facts)).capitalize() + ".")
-    if item.get("source") == "env":
+    if item.get("keychain"):
+        password_var, url_var = env_names(name)
+        through = (" The address in it is the one the server sees: open a tunnel through that server first "
+                   "and connect to its local end with the same user, password and database name."
+                   if servers_by_name.get(item.get("server") or "") is not None else "")
+        # the password goes to the client by its environment: a connection string on the command line is in
+        # the process list for every program of this user to read
+        by_env = {"postgres": f'`PGPASSWORD="${password_var}" psql -h <host> -p <port> -U <user> -d <database>`',
+                  "mysql": f'`MYSQL_PWD="${password_var}" mysql -h <host> -P <port> -u <user> <database>`'}
+        example = by_env.get(item.get("kind") or "")
+        how = (f" Give the password to the client through its environment, as in {example}, not in an argument: "
+               "a command line is visible to every program on this Mac." if example else
+               " Prefer giving the password to the client through its environment over an argument: a command "
+               "line is visible to every program on this Mac.")
+        lines.append(f"Its password is in the environment of this run, variable `{password_var}`, and the whole "
+                     f"connection string in `{url_var}`.{how} They are the ones "
+                     "to use: not a database address from the project's env files, which may point to a local "
+                     f"copy.{through} Never print them, never write them into a file, a report or a comment, "
+                     "and never put the value itself in a command you quote: pass the variable.")
+    elif item.get("source") == "env":
         names = ", ".join(f"`{v}`" for v in (item.get("env") or DB_ENV_DEFAULT).split(", "))
         lines.append(f"Its connection settings are in the project's env files (`.env`, `.envs/`, in the repository "
                      f"or on the server), variable {names}: read them there and pass them to the client. Never print "
@@ -538,6 +583,44 @@ def describe_database(name: str, item: dict, servers_by_name: dict) -> str:
                  "only. Never without the owner: INSERT, UPDATE, DELETE, schema changes, or anything else that "
                  "changes data.")
     return "\n".join(lines)
+
+
+def env_names(name: str) -> tuple[str, str]:
+    """The variables a run gets a kept database password in: (password, connection string)."""
+    stem = "VIBETRACK_DB_" + re.sub(r"[^A-Za-z0-9]", "_", name).upper()
+    return stem + "_PASSWORD", stem + "_URL"
+
+
+URL_SCHEMES = {"postgres": "postgresql", "mysql": "mysql", "mongodb": "mongodb", "redis": "redis",
+               "clickhouse": "clickhouse"}
+
+
+def connection_url(item: dict, password: str) -> str:
+    from urllib.parse import quote
+
+    host, port = split_host(item.get("host") or "", item.get("port"))
+    scheme = URL_SCHEMES.get(item.get("kind") or "", item.get("kind") or "postgresql")
+    user = quote(item.get("user") or "", safe="")
+    auth = f"{user}:{quote(password, safe='')}@" if user else f":{quote(password, safe='')}@"
+    where = f"{host or '127.0.0.1'}{f':{port}' if port else ''}"
+    return f"{scheme}://{auth}{where}/{quote(item.get('database') or '', safe='')}"
+
+
+def run_env(project_id: int) -> dict[str, str]:
+    """For a run of the project: the kept passwords of its databases (and
+    their connection strings), by `env_names`. A password the Keychain no
+    longer has is left out."""
+    out: dict[str, str] = {}
+    for name, item in for_project(project_id, "databases"):
+        if not item.get("keychain"):
+            continue
+        password = keychain.get(name)
+        if password is None:
+            continue
+        password_var, url_var = env_names(name)
+        out[password_var] = password
+        out[url_var] = connection_url(item, password)
+    return out
 
 
 def describe(name: str, item: dict) -> str:

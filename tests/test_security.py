@@ -509,6 +509,11 @@ def test_runs_get_deny_rules_for_vibetrack_data_and_the_dashboard(conn, data, ho
     own = store.get_attachment(conn, mine)["stored"]
     assert not any(own in rule for rule in deny)  # its own files stay readable
     assert f"Bash(*127.0.0.1:{PORT}*)" in deny and f"Bash(*localhost:{PORT}*)" in deny
+    assert "Bash(git push:*)" in deny  # only VibeTrack pushes, after its check of the owner's data
+    assert "ScheduleWakeup" in deny and "CronCreate" in deny  # nothing wakes an unattended run up
+    # `security` hands out every database password VibeTrack kept: a run gets its own in its environment only
+    assert "Bash(*find-generic-password*)" in deny and "Bash(*dev.vibetrack.database*)" in deny
+    assert any(rule.startswith("Read(//") and rule.endswith("/Library/Keychains/**)") for rule in deny)
 
 
 def test_user_values_cannot_become_flags(conn, data):

@@ -30,7 +30,9 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".webp": "image/webp"}
 VIDEO_TYPES = {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".m4v": "video/mp4"}
 AUDIO_TYPES = {".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".ogg": "audio/ogg"}
-MEDIA_TYPES = {**IMAGE_TYPES, **VIDEO_TYPES, **AUDIO_TYPES}
+DOCUMENT_TYPES = {".pdf": "application/pdf"}  # shown by the browser's own viewer
+MEDIA_TYPES = {**IMAGE_TYPES, **VIDEO_TYPES, **AUDIO_TYPES, **DOCUMENT_TYPES}
+SHOWN_KINDS = ("image", "video", "audio", "pdf")
 MARKDOWN = (".md", ".markdown")
 
 _lists: dict[tuple, tuple[float, frozenset]] = {}
@@ -49,12 +51,15 @@ class Source:
     root: Path | None
     label: str  # for the page: which copy the user is looking at
     reports: Path | None = None  # the project's reports folder, shown as `@reports/...` (reports.py)
+    # When the run worked (epoch seconds, from and to): an ignored file
+    # written then is the run's own output and may be shown (`_written`).
+    window: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
 class Found:
     path: str
-    kind: str  # markdown, text, image, video, audio, binary, folder
+    kind: str  # markdown, text, image, video, audio, pdf, binary, folder
     size: int
     text: str = ""
     cut: bool = False  # the text is longer than TEXT_LIMIT and shown in part
@@ -84,7 +89,8 @@ def kind_of(path: str) -> str:
     suffix = PurePosixPath(path).suffix.lower()
     if suffix in MARKDOWN:
         return "markdown"
-    for kind, types in (("image", IMAGE_TYPES), ("video", VIDEO_TYPES), ("audio", AUDIO_TYPES)):
+    for kind, types in (("image", IMAGE_TYPES), ("video", VIDEO_TYPES), ("audio", AUDIO_TYPES),
+                        ("pdf", DOCUMENT_TYPES)):
         if suffix in types:
             return kind
     return "text"
@@ -98,7 +104,9 @@ def source(conn, run) -> Source:
     """Raises NotThere when the run has no repository to read from."""
     task = conn.execute("SELECT project_id FROM tasks WHERE id = ?", (run["task_id"],)).fetchone()
     kept = reports.folder(conn, task["project_id"], make=False) if task is not None else None
-    return replace(_source(conn, run), reports=kept if kept is not None and kept.is_dir() else None)
+    started = run["started_at"] if "started_at" in run.keys() else None
+    window = (float(started), float(run["finished_at"] or time.time()) + WRITTEN_GRACE) if started else None
+    return replace(_source(conn, run), reports=kept if kept is not None and kept.is_dir() else None, window=window)
 
 
 def _source(conn, run) -> Source:
@@ -353,11 +361,38 @@ def linker(conn, task_id: int):
     return link
 
 
+WRITTEN_GRACE = 60  # seconds after a run's end that still count as its writing
+# Names of ignored files that stay closed even when the run wrote them.
+SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx")
+SECRET_WORDS = ("secret", "credential", "password", "passwd", "token", "id_rsa", "id_ed25519", "private")
+
+
+def looks_secret(path: str) -> bool:
+    parts = PurePosixPath(path.lower()).parts
+    name = parts[-1] if parts else ""
+    return (any(part.startswith(".") for part in parts) or name.endswith(SECRET_SUFFIXES)
+            or any(word in name for word in SECRET_WORDS))
+
+
+def _written(src: Source, target: Path, path: str) -> bool:
+    """An ignored file the run itself wrote (its modification time falls in the
+    run's window): a brief or a text the agent put into an ignored folder on
+    purpose. A name that looks like a secret or a hidden file stays closed."""
+    if src.window is None or looks_secret(path):
+        return False
+    try:
+        moment = target.stat().st_mtime
+    except OSError:
+        return False
+    return src.window[0] <= moment <= src.window[1]
+
+
 def _where(src: Source, path: str) -> tuple[Path, str] | None:
     """The file on disk and which copy it is, the run's worktree first, then
     the user's working copy. It must be a plain file inside that folder. An
     ignored file is shown only when it is media (a rendered video is ignored
-    on purpose; a secrets file is too, and stays closed)."""
+    on purpose; a secrets file is too, and stays closed) or when the run wrote
+    it (`_written`)."""
     if is_report(path):
         place = _report(src, path)
         return (place, REPORTS_LABEL) if place is not None and place.is_file() else None
@@ -367,7 +402,7 @@ def _where(src: Source, path: str) -> tuple[Path, str] | None:
         target = _inside(root, path)
         if target is None or not target.is_file():
             continue
-        if media_type(path) or path in disk_listing(root):
+        if media_type(path) or path in disk_listing(root) or _written(src, target, path):
             return target, label
     return None
 
@@ -453,18 +488,34 @@ def folder(src: Source, path: str) -> Found | None:
 
 def raw(conn, run, path: str) -> tuple[Path | None, bytes, str]:
     """A media file for the browser: (the file on disk or None, its bytes when
-    it comes from git, its media type). Only images, video and sound: any
-    other file is shown as escaped text on a page, never sent as it is."""
+    it comes from git, its media type). Only images, video, sound and PDF: any
+    other file is shown as escaped text on a page, or downloaded (`download`),
+    never opened by the browser as it is."""
     src, checked, local = locate(conn, run, path)
     mime = media_type(checked)
     if mime is None:
-        raise NotThere("Only images, video and sound are sent as files.")
+        raise NotThere("Only images, video, sound and PDF are sent as files.")
     if local is not None:
         return local, b"", mime
-    data = _blob(src, checked)
+    return None, _sent_blob(src, checked), mime
+
+
+def download(conn, run, path: str) -> tuple[Path | None, bytes, str]:
+    """Any file the page can show, for saving: (the file on disk or None, its
+    bytes when it comes from git, its name). A folder is not a file."""
+    src, checked, local = locate(conn, run, path)
+    if local is not None:
+        return local, b"", local.name
+    if checked not in listing(src):
+        raise NotThere(f"{checked} is not a file in {src.label}.")
+    return None, _sent_blob(src, checked), PurePosixPath(checked).name
+
+
+def _sent_blob(src: Source, path: str) -> bytes:
+    data = _blob(src, path)
     if len(data) > BLOB_LIMIT:
-        raise NotThere("The file is too large to show from git.")
-    return None, data, mime
+        raise NotThere("The file is too large to send from git.")
+    return data
 
 
 def read(conn, run, path: str) -> Found:
@@ -482,7 +533,7 @@ def read(conn, run, path: str) -> Found:
     kind = kind_of(checked)
     where = _where(src, checked)
     label = where[1] if where else src.label
-    if kind in ("image", "video", "audio"):
+    if kind in SHOWN_KINDS:
         if local is not None:
             return Found(checked, kind, local.stat().st_size, label=label)
         return Found(checked, kind, len(_blob(src, checked)), label=src.label)

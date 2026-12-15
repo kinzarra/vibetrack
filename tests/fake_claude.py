@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -21,6 +22,27 @@ if "WRITE" in prompt:
     # an agent that changes the files of the folder it was started in
     with open("agent.txt", "a") as out:
         out.write(os.getcwd() + "\n")
+if "OTHERREPOS" in prompt:
+    # an agent that changes the project's other repositories too (the folders given with --add-dir)
+    for arg in sys.argv[1:]:
+        folder = arg.split("=", 1)[1] if arg.startswith("--add-dir=") else None
+        if folder and "/reports/" not in folder and os.path.isdir(os.path.join(folder, ".git")) is False \
+                and os.path.exists(os.path.join(folder, ".git")):
+            with open(os.path.join(folder, "side.txt"), "a") as out:
+                out.write(folder + "\n")
+if "it holds data the owner gave you" in prompt:
+    # asked to take the owner's data out of the branch: the leaked file goes
+    for name in ("fixture.py", "export.csv"):
+        if os.path.exists(name):
+            os.remove(name)
+elif "LEAK" in prompt:
+    # an agent that copies a value of the task's attachment into a test fixture
+    found = re.search(r"LEAK (\S+)", prompt)
+    with open("fixture.py", "w") as out:
+        out.write(f"ARTICLE = {found.group(1)!r}\n" if found else "")
+if "DATAFILE" in prompt:
+    with open("export.csv", "w") as out:
+        out.write("a,b\n1,2\n")
 if "SPAWN" in prompt:
     # a child in the same process group that keeps the stdout pipe open, like a
     # tool or an MCP server the real agent starts; its pid goes to the named file
@@ -90,6 +112,13 @@ if "[deploy-check]" in prompt and os.environ.get("FAKE_CLAUDE_VERIFIED"):
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.01,
                       "result": "I opened the live page and looked at the new section.\n\n"
                                 f"VERIFIED: {os.environ['FAKE_CLAUDE_VERIFIED']}\n\nRESULT: DONE"}), flush=True)
+    sys.exit(0)
+if "LINGER" in prompt:
+    # the final message, then `claude` stays up for a background task of its
+    # tools (a test suite started with run_in_background) that nobody waits for
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.01,
+                      "result": "Changes made; the full suite runs in the background.\n\nRESULT: DONE"}), flush=True)
+    time.sleep(60)
     sys.exit(0)
 if "FAIL" in prompt:
     print("boom: something went wrong", flush=True)

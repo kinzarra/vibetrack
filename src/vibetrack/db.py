@@ -254,6 +254,18 @@ def task_scope(conn: sqlite3.Connection) -> None:
     add_column_if_missing(conn, "tasks", "repo_only", "INTEGER NOT NULL DEFAULT 0")
 
 
+def task_delivers(conn: sqlite3.Connection) -> None:
+    """`tasks.delivers`: see the text of the migration below. A no-op on a
+    database that already has the column."""
+    add_column_if_missing(conn, "tasks", "delivers", "TEXT")
+
+
+def run_side_worktrees(conn: sqlite3.Connection) -> None:
+    """`runs.side_worktrees`: see the text of the migration below. A no-op on
+    a database that already has the column."""
+    add_column_if_missing(conn, "runs", "side_worktrees", "TEXT")
+
+
 def trusted_actions(conn: sqlite3.Connection) -> None:
     """`projects.trust` and `runs.refused`: see the text of the migration
     below. A no-op on a database that already has the columns."""
@@ -1182,6 +1194,13 @@ MIGRATIONS = [
     # product, general): the Agents page and the role gallery are grouped by it.
     Procedure("""agents.area: the direction the agent works in; existing agents get the one their role's
     title points to.""", agent_area),
+    # v40: a merge request task of an epic (repomrs.py): one per repository
+    # the epic's work is in, it carries that branch's merge request, and its
+    # status follows the merge request's.
+    Procedure("""tasks.delivers: the branch whose merge request this task carries (a merge request task of an
+    epic, one per repository); NULL for any other task.""", task_delivers),
+    Procedure("""runs.side_worktrees: the worktrees a run got of the project's other repositories (JSON list,
+    siderepos.py); NULL when it worked in its first repository alone.""", run_side_worktrees),
 ]
 
 

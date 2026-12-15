@@ -119,11 +119,11 @@ progress, Review, Done and Canceled:
     once use your subscription limit faster;
   - no run works in a folder of its project **without isolation**. A run in a
     git repository gets its own worktree, so runs of one repository go side by
-    side (their overlaps are settled when you accept them). Folders that are
-    not isolated stay locked, one run at a time: a project that allows runs
-    without git, and every repository after the first one of a project (the
-    agent edits those in place; "Waits: repository without isolation is busy
-    (SITE-8)");
+    side (their overlaps are settled when you accept them), and so does every
+    other git repository of the project (each run gets a worktree of it too).
+    Folders that are not isolated stay locked, one run at a time: a project
+    that allows runs without git, and a folder of a project that is not in git
+    ("Waits: repository without isolation is busy (SITE-8)");
   - the tasks it depends on are closed, Done or Canceled ("Waits: SITE-3").
     **Run** and moving the card to In progress are refused for such a task too.
 
@@ -339,6 +339,11 @@ local merge.
   you write on the pull request.
 - One pull request per task. An epic gets one for all of its subtasks: they
   land in the epic's branch, and the pull request opens when all are in.
+- An epic whose work is left on branches that are not merged, in any
+  repository of the project (agents keep their backend and frontend work on
+  branches of their own), gets a merge request task per branch once its
+  subtasks are closed: VibeTrack opens the merge request, the task's status
+  follows it, and the epic's final report links them all.
 - Recurring tasks and runs that change nothing open no pull request.
 
 After the merge VibeTrack keeps watching what the host runs for the merged
@@ -395,9 +400,16 @@ only, run the project's own commands. Writing to a database, restarting,
 deploying and deleting cannot be allowed from here. **Check connection** tries
 it before you save.
 
-No key and no password is kept: a key and a kubeconfig are named by their
-file, a password by the place it is in, and the agent is told to read it there
-and never to print it. These are instructions and permission rules, not a
+No key is kept: a key and a kubeconfig are named by their file. A database
+password you type or paste goes to the Keychain of this Mac, never to a file
+of VibeTrack; runs of the chosen projects get it in their environment
+(`VIBETRACK_DB_<NAME>_PASSWORD` and the whole connection string in
+`VIBETRACK_DB_<NAME>_URL`), and the check then connects to the host you saved,
+not to whatever the project's `.env` names. Without one, the password is
+named by the place it is in, and the agent is told to read it there. Either
+way it is told never to print it, and runs may not ask the Keychain itself
+(`security find-generic-password` would hand out every password VibeTrack
+kept, those of other projects too). These are instructions and permission rules, not a
 sandbox: "SELECT only" is certain only with a database user that can only
 read.
 
@@ -572,7 +584,7 @@ running from this task**.
   Runs in git worktrees of one repository go side by side (each on its own
   branch; overlaps are settled when you accept). A folder the agent changes
   in place takes one run at a time: a folder without git (a project that
-  allows it) and every repository after the first (`--add-dir`); it also
+  allows it, or a folder of the project outside git); it also
   waits for runs whose worktree is made from it, and they for it. A folder
   inside another counts as the same one, and so does a symlink to it. A run
   whose folders are busy stays queued (it is not failed or lost) and starts
@@ -712,13 +724,18 @@ The dashboard header shows the latest usage the runs saw, such as
   made, the run fails with the reason. A folder that is not a git repository
   is refused ("repository is not a git repository") unless the project allows
   it under **Edit project - Runs without git**; then the agent edits it
-  directly, with no history to undo that. A project's other repositories
-  (`--add-dir`) are not isolated: the agent can still change them. A run that
-  continues a session goes back to the same worktree. A worktree does not
-  lift the one-run-per-repository rule (see above), on purpose: the other
-  repositories are shared, two branches made in parallel from one commit end
-  in merge conflicts for you to sort out, and agents also use what a
-  checkout does not isolate (ports, local databases, caches). **Accept** is
+  directly, with no history to undo that. A project's other git repositories
+  are isolated the same way: a run that changes files gets a worktree of each,
+  `<run dir>-<label>` on `vibetrack/<TASK-KEY>-run-<run id>-<label>`, and may
+  not edit your own folders. When the run ends, what it left there is
+  committed; an untouched one goes with its branch. In a project that
+  delivers by pull request each changed repository gets a merge request task
+  under the task (pushed, opened and followed like an epic's), and the task
+  waits in Review instead of closing; in a local project the branches stay,
+  and an epic's final report opens their merge requests. A run that only
+  reads, a run of the merge queue and a merge request task's run read your
+  folders and change nothing in them. A run that continues a session goes
+  back to the same worktrees. **Accept** is
   refused while another run works in your folder directly (as its
   `--add-dir` repository, or a folder without git), since the merge would
   change files under that agent; a run in a worktree does not stop it. Worktrees nobody uses

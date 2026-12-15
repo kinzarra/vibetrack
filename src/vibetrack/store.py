@@ -1235,12 +1235,19 @@ def task_repo_path(conn, task_id: int) -> str | None:
     return run_repo_path(conn, task) if task else None
 
 
-def resumable_session(conn, task) -> str | None:
+def resumable_session(conn, task, agent_id: int | None = None) -> str | None:
     """The last agent's session, if Claude Code can continue it from the
-    task's repository; None means a fresh agent has to start."""
+    task's repository; None means a fresh agent has to start. With
+    `agent_id` (the agent the next run goes to), a session another agent
+    ran is not continued: the new agent would read that agent's history as
+    its own and keep its limits (a reviewer handing over still believes it
+    may not change files). It starts fresh with the task, the last result
+    and the message instead (`runner.run_input`)."""
     session = last_session(conn, task)
     path = run_repo_path(conn, task)
     if not session or not path:
+        return None
+    if agent_id is not None and session_agent(conn, session) not in (None, agent_id):
         return None
     if agents.session_exists(session, path):
         return session
@@ -1266,16 +1273,23 @@ def dispatch(conn, task_id: int, resume: bool, with_notes: bool = False) -> int 
         return queue_dispatch(conn, get_task(conn, task_id), resume, with_notes)
 
 
+def session_agent(conn, session: str) -> int | None:
+    """The agent of the latest run that worked in `session`."""
+    row = conn.execute("SELECT agent_id FROM runs WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                       (session,)).fetchone()
+    return row["agent_id"] if row is not None else None
+
+
 def queue_dispatch(conn, task, resume: bool, with_notes: bool = False) -> int | None:
     """`dispatch` inside the caller's transaction."""
     task_id = task["id"]
     if task["kind"] != "once" or has_active_run(conn, task_id) or actors.task_human(conn, task) is not None:
         return None
-    session = resumable_session(conn, task) if resume else None
+    args = run_args(conn, task)
+    session = resumable_session(conn, task, args["agent_id"]) if resume else None
     notes = new_notes(conn, task_id) if with_notes else []
     message = "\n\n".join(n["body"] for n in notes)[:MESSAGE_MAX] or None
-    run_id = db.queue_run(conn, task_id, "manual", resume_session=session, message=message,
-                          **run_args(conn, task))
+    run_id = db.queue_run(conn, task_id, "manual", resume_session=session, message=message, **args)
     if run_id is None:
         return None
     for note in notes:
@@ -1326,8 +1340,9 @@ def queue_reply(conn, task, message: str) -> int:
                       "send it to. Leave a note instead, or assign the task to an agent.")
     if has_active_run(conn, task_id):
         raise Invalid(BUSY)
-    run_id = db.queue_run(conn, task_id, "manual", resume_session=resumable_session(conn, task),
-                          message=message, **run_args(conn, task))
+    args = run_args(conn, task)
+    run_id = db.queue_run(conn, task_id, "manual", resume_session=resumable_session(conn, task, args["agent_id"]),
+                          message=message, **args)
     if run_id is None:
         raise Invalid(BUSY)
     set_status(conn, task_id, "in_progress")
@@ -1497,6 +1512,10 @@ def queue_review(conn, task) -> int | None:
     if task["kind"] != "once" or agents.field(task, "is_epic", 0):
         # an epic's Review is the person's look at the Product Owner's plan (plans.py)
         return None
+    if agents.field(task, "delivers"):
+        # a merge request task (repomrs.py) is in Review while its merge request waits for a merge: its
+        # status follows the merge request, and a review run would move it to In progress and back for ever
+        return None
     agent = reviews.agent_reviewer(conn, task)
     if agent is None or has_active_run(conn, task["id"]):
         return None
@@ -1568,12 +1587,12 @@ def reopen(conn, task_id: int, body: str | None, actor_id: int | None = None) ->
     return send_to_agent(conn, task_id, body, actor_id)
 
 
-def clean_comment(body: str | None, what: str = "comment") -> str:
+def clean_comment(body: str | None, what: str = "comment", limit: int = COMMENT_MAX) -> str:
     body = (body or "").strip()
     if not body:
         raise Invalid(f"{what} is empty", "body")
-    if len(body) > COMMENT_MAX:
-        raise Invalid(f"{what} is longer than {COMMENT_MAX} characters", "body")
+    if len(body) > limit:
+        raise Invalid(f"{what} is longer than {limit} characters", "body")
     return body
 
 
@@ -1590,13 +1609,15 @@ def agent_actor_id(conn, task) -> int:
     return actor_id
 
 
-def add_comment(conn, task_id: int, body: str, actor_id: int, session_id: str | None = None) -> int:
+def add_comment(conn, task_id: int, body: str, actor_id: int, session_id: str | None = None,
+                limit: int = COMMENT_MAX) -> int:
     """`actor_id` is who wrote the comment (a person, an agent, or the system;
     see actors.py); its name is kept on the comment as its signature.
     `session_id` is the Claude Code session that wrote the comment, if any;
-    anything that does not look like a session id is dropped."""
+    anything that does not look like a session id is dropped. `limit` is
+    raised only for what VibeTrack itself writes (an epic's final report)."""
     get_task(conn, task_id)
-    body = clean_comment(body)
+    body = clean_comment(body, limit=limit)
     author = actors.get(conn, actor_id)
     if author is None:
         raise Invalid(f"no author {actor_id}: a comment is written by a person, an agent or the system", "actor_id")
@@ -2239,9 +2260,10 @@ def set_task_assignee(conn, task_id: int, assignee_id=None, *, agent_id=None) ->
 
 
 HANDOVER_STATUSES = ("blocked", "review")
-HANDOVER_MESSAGE = ("The task was handed to you because the previous agent may not change these files. Apply "
-                    "the changes from its report above (and the plan it names, if it wrote one), check each "
-                    "against the current code first, run the project's checks and say what you did.")
+HANDOVER_MESSAGE = ("The task was handed to you because the previous agent may not change these files; you "
+                    "may, and its limits are not yours. Apply the changes from its report above (and the plan "
+                    "it names, if it wrote one): check each against the current code first, make them, run the "
+                    "project's checks and say what you did. Do not hand the work on to a new task.")
 # One press in Blocked instead of a typed reply (the task page's "Yes, go ahead").
 GO_AHEAD = "Yes, go ahead: I approve what you proposed in your last report. Do it."
 

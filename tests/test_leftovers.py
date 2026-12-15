@@ -237,7 +237,7 @@ def test_process_cards_keep_actions_and_hide_credentials_even_in_details(conn, m
     client = logged_in(create_app(), BASE)
     for url in ("/processes", "/partials/processes"):
         page = client.get(url).text
-        assert "Node.js server" in page and 'href="http://127.0.0.1:4400/"' in page
+        assert "Node.js server" in page and 'href="http://localhost:4400/"' in page
         assert 'name="pid" value="987654"' in page and 'data-fold="process-987654"' in page
         assert "example-private-key" not in page and "example-private-secret" not in page
         assert "x-api-key: ***" in page and "--client-secret ***" in page
@@ -270,3 +270,19 @@ def test_stop_all_also_stops_programs_no_agent_started(conn, tmp_path, monkeypat
             pass
         starter.kill()
         starter.wait()
+
+
+def test_a_program_in_a_runs_working_folder_is_named_by_its_task(conn, tmp_path):
+    """A server someone starts by hand in a run's working folder carries no
+    mark of the run, so it is listed with the other programs; it is still
+    shown under its task, not as a folder named after the run's number."""
+    task = ended_run(conn)
+    place = tmp_path / "worktrees" / "7"
+    (place / "frontend").mkdir(parents=True)
+    conn.execute("UPDATE runs SET worktree = ? WHERE task_id = ?", (str(place), task))
+    conn.commit()
+    tasks = leftovers._worktree_tasks(conn)
+    inside = leftovers._inside(os.path.realpath(place / "frontend"), tasks)
+    assert inside == {"task_id": task, "ref": "SITE-1", "title": "Stand"}
+    assert leftovers._inside(os.path.realpath(tmp_path / "worktrees" / "70"), tasks) is None
+    assert leftovers._worktree_tasks(None) == []

@@ -731,6 +731,8 @@ def claude_line(folder: str, prompt: str) -> str:
     return f"cd {shlex.quote(folder)} && claude -- {shlex.quote(prompt)}"
 
 
+VIBETRACK = {"name": "VibeTrack", "agent": "VibeTrack", "initial": "V", "cls": "tag-0", "short": None,
+             "session": None, "continued": False}
 CLAUDE = {"name": "Claude", "agent": "Claude", "initial": "C", "cls": "tag-0", "short": None,
           "session": None, "continued": False}
 
@@ -840,6 +842,11 @@ def merge_state(conn, task_id: int, changes: dict | None) -> dict | None:
 def review_summary(conn, detail: dict) -> dict:
     task = detail["task"]
     run = None if detail["active"] else detail["last"]
+    # An epic whose subtasks are all closed: its final report, not the plan its last run made
+    report = queries.epic_report(conn, task["id"]) if task["status"] == "review" else None
+    if report is not None and (run is None or report["created_at"] >= (run_time(run) or 0)):
+        return {"run": None, "state": "ok", "who": VIBETRACK, "text": report["body"], "at": report["created_at"],
+                "epic_done": True}
     note = queries.last_agent_comment(conn, task["id"])
     if note is not None and (run is None or note["created_at"] >= (run_time(run) or 0)):
         return {"run": None, "state": "ok", "who": claude_session(note["session_id"]) or CLAUDE,
