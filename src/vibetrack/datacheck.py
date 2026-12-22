@@ -24,6 +24,7 @@ import csv
 import io
 import re
 import zipfile
+import zlib
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -95,7 +96,8 @@ def attachment_values(paths: list[Path]) -> set[str]:
                     text = "\n".join(" ".join(row) for row in csv.reader(io.StringIO(text)))
             else:
                 continue
-        except (OSError, zipfile.BadZipFile, ElementTree.ParseError, csv.Error, ValueError):
+        except (OSError, zipfile.BadZipFile, zlib.error, EOFError, ElementTree.ParseError, csv.Error, ValueError,
+                LookupError, RuntimeError):  # damaged, encrypted, or packed in a way Python cannot read
             continue
         values |= tokens(text)
         if len(values) >= MAX_VALUES:
@@ -137,8 +139,9 @@ class Unreadable(Exception):
 
 def _git(top, *args: str, check: bool = False):
     try:
-        # paths as they are (`core.quotePath=false`): a quoted `"b/\320..."` is not a path the scan can read
-        return worktree.run_git(top, "-c", "core.quotePath=false", *args, check=check)
+        # paths as they are (`core.quotePath=false`): a quoted `"b/\320..."` is not a path the scan can read;
+        # line ends too (`exact`): a lone CR read as a new line would put the count of a hunk's lines out
+        return worktree.run_git(top, "-c", "core.quotePath=false", *args, check=check, exact=True)
     except worktree.WorktreeError:
         return None
 
@@ -169,7 +172,7 @@ def added_lines(top, base: str, head: str) -> list[tuple[str, int, str]]:
         if old_left > 0 or new_left > 0:
             if raw.startswith("+"):
                 if path is not None:
-                    out.append((path, line, raw[1:]))
+                    out.append((path, line, raw[1:].removesuffix("\r")))
                 line += 1
                 new_left -= 1
             elif raw.startswith("-"):
@@ -233,15 +236,16 @@ def scan(top, base: str, head: str, attachment_rows: list) -> list[str]:
 
 
 def task_attachments(conn, task_id: int) -> list:
-    """The attachments of the task and of every task below it (an epic's branch holds their work)."""
-    found = list(attachments.live_rows(conn, task_id))
-    below = conn.execute(
-        "WITH RECURSIVE below(id) AS (SELECT id FROM tasks WHERE parent_id = ? "
-        "UNION SELECT t.id FROM tasks t JOIN below b ON t.parent_id = b.id) SELECT id FROM below ORDER BY id",
-        (task_id,)).fetchall()
-    for row in below:
-        found += attachments.live_rows(conn, row["id"])
-    return found
+    """The attachments of the task, of the tasks above it and of every task
+    below the topmost one: an epic's branch holds its subtasks' work, and a
+    merge request task (repomrs.py) carries work made with the files of the
+    epic and its other subtasks, never with files of its own."""
+    tree = conn.execute(
+        "WITH RECURSIVE above(id, parent_id) AS (SELECT id, parent_id FROM tasks WHERE id = ? "
+        "UNION SELECT t.id, t.parent_id FROM tasks t JOIN above a ON t.id = a.parent_id), "
+        "tree(id) AS (SELECT id FROM above UNION SELECT t.id FROM tasks t JOIN tree x ON t.parent_id = x.id) "
+        "SELECT id FROM tree ORDER BY id", (task_id,)).fetchall()
+    return [found for row in tree for found in attachments.live_rows(conn, row["id"])]
 
 
 def fix_message(where: str, findings: list[str]) -> str:

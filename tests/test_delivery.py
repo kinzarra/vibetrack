@@ -460,6 +460,18 @@ def test_finished_run_pushes_and_opens_one_pull_request(conn, env, repo, stub):
     assert len(stub.pulls) == 1  # the next pass only looks
 
 
+def test_a_task_closed_while_its_pull_request_is_open_goes_back_to_review(conn, repo, stub):
+    """Done means merged: closed by hand before the merge, the task comes back
+    to Review when its pull request opens, so the board shows it waits."""
+    project = pr_project(conn, repo)
+    task, _ = run_task(conn, project)
+    store.set_status(conn, task, "done")
+    tick(conn)
+    assert row_of(conn, task)["number"] == 1
+    assert store.get_task(conn, task)["status"] == "review"
+    assert "Back in Review" in notes(conn, task)
+
+
 def test_second_run_pushes_to_the_same_pull_request(conn, repo, stub):
     project = pr_project(conn, repo)
     task, run_id = run_task(conn, project)
@@ -1261,14 +1273,14 @@ def xlsx(values: list[str]) -> bytes:
 
 def test_values_of_an_attachment_are_not_pushed_and_the_agent_takes_them_out(conn, repo, stub):
     project = pr_project(conn, repo)
-    task = store.create_task(conn, project, "Load receipts", "WRITE the loader, LEAK 00ЦБ-000137 into a test")
-    store.add_attachment(conn, task, "receipts.xlsx", xlsx(["00ЦБ-000137", "Платье", "6000.0", "2026-04-23"]))
+    task = store.create_task(conn, project, "Load receipts", "WRITE the loader, LEAK 00\u0426\u0411-000042 into a test")
+    store.add_attachment(conn, task, "receipts.xlsx", xlsx(["00\u0426\u0411-000042", "\u041f\u043b\u0430\u0442\u044c\u0435", "6000.0", "2026-04-23"]))
     store.set_status(conn, task, "in_progress")
     assert runner.execute(db.queue_run(conn, task, "manual"), threading.Event(), runner.Registry()) == "ok"
     tick(conn)
     row = row_of(conn, task)
     assert row["state"] == "failed" and row["number"] is None and not stub.pulls  # nothing reached origin
-    assert "fixture.py:1" in row["error"] and "00цб-000137" in row["error"]
+    assert "fixture.py:1" in row["error"] and "00\u0446\u0431-000042" in row["error"]
     assert row["fixes"] == 1
     fix = conn.execute("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
     assert fix["status"] == "queued" and fix["purpose"] == delivery.PURPOSE
@@ -1303,20 +1315,20 @@ def test_the_attached_file_itself_is_found(env, repo, monkeypatch):
 
 def test_tokens_keep_identifiers_and_skip_numbers_and_dates():
     from vibetrack import datacheck
-    got = datacheck.tokens("art 010285, card 000019420, doc 00ЦБ-000137 price 6000.0 on 2026-04-23 year 2026 TELA")
-    assert got == {"010285", "000019420", "00цб-000137"}
+    got = datacheck.tokens("art 010285, card 000019420, doc 00\u0426\u0411-000042 price 6000.0 on 2026-04-23 year 2026 TELA")
+    assert got == {"010285", "000019420", "00\u0446\u0431-000042"}
 
 
 def test_added_lines_read_non_ascii_paths_and_lines_that_look_like_headers(repo):
     from vibetrack import datacheck
     git(repo, "checkout", "--quiet", "-b", "vibetrack/X-1-run-2")
     (repo / "docs").mkdir()
-    (repo / "docs" / "отчёт.md").write_text("intro\n++ ART-010285\nend\n")
+    (repo / "docs" / "\u043e\u0442\u0447\u0451\u0442.md").write_text("intro\n++ ART-010285\nend\n")
     (repo / "z.py").write_text("x = 'CARD-000019420'\n")
     commit_all(repo, "data")
     got = datacheck.added_lines(repo, "main", "HEAD")
-    assert ("docs/отчёт.md", 2, "++ ART-010285") in got
-    assert ("docs/отчёт.md", 3, "end") in got  # the `+++ ...` line did not end the file
+    assert ("docs/\u043e\u0442\u0447\u0451\u0442.md", 2, "++ ART-010285") in got
+    assert ("docs/\u043e\u0442\u0447\u0451\u0442.md", 3, "end") in got  # the `+++ ...` line did not end the file
     assert ("z.py", 1, "x = 'CARD-000019420'") in got
 
 
@@ -1351,6 +1363,8 @@ def test_an_epic_s_branch_goes_in_a_merge_request_task_whose_status_follows_it(c
     assert mr["delivers"] == branch and mr["status"] == "in_progress" and mr["repo_id"] is not None
     assert "merge request" in notes(conn, epic) and store.ref_of(conn, mr["id"]) in notes(conn, epic)
     assert plans.settle_epics(conn) == [] and len(repomrs.tasks_of(conn, epic)) == 1  # not opened twice
+    shown = delivery.merge_request_tasks(conn, store.get_task(conn, sub))  # the subtask's page names it
+    assert [(m["id"], m["branch"]) for m in shown] == [(mr["id"], branch)]
 
     tick(conn)  # pushed and opened
     assert stub.pulls[1]["head"] == branch and stub.sha(branch) == git(repo, "rev-parse", branch)
@@ -1578,3 +1592,68 @@ def test_an_untouched_other_repository_leaves_no_worktree_or_branch(conn, env, o
     assert run["side_worktrees"] is None and not Path(run["worktree"] + "-front").exists()
     assert not worktree.branch_exists(front, run["branch"] + "-front")
     assert conn.execute("SELECT count(*) FROM tasks WHERE parent_id = ?", (task,)).fetchone()[0] == 0
+
+
+def test_a_subtask_with_a_pull_request_of_its_own_gets_its_fixes_pushed(conn, repo):
+    """A subtask whose merge request was opened while its project merged
+    locally: a later run on it (conflicts resolved) went nowhere, because a
+    subtask of a `pr` project lands in its epic's branch. Its own merge
+    request now gets the run's commits."""
+    project = pr_project(conn, repo)
+    epic = store.create_task(conn, project, "Epic", "big")
+    sub = store.create_task(conn, project, "Part", "part", parent_id=epic)
+    base = git(repo, "rev-parse", "HEAD")
+    branch = f"vibetrack/{store.ref_of(conn, sub)}-run-9"
+    git(repo, "checkout", "--quiet", "-b", branch)
+    (repo / "agent.txt").write_text("merge resolved\n")
+    commit_all(repo, "merge main")
+    git(repo, "checkout", "--quiet", "main")
+    now = db.now()
+    conn.execute("INSERT INTO pull_requests (task_id, state, number, head_branch, created_at, updated_at) "
+                 "VALUES (?, 'open', 7, ?, ?, ?)", (sub, branch, now, now))
+    run_id = db.queue_run(conn, sub, "manual")
+    conn.execute("UPDATE runs SET status = 'ok', outcome = 'done', branch = ?, base_commit = ? WHERE id = ?",
+                 (branch, base, run_id))
+    store.set_status(conn, sub, "review")
+    assert delivery.is_subtask_of_unit(conn, store.get_task(conn, sub))
+    row = delivery.after_run(conn, run_id)
+    assert row is not None and delivery.latest(conn, sub)["push_wanted"] == 1
+
+
+@pytest.mark.real_default_delivery
+def test_a_new_project_delivers_by_pull_request_when_its_repository_has_a_host(conn, repo, tmp_path):
+    """Local delivery merged work only into the person's checkout: nothing
+    reached the host and the local main drifted. A project whose repository
+    has a GitHub or GitLab origin now opens pull requests from the start."""
+    git(repo, "remote", "set-url", "origin", "git@gitlab.com:team/app.git")
+    assert store.get_project(conn, store.create_project(conn, "App", "APP", [str(repo)]))["delivery"] == "pr"
+    git(repo, "config", "remote.origin.pushurl", "no-push")  # nobody may push it: stays local
+    assert store.get_project(conn, store.create_project(conn, "App2", "APPB", [str(repo)]))["delivery"] == "local"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    git(plain, "init", "--quiet")
+    assert store.get_project(conn, store.create_project(conn, "Plain", "PLAIN", [str(plain)]))["delivery"] == "local"
+
+
+def test_an_epic_s_own_pull_request_repository_gets_no_merge_request_task(conn, repo, tmp_path, monkeypatch):
+    """The epic's branch was in the project's second repository (its subtask
+    worked there), but only the first one was skipped: its work got a merge
+    request task too, and the epic's own pull request then failed on a branch
+    that was gone. The repository of the epic's own row is skipped instead."""
+    second = tmp_path / "second"
+    second.mkdir()
+    git(second, "init", "--quiet")
+    project = pr_project(conn, repo)
+    store.add_repo(conn, project, str(second))
+    epic = store.create_task(conn, project, "Epic", "big")
+    now = db.now()
+    conn.execute("INSERT INTO pull_requests (task_id, state, head_branch, repo_top, created_at, updated_at) "
+                 "VALUES (?, 'collecting', 'vibetrack/SITE-1', ?, ?, ?)", (epic, str(second), now, now))
+    shape = {"run": 5, "base": "main", "ahead": 1, "stat": "1 file changed", "holds": []}
+    items = [{**shape, "repo": str(second), "branch": "vibetrack/SITE-2-run-5", "number": 2, "label": "second"},
+             {**shape, "repo": str(repo), "branch": "vibetrack/SITE-3-run-6", "number": 3, "label": "first"}]
+    from vibetrack import plans, repomrs
+    monkeypatch.setattr(plans, "unmerged", lambda c, e: items)
+    monkeypatch.setattr(delivery, "origin_url", lambda top: "git@github.com:o/r.git")
+    made = repomrs.open_for_epic(conn, epic)
+    assert [store.get_task(conn, t)["delivers"] for t in made] == ["vibetrack/SITE-3-run-6"]

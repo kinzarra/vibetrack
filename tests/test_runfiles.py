@@ -210,3 +210,35 @@ def test_reports_live_outside_the_repository_and_open_in_the_dashboard(tmp_path,
     assert runfiles._where(src, "@reports/.hidden") is None and runfiles._report(src, "@reports/../x") is None
     listed = runfiles.folder(src, "@reports/marketing")
     assert listed.entries == (("seo", "@reports/marketing/seo", True),) and runfiles.is_folder(src, "@reports")
+
+
+def test_a_link_keeps_the_code_in_its_words():
+    html = markdown.inline("[`a.py` and more](https://x.example/)", lambda text: "/runs/1/files/a.py")
+    assert html == ('<a href="https://x.example/" rel="noopener noreferrer" target="_blank">'
+                    "<code>a.py</code> and more</a>")
+
+
+def test_a_name_too_long_for_the_disk_is_no_file():
+    assert runfiles.clean("docs/" + "\u044f" * 128) is None
+    assert runfiles.clean("docs/" + "a" * 255) is not None
+
+
+def test_a_link_to_a_closed_file_is_closed_too(repo):
+    (repo / ".env").write_text("KEY=1\n")
+    (repo / "x.png").symlink_to(".env")
+    (repo / "y.png").symlink_to("docs/brief.md")
+    src = runfiles.Source(repo, "HEAD", repo, "the run's working folder")
+    assert runfiles._local(src, "x.png") is None
+    assert runfiles._local(src, "y.png") == (repo / "docs" / "brief.md").resolve()
+
+
+def test_a_huge_file_in_git_is_not_read_into_memory(repo, monkeypatch):
+    src = runfiles.Source(repo, "HEAD", None, "the branch")
+    assert runfiles._blob(src, "docs/brief.md").startswith(b"# Brief")
+    monkeypatch.setattr(runfiles, "BLOB_LIMIT", 10)
+    asked = []
+    real = runfiles._cat
+    monkeypatch.setattr(runfiles, "_cat", lambda src, path, what: asked.append(what) or real(src, path, what))
+    with pytest.raises(runfiles.NotThere, match="too large"):
+        runfiles._blob(src, "docs/brief.md")
+    assert asked == ["-s"]

@@ -18,19 +18,33 @@ file instead.
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
-from vibetrack import store
+from vibetrack import paths, store
 
 SERVICE = "dev.vibetrack.database"
 FAKE_ENV = "VIBETRACK_KEYCHAIN_FILE"
 TIMEOUT = 10
 PREFIX = "b64:"
 NAME_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+NOT_FOUND = 44  # `security` exits with it when there is no such item
+
+
+def service() -> str:
+    """The Keychain is one for the whole Mac: a copy of VibeTrack with a data
+    folder of its own (a trial, a development copy) keeps its passwords apart,
+    or saving `shop` there would replace the live one."""
+    home = paths.home().resolve()
+    if home == (Path.home() / ".vibetrack").resolve():
+        return SERVICE
+    return f"{SERVICE}.{hashlib.sha256(str(home).encode()).hexdigest()[:12]}"
 
 
 def _fake() -> Path | None:
@@ -75,7 +89,11 @@ def save(name: str, password: str) -> None:
         return
     kept = PREFIX + base64.b64encode(password.encode("utf-8")).decode("ascii")
     hexed = kept.encode("ascii").hex()
-    done = _interactive(f"add-generic-password -U -s {SERVICE} -a {account} -l \"VibeTrack: {account}\" -X {hexed}")
+    try:
+        done = _interactive(
+            f"add-generic-password -U -s {service()} -a {account} -l \"VibeTrack: {account}\" -X {hexed}")
+    except (OSError, subprocess.TimeoutExpired):  # the unlock dialog was left open, say
+        raise store.Invalid("the Keychain did not answer; unlock it and save again", "password") from None
     if done.returncode != 0 or "error" in (done.stderr or "").lower():
         raise store.Invalid("the Keychain did not take the password; unlock it and save again", "password")
 
@@ -90,13 +108,27 @@ def get(name: str) -> str | None:
     if fake is not None:
         return _fake_load(fake).get(account)
     try:
-        done = subprocess.run([_security(), "find-generic-password", "-s", SERVICE, "-a", account, "-w"],
+        done = subprocess.run([_security(), "find-generic-password", "-s", service(), "-a", account, "-w"],
                               capture_output=True, text=True, timeout=TIMEOUT)
     except (store.Invalid, OSError, subprocess.TimeoutExpired):
         return None
     if done.returncode != 0:
         return None
     return _unwrap(done.stdout.strip())
+
+
+def missing(name: str) -> bool:
+    """The Keychain says it has no password for `name`. False also when it
+    could not be asked (locked, no answer): then nobody knows."""
+    fake = _fake()
+    if fake is not None:
+        return name not in _fake_load(fake)
+    try:
+        done = subprocess.run([_security(), "find-generic-password", "-s", service(), "-a", _account(name)],
+                              capture_output=True, text=True, timeout=TIMEOUT)
+    except (store.Invalid, OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == NOT_FOUND
 
 
 def _unwrap(kept: str) -> str | None:
@@ -121,7 +153,7 @@ def forget(name: str) -> None:
             fake.write_text(json.dumps(data))
         return
     try:
-        subprocess.run([_security(), "delete-generic-password", "-s", SERVICE, "-a", account],
+        subprocess.run([_security(), "delete-generic-password", "-s", service(), "-a", account],
                        capture_output=True, text=True, timeout=TIMEOUT)
     except (store.Invalid, OSError, subprocess.TimeoutExpired):
         pass

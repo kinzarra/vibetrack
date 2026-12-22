@@ -52,7 +52,9 @@ Checks and feedback of an epic's pull request are worked on by a run of the
 epic itself in its integration worktree (`unit_worktree`), by the agent of the
 subtask that landed last (`epic_agent`).
 
-A failure (no remote, a host that is not GitHub or GitLab, no token, a push
+When the network or the host is away (no answer, a 5xx, a rate limit) the row
+keeps its state and is tried again by itself with a growing pause (`wait`,
+`MAX_WAITS` times). Any other failure (no remote, a host that is not GitHub or GitLab, no token, a push
 refused) is not a crash: the row is `failed` with a sentence for a person,
 `retry` tries again, the task stays in Review, and the local Accept still
 works as the fallback.
@@ -66,6 +68,7 @@ then as quoted lines marked as text from the pull request.
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -73,6 +76,7 @@ from vibetrack import actors, agents, connections, datacheck, db, mergequeue, pa
 
 PURPOSE = "pr_fix"  # runs.purpose of a run that fixes failing checks of a pull request
 VERIFY_PURPOSE = "deploy_check"  # runs.purpose of the look at the live system after a deploy (deploys.py)
+MAX_WAITS = 12  # tries to deliver while the host or the network is away, about 4 hours, before it is `failed`
 MAX_FIXES = 2  # times the agent is resumed to fix failing checks, per pull request
 POLL_SEC = 60
 MAX_BACKOFF_SEC = 30 * 60
@@ -106,7 +110,12 @@ STAGES = {
 
 
 class Problem(Exception):
-    """Delivery cannot go on; the message is for a person."""
+    """Delivery cannot go on; the message is for a person. `temporary`: the
+    same step may work later (no network), so it is tried again by itself."""
+
+    def __init__(self, message: str, temporary: bool = False) -> None:
+        super().__init__(message)
+        self.temporary = temporary
 
 
 # ------------------------------------------------------------ reading
@@ -169,7 +178,8 @@ def way(conn, task) -> dict:
         why = f"{doer['name']} works in {agents.AREA_LABELS[doer['area']]}, which opens no pull requests"
     else:
         why = "set on the task" if chosen else "project setting"
-    return {"way": value, "unit_id": unit["id"], "text": f"{word}: {why}"}
+    return {"way": value, "unit_id": unit["id"], "text": f"{word}: {why}",
+            "unit_ref": store.ref_of(conn, unit["id"]), "epic": bool(agents.field(unit, "is_epic", 0))}
 
 
 def is_pr_task(conn, task) -> bool:
@@ -294,6 +304,28 @@ def for_task(conn, task_id: int) -> dict | None:
     out["stranded"] = (list(runchanges.stranded(conn, [t["id"] for t in subtasks_of(conn, unit["id"])]).values())
                        if row["state"] == "collecting" or (row["state"] == "closed" and row["number"] is None)
                        else [])
+    return out
+
+
+def merge_request_tasks(conn, task) -> list[dict]:
+    """The merge request tasks (repomrs.py) that carry the work of the task's
+    unit: those of an epic, made when its subtasks are closed, and those of
+    the task's other repositories. Shown on every task of the unit, so a
+    subtask's page says where its code went. [{"id", "ref", "status", "pr"}]."""
+    if task["kind"] != "once":
+        return []
+    unit = unit_of(conn, task)
+    rows = conn.execute(
+        "WITH RECURSIVE under(id) AS (SELECT id FROM tasks WHERE parent_id = ? "
+        "UNION SELECT t.id FROM tasks t JOIN under u ON t.parent_id = u.id) "
+        "SELECT t.* FROM tasks t JOIN under u ON u.id = t.id WHERE t.delivers IS NOT NULL ORDER BY t.id",
+        (unit["id"],)).fetchall()
+    out = []
+    for row in rows:
+        live = latest(conn, row["id"])
+        out.append({"id": row["id"], "ref": store.ref_of(conn, row["id"]), "status": row["status"],
+                    "branch": row["delivers"],
+                    "pr": as_dict(live, store.ref_of(conn, row["id"]), row["title"]) if live is not None else None})
     return out
 
 
@@ -427,11 +459,16 @@ def check_readiness(conn, project_id: int) -> dict:
 
 
 def project_hosts(conn) -> list[str]:
-    """The hosts the `pr` projects' repositories are on (local git only), for the Connections list."""
-    hosts = set()
-    for row in conn.execute("SELECT id FROM projects WHERE delivery = 'pr'"):
-        hosts.update(r["host"] for r in readiness(conn, row["id"])["repos"] if r["host"])
-    return sorted(hosts)
+    """The hosts the `pr` projects' repositories are on (local git only), for the Connections list.
+    One git call per folder, side by side: `readiness` of every project took half a second."""
+    folders = [row["path"] for row in conn.execute(
+        "SELECT DISTINCT r.path FROM repos r JOIN projects p ON p.id = r.project_id WHERE p.delivery = 'pr'")]
+    if not folders:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(folders))) as pool:
+        urls = {url for url in pool.map(lambda f: origin_url(f) if Path(f).is_dir() else None, folders) if url}
+    remotes = [prhost.parse_remote(url, connections.kind_of) for url in urls]
+    return sorted({remote.host for remote in remotes if remote is not None})
 
 
 # -------------------------------------------------------------- actions
@@ -491,8 +528,8 @@ def continues_branch(conn, run, task) -> bool:
     if (agents.field(run, "purpose") in ("plan", VERIFY_PURPOSE) or task["kind"] != "once"
             or not is_pr_task(conn, task)):
         return False  # a check after the deploy reads the fresh base in a throwaway worktree
-    if conn.execute("SELECT 1 FROM pull_requests WHERE task_id = ? AND state IN ('opening', 'open')",
-                    (task["id"],)).fetchone() is not None:
+    row = current(conn, task["id"])  # a failed one too: what a run fixes must be on the branch that is delivered
+    if row is not None and row["state"] != "collecting":
         return True
     return kept_branch(conn, task) is not None  # the work the merge left behind goes on (`restart_kept`)
 
@@ -622,6 +659,27 @@ def ensure_integration(conn, unit, top) -> str:
         elif row["head_branch"] is None:
             _set(conn, row["id"], head_branch=branch, base_branch=row["base_branch"] or base, repo_top=str(top))
     return worktree.run_git(top, "rev-parse", "--verify", f"refs/heads/{branch}").stdout.strip()
+
+
+def work_in(conn, unit, top) -> None:
+    """An epic with no repository of its own set works where its pull request
+    is: its subtasks may have worked in another repository than the project's
+    first, and a run on the epic (a fix, a reply) must start in that one."""
+    if agents.field(unit, "repo_id") is not None:
+        return
+    repos = conn.execute("SELECT id, path FROM repos WHERE project_id = ? ORDER BY id", (unit["project_id"],)).fetchall()
+    here = next((i for i, repo in enumerate(repos) if top_of(repo["path"]) == top_of(top)), 0)
+    if here:  # the first one is where it works anyway
+        conn.execute("UPDATE tasks SET repo_id = ? WHERE id = ?", (repos[here]["id"], unit["id"]))
+
+
+def top_of(folder) -> Path | None:
+    """The top folder of the repository `folder` is in; None when it cannot be reached."""
+    try:
+        place = worktree.locate(folder) if folder and Path(folder).is_dir() else None
+    except (OSError, worktree.WorktreeError):
+        return None
+    return place.top if place is not None else None
 
 
 def kept_branch(conn, task):
@@ -790,7 +848,10 @@ def unit_worktree(conn, task, place) -> dict | None:
 
         return repomrs.worktree_for(conn, task, place)
     row = current(conn, task["id"])
-    if place is None or row is None or row["state"] not in LIVE or row["head_branch"] != integration_branch(conn, task):
+    # (a `failed` row too: the run that takes the owner's data out of the branch, a reply that fixes a refused push)
+    if place is None or row is None or row["head_branch"] != integration_branch(conn, task):
+        return None
+    if not worktree.branch_exists(place.top, row["head_branch"]):
         return None
     root = integration_dir(conn, task)
     head = worktree.run_git(place.top, "rev-parse", "--verify", f"refs/heads/{row['head_branch']}").stdout.strip()
@@ -834,7 +895,11 @@ def ready_unit(conn, row) -> None:
     place = integration_dir(conn, store.get_task(conn, row["task_id"]))
     if worktree.is_worktree_of(place, top):
         # what a run on the epic itself left uncommitted there is part of what it adds (`deliver` commits it too)
-        worktree.save_changes(place, f"VibeTrack: changes of the epic ({store.ref_of(conn, row['task_id'])})")
+        try:
+            worktree.save_changes(place, f"VibeTrack: changes of the epic ({store.ref_of(conn, row['task_id'])})")
+        except worktree.WorktreeError as exc:
+            _fail(conn, row, f"What a run left in the epic's folder cannot be saved: {exc}.")
+            return
     against = "HEAD"
     if base:
         against = f"refs/remotes/origin/{base}"
@@ -856,10 +921,7 @@ def ready_unit(conn, row) -> None:
 
 def reachable(top) -> bool:
     """The folder is there and is a git repository."""
-    try:
-        return Path(top).is_dir() and worktree.locate(top) is not None
-    except (OSError, worktree.WorktreeError):
-        return False
+    return top_of(top) is not None
 
 
 def end_unit(conn, row, branch_there: bool) -> None:
@@ -931,9 +993,12 @@ def after_run(conn, run_id: int) -> int | None:
     if agents.field(task, "delivers"):
         # a merge request task (repomrs.py): its run worked on the carried branch, whose merge request is live
         return request(conn, task["id"], run_id) if current(conn, task["id"]) is not None else None
-    if not is_pr_task(conn, task) or task["status"] not in ("review", "done") or is_subtask_of_unit(conn, task):
-        return None  # a subtask lands in its epic's branch through the merge queue instead
     live = current(conn, task["id"])
+    if not is_pr_task(conn, task) or task["status"] not in ("review", "done"):
+        return None
+    if is_subtask_of_unit(conn, task) and live is None:
+        return None  # a subtask lands in its epic's branch through the merge queue instead
+    # (a subtask with a pull request of its own, opened before its project delivered by pull request, keeps it)
     if live is not None and run["worktree"] and run["worktree"] == str(integration_dir(conn, task)):
         return request(conn, task["id"], run_id)  # a run on the epic's own branch (a fix, feedback)
     if not run["branch"] or not run["base_commit"]:
@@ -943,8 +1008,10 @@ def after_run(conn, run_id: int) -> int | None:
         root = Path(run["worktree"]) if run["worktree"] else None
         if worktree.changes(top, run["base_commit"], run["branch"], root).empty:
             return None
-    except (store.Invalid, worktree.WorktreeError):
+    except store.Invalid:
         return None
+    except worktree.WorktreeError:
+        pass  # git cannot tell: the delivery then says why, instead of dropping the work without a word
     return request(conn, task["id"], run_id)
 
 
@@ -953,7 +1020,9 @@ def after_run(conn, run_id: int) -> int | None:
 
 def has_work(conn, now: int | None = None) -> bool:
     """Something to push, an open pull request due for a look, or the deploy
-    of a merged one. Cheap: one indexed query."""
+    of a merged one. Cheap: one indexed query, and a second one when it finds nothing."""
+    from vibetrack import deploys  # deploys builds on this module
+
     now = db.now() if now is None else now
     return conn.execute(
         "SELECT 1 FROM pull_requests pr WHERE COALESCE(pr.next_poll_at, 0) <= ? AND ("
@@ -961,10 +1030,11 @@ def has_work(conn, now: int | None = None) -> bool:
         "(pr.state = 'collecting' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.parent_id = pr.task_id "
         "AND t.status NOT IN ('done', 'canceled'))) "
         "OR (pr.state IN ('opening', 'open') AND pr.push_wanted = 1) "
-        "OR (pr.state IN ('open', 'failed') AND pr.number IS NOT NULL AND pr.push_wanted = 0) "
-        # a merged one whose deploy is watched (deploys.py); a final deploy state is never looked at again
+        # a failed one is watched whatever could not be pushed: it can be merged or closed on the host all the same
+        "OR (pr.number IS NOT NULL AND (pr.state = 'failed' OR (pr.state = 'open' AND pr.push_wanted = 0))) "
+        # a merged one whose deploy is watched (deploys.py)
         "OR (pr.state = 'merged' AND pr.deploy_state IN ('waiting', 'running'))) LIMIT 1",
-        (now,)).fetchone() is not None
+        (now,)).fetchone() is not None or bool(deploys.due(conn, now))
 
 
 def busy(conn, task_id: int) -> bool:
@@ -1011,8 +1081,8 @@ def process(conn, stopping: threading.Event, now: int | None = None) -> int:
             trouble(conn, row, exc)
         done += 1
     for row in conn.execute(
-            "SELECT * FROM pull_requests WHERE state IN ('open', 'failed') AND number IS NOT NULL "
-            "AND push_wanted = 0 AND COALESCE(next_poll_at, 0) <= ? ORDER BY id", (now,)).fetchall():
+            "SELECT * FROM pull_requests WHERE number IS NOT NULL "
+            "AND (state = 'failed' OR (state = 'open' AND push_wanted = 0)) AND COALESCE(next_poll_at, 0) <= ? ORDER BY id", (now,)).fetchall():
         if stopping.is_set():
             return done
         try:
@@ -1032,7 +1102,8 @@ class Context:
         self.project = store.get_project(conn, self.task["project_id"])
         self.ref = store.ref_of(conn, self.task["id"])
         try:
-            self.top = runchanges.repo_top(conn, self.task["id"])
+            # the repository that holds the row's branch: an epic's can be another one than the project's first
+            self.top = top_of(row["repo_top"]) or runchanges.repo_top(conn, self.task["id"])
         except store.Invalid as exc:
             raise Problem(f"The repository of this task is not there: {exc}.") from None
         url = origin_url(self.top)
@@ -1066,7 +1137,7 @@ def _fail(conn, row, message: str) -> None:
     kind = prhost.WORDS.get(row["provider"] or "github", "pull request")
     with db.tx(conn):
         _set(conn, row["id"], state="failed", error=message[:1000])
-        if row["error"] != message[:1000]:
+        if row["error"] != message[:1000] or row["state"] != "failed":
             _note(conn, row["task_id"], f"Could not deliver the {kind}: {message} The task stays here; Retry "
                                         "tries again, or Accept merges it into your working copy instead.")
 
@@ -1146,8 +1217,11 @@ def push(top, branch: str, replaces: str | None = None) -> None:
             done = worktree.run_git(top, "push", "--porcelain", f"--force-with-lease=refs/heads/{branch}:{replaces}",
                                     "origin", spec, check=False, timeout=PUSH_TIMEOUT)
     if done.returncode != 0:
-        raw = (done.stderr or done.stdout).strip()
+        # `--porcelain` puts the refused ref and why on stdout ("[rejected] (fetch first)"), the rest is on stderr
+        raw = f"{done.stderr.strip()}\n{done.stdout.strip()}".strip()
         low = raw.lower()
+        if any(words in low for words in NO_NETWORK):
+            raise Problem(f"origin could not be reached to push {branch}. It is tried again.", temporary=True)
         if "non-fast-forward" in low or "fetch first" in low or "[rejected]" in low:
             raise Problem(f"origin refused the push of {branch}: it has commits there that the local branch lacks.")
         if "permission" in low or "denied" in low or "authentication" in low or "could not read" in low:
@@ -1157,6 +1231,13 @@ def push(top, branch: str, replaces: str | None = None) -> None:
         raise Problem(f"git push of {branch} to origin failed: {first}")
 
 
+# What git, curl and ssh say when the remote did not answer (not when it refused).
+NO_NETWORK = ("could not resolve host", "couldn't resolve host", "failed to connect to", "couldn't connect to server",
+              "connection timed out", "operation timed out", "connection refused", "network is unreachable",
+              "no route to host", "connection reset by peer", "temporary failure in name resolution",
+              "requested url returned error: 5", "requested url returned error: 429")
+
+
 def deliver(conn, row, logins: dict) -> None:
     """Step 2: commit, push, open (or update) the pull request."""
     try:
@@ -1164,6 +1245,8 @@ def deliver(conn, row, logins: dict) -> None:
         run = conn.execute("SELECT * FROM runs WHERE id = ?", (row["run_id"],)).fetchone() if row["run_id"] else None
         epic = row["head_branch"] is not None and row["head_branch"] == integration_branch(conn, ctx.task)
         carried = agents.field(ctx.task, "delivers")  # a merge request task of an epic (repomrs.py)
+        if epic:
+            work_in(conn, ctx.task, ctx.top)
         if carried:
             branch = carried
         elif epic:
@@ -1187,7 +1270,9 @@ def deliver(conn, row, logins: dict) -> None:
         if not base:
             try:
                 base = ctx.host.default_branch(ctx.remote.slug)
-            except prhost.HostError:
+            except prhost.HostError as exc:
+                if exc.temporary:
+                    raise  # the host is away: not a reason to guess the base
                 base = None
             base = base or local_default(ctx.top)
         if not base:
@@ -1216,7 +1301,7 @@ def deliver(conn, row, logins: dict) -> None:
                 return
         if head != row["pushed_sha"]:
             guard_data(ctx, row, base, head)
-            push(ctx.top, branch, merged_head(conn, row, branch))
+            push(ctx.top, branch, merged_head(ctx, row, branch))
         opened = None
         if not row["number"]:
             title, body = describe_pr(ctx, run, root)
@@ -1238,8 +1323,37 @@ def deliver(conn, row, logins: dict) -> None:
                 what = "the new commits of its subtasks" if epic or run is None else f"the commits of run {run['id']}"
                 _note(conn, row["task_id"], f"Pushed {what} to {ctx.word} #{row['number']}.")
             _set(conn, row["id"], **fields)
+            if opened is not None or head != row["pushed_sha"]:
+                reopen_for_merge(conn, row["task_id"], ctx.word)
     except (Problem, prhost.HostError, worktree.WorktreeError, store.Invalid) as exc:
-        _fail(conn, get(conn, row["id"]), str(exc))
+        row = get(conn, row["id"])
+        if getattr(exc, "temporary", False) and row["poll_errors"] + 1 < MAX_WAITS:
+            wait(conn, row, str(exc))
+        elif getattr(exc, "temporary", False):
+            _fail(conn, row, f"{str(exc).split(' It is tried again')[0]} VibeTrack tried {MAX_WAITS} times.")
+        else:
+            _fail(conn, row, str(exc))
+
+
+def wait(conn, row, reason: str) -> None:
+    """The host or the network is away: the row stays as it is and is tried
+    again, after a pause that grows. The reason shows on the task's page."""
+    errors = row["poll_errors"] + 1
+    with db.tx(conn):
+        _set(conn, row["id"], poll_errors=errors, error=reason[:1000],
+             next_poll_at=db.now() + min(POLL_SEC * 2 ** min(errors, 10), MAX_BACKOFF_SEC))
+
+
+def reopen_for_merge(conn, task_id: int, word: str) -> None:
+    """A task closed as Done whose work now goes in an open pull request (a
+    subtask added to it later, a fix pushed after it was closed by hand) is
+    back in Review: Done means merged, and the board must show what waits for
+    the owner's merge. Inside the caller's transaction."""
+    task = store.get_task(conn, task_id)
+    if task["status"] == "done" and not store.has_active_run(conn, task_id):
+        store.set_status(conn, task_id, "review")
+        _note(conn, task_id, f"Back in Review: its {word} is open and waits for your merge; the task closes when "
+                             "it is merged.")
 
 
 def guard_data(ctx: Context, row, base: str, head: str) -> None:
@@ -1247,7 +1361,9 @@ def guard_data(ctx: Context, row, base: str, head: str) -> None:
     nothing is pushed, the agent is asked once per head to take the data out
     (at most MAX_FIXES times per pull request), and the reason stays on the row."""
     conn = ctx.conn
-    start = fetch_base(ctx.top, base) or base
+    seen = f"refs/remotes/origin/{base}"
+    known = worktree.run_git(ctx.top, "rev-parse", "--verify", "--quiet", seen, check=False).returncode == 0
+    start = fetch_base(ctx.top, base) or (seen if known else base)
     try:
         findings = datacheck.scan(ctx.top, start, head, datacheck.task_attachments(conn, ctx.task["id"]))
     except datacheck.Unreadable as exc:
@@ -1274,12 +1390,14 @@ def guard_data(ctx: Context, row, base: str, head: str) -> None:
     raise Problem(reason)
 
 
-def merged_head(conn, row, branch: str) -> str | None:
-    """The head the host merged of the task's earlier pull request from the
-    same branch, when there is one (see `push`)."""
-    found = conn.execute(
-        "SELECT head_sha, pushed_sha FROM pull_requests WHERE task_id = ? AND id < ? AND state = 'merged' "
-        "AND head_branch = ? ORDER BY id DESC LIMIT 1", (row["task_id"], row["id"], branch)).fetchone()
+def merged_head(ctx: Context, row, branch: str) -> str | None:
+    """The head the host merged of an earlier pull request from the same
+    branch of the same repository, when there is one (see `push`): the task's
+    own, or that of an earlier merge request task (repomrs.open_for_side)."""
+    found = ctx.conn.execute(
+        "SELECT head_sha, pushed_sha FROM pull_requests WHERE host = ? AND repo_slug = ? AND id < ? "
+        "AND state = 'merged' AND head_branch = ? ORDER BY id DESC LIMIT 1",
+        (ctx.remote.host, ctx.remote.slug, row["id"], branch)).fetchone()
     return (found["head_sha"] or found["pushed_sha"]) if found is not None else None
 
 
@@ -1312,7 +1430,9 @@ def watch(conn, row, logins: dict) -> None:
         with db.tx(conn):
             _set(conn, row["id"], poll_errors=errors,
                  next_poll_at=db.now() + min(POLL_SEC * 2 ** min(errors, 10), MAX_BACKOFF_SEC),
-                 error=str(exc)[:1000] if row["state"] != "failed" or errors > 1 else row["error"])
+                 # why a push was refused stays on the row: that is what the owner has to act on
+                 error=row["error"] if row["state"] == "failed" and (errors == 1 or row["push_wanted"])
+                 else str(exc)[:1000])
         return
     # a row that `trouble` failed recovers once the host answers again: it is open as before
     recovered = row["state"] == "failed" and row["poll_errors"] >= MAX_ERRORS
@@ -1353,6 +1473,9 @@ def ended(ctx: Context, row, view: prhost.View) -> None:
             _note(ctx.conn, row["task_id"], f"{ctx.word.capitalize()} #{row['number']} was closed on "
                                             f"{ctx.remote.host} without merging. The task stays in Review: reply "
                                             "to the agent, Accept it here, or close the task.")
+            task = store.get_task(ctx.conn, row["task_id"])
+            if agents.field(task, "delivers") and task["status"] in ("in_progress", "blocked"):
+                store.set_status(ctx.conn, task["id"], "review")  # nothing follows it any more: the owner decides
 
 
 def move_base(conn, top, base: str) -> str | None:

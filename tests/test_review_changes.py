@@ -679,7 +679,7 @@ def test_a_pdf_of_the_reports_is_shown_and_any_file_can_be_downloaded(client, co
     task, run, root = worked(conn, repo)
     project = conn.execute("SELECT project_id FROM tasks WHERE id = ?", (task,)).fetchone()[0]
     kept = reports.folder(conn, project)
-    (kept / "Отчёт guide.pdf").write_bytes(b"%PDF-1.4\n\0binary")
+    (kept / "\u041e\u0442\u0447\u0451\u0442 guide.pdf").write_bytes(b"%PDF-1.4\n\0binary")
     (root / "data.bin").write_bytes(b"\0\1\2")
     worktree.save_changes(root, "a binary")
     name = "%40reports/%D0%9E%D1%82%D1%87%D1%91%D1%82%20guide.pdf"  # as the page writes it

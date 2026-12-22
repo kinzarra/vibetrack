@@ -47,7 +47,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from vibetrack import actors, agents, db, repolock, settings, store, usage
+from vibetrack import agents, db, repolock, reviews, settings, store, usage
 
 HOLD_KEY = "queue_hold"
 # The daemon records the number of workers it started with (see `workers_now`).
@@ -56,11 +56,17 @@ WORKERS_KEY = "daemon_workers"
 THROTTLE_PERCENT = 80
 # When a limit error gives no reset time and the usage seen gives none either.
 LIMIT_PAUSE_SEC = 3600
+# A task is continued after the limit at most this many times in a row; then a
+# person looks: an error that only reads like the limit would repeat for ever.
+MAX_LIMIT_REPEATS = 24
 # How `claude` reports a used-up subscription: "Claude AI usage limit
 # reached|1767225600", "5-hour limit reached ∙ resets 3pm", "You've hit your
 # limit · resets 6pm". Matched loosely: the wording is not a stable contract.
 LIMIT_RE = re.compile(
-    r"(usage|rate|session|weekly|5-hour|hour|opus)[ -]?limit|limit (reached|hit|exceeded)|hit your (\w+ )?limit",
+    # not the subscription's: "rate limiting" (what a task was about), a context, turn or token limit
+    r"(usage|rate|session|weekly|5-hour|hour|opus)[ -]?limit(?!ing|er)|"
+    r"(?<!context )(?<!turn )(?<!turns )(?<!token )(?<!tokens )(?<!output )limit (reached|hit|exceeded)|"
+    r"hit your (?!context |turn |token |output )(\w+ )?limit",
     re.IGNORECASE,
 )
 RESET_EPOCH_RE = re.compile(r"limit[^|\n]{0,40}\|(\d{10})\b", re.IGNORECASE)
@@ -170,17 +176,40 @@ def run_limit_until(conn, run) -> int:
     return run["limit_until"] if run["limit_until"] is not None else limit_until(conn, run["error"], run["finished_at"])
 
 
+def limit_worn_out(conn, task_id: int, review: bool = False) -> bool:
+    """The task's runs (with `review`, its review runs) stopped on the usage
+    limit MAX_LIMIT_REPEATS times in a row: no more automatic repeats. A run
+    that ended another way, or one a person started, begins a new count."""
+    kind = "trigger = 'review'" if review else "trigger != 'review'"
+    return conn.execute(
+        f"SELECT count(*) FROM runs WHERE task_id = ? AND {kind} AND status = 'limited' "
+        f"AND id > COALESCE((SELECT max(id) FROM runs WHERE task_id = ? AND {kind} "
+        "AND status IN ('ok', 'failed', 'timeout')), 0) "
+        "AND id >= COALESCE((SELECT max(id) FROM runs WHERE task_id = ? AND trigger = 'manual'), 0)",
+        (task_id, task_id, task_id)).fetchone()[0] >= MAX_LIMIT_REPEATS
+
+
 def limit_pause(conn, now: int | None = None) -> dict | None:
-    """When the last finished run stopped on the usage limit and that limit
-    has not reset yet: {"until", "run_id", "at"}; else None."""
+    """When a run stopped on the usage limit and that limit has not reset
+    yet: {"until", "run_id", "at"}; else None. Only a run that started after
+    it and worked shows the limit is over: one that was stopped, cut off or
+    failed says nothing about it, nor does one that was under way already."""
     now = db.now() if now is None else now
     last = conn.execute(
-        "SELECT id, status, error, finished_at, limit_until FROM runs WHERE finished_at IS NOT NULL "
-        "ORDER BY finished_at DESC, id DESC LIMIT 1"
-    ).fetchone()
-    # `failed` with a limit error: a run from before `limited` existed
-    if last is None or last["status"] not in ("failed", "limited") or not hit_limit(last["error"]):
-        return None
+        "SELECT id, status, error, finished_at, limit_until FROM runs WHERE status = 'limited' AND limit_until > ? "
+        "ORDER BY finished_at DESC, id DESC LIMIT 1", (now,)).fetchone()
+    if last is not None and conn.execute(
+            "SELECT 1 FROM runs WHERE finished_at >= ? AND id != ? AND (status = 'limited' AND finished_at > ? "
+            "OR status = 'ok' AND COALESCE(started_at, queued_at) >= ?) LIMIT 1",
+            (last["finished_at"], last["id"], last["finished_at"], last["finished_at"])).fetchone() is not None:
+        last = None
+    if last is None:
+        # `failed` with a limit error: a run from before `limited` existed
+        last = conn.execute(
+            "SELECT id, status, error, finished_at, limit_until FROM runs WHERE finished_at IS NOT NULL "
+            "AND status NOT IN ('cancelled', 'interrupted') ORDER BY finished_at DESC, id DESC LIMIT 1").fetchone()
+        if last is None or last["status"] != "failed" or not hit_limit(last["error"]):
+            return None
     until = run_limit_until(conn, last)
     if until <= now:
         return None
@@ -217,6 +246,22 @@ def due_to_continue(conn, now: int) -> list:
     return [row for row in rows if run_limit_until(conn, row) <= now]
 
 
+def due_reviews(conn, now: int) -> list:
+    """Tasks in Review whose agent reviewer was stopped by the usage limit
+    before it gave a verdict, and may look again now. Rows as in `waiting`,
+    with `reviewer`: the agent that reviews the task (another one may have been
+    picked since; a person's review starts no run)."""
+    rows = conn.execute(
+        "SELECT t.*, p.key, r.id AS run_id, r.limit_until, r.finished_at, r.error "
+        "FROM runs r JOIN tasks t ON t.id = r.task_id JOIN projects p ON p.id = t.project_id "
+        "WHERE r.status = 'limited' AND r.trigger = 'review' AND t.kind = 'once' AND t.status = 'review' "
+        "AND r.id = (SELECT max(x.id) FROM runs x WHERE x.task_id = t.id) "
+        "AND NOT EXISTS (SELECT 1 FROM reviews v WHERE v.run_id = r.id) ORDER BY r.finished_at, r.id").fetchall()
+    if not rows or limit_pause(conn, now) is not None:
+        return []
+    return [row for row in rows if run_limit_until(conn, row) <= now and not limit_worn_out(conn, row["id"], True)]
+
+
 def release_limit(conn, now: int | None = None) -> int:
     """The person says the limit is over (it reset early, or they switched
     account): the pause ends and tasks that wait for it continue on the next
@@ -234,46 +279,76 @@ def continue_limited(conn, workers: int, now: int | None = None) -> list[int]:
     """Continue the tasks that waited for the limit to reset, as far as workers,
     their agents' `max_parallel` and folders without isolation allow, at most
     `limit_batch` per tick (one when a usage window is nearly used up), and
-    none while the weekly pause (`pause_at_week`) holds. Returns run ids."""
+    none while the weekly pause (`pause_at_week`) holds. A review the limit
+    stopped is started again under the same limits, after them. Returns run ids."""
     now = db.now() if now is None else now
-    if not due_to_continue(conn, now):  # most ticks: nothing waits, no write lock
-        return []
-    if week_pause(conn, now):
+    cache = Seen()
+    if not _to_continue(conn, workers, now, cache):  # most ticks: nothing waits, no write lock
         return []
     queued = []
-    with db.tx(conn):
-        due = due_to_continue(conn, now)
-        cache: dict = {}
-        busy = repolock.holds(conn, cache)
-        load = agent_load(conn)
-        percent = usage.used_percent(conn, now)
-        batch = 1 if percent is not None and percent >= THROTTLE_PERCENT else settings.value("limit_batch")
-        free = workers - conn.execute(
-            "SELECT count(*) FROM runs WHERE status IN ('queued', 'running')").fetchone()[0]
-        reserved: list[tuple[repolock.Layout, str]] = []
-        reserved_agents: Counter = Counter()
-        for task in due:
-            if len(queued) >= batch or free <= 0:
-                break
-            agent = agents.for_task(conn, task)
-            if agent is None:
-                continue
-            if len(load.get(agent["id"], [])) + reserved_agents[agent["id"]] >= agents.max_parallel(agent):
-                continue
-            lay = layout(conn, task, cache)
-            if repolock.collision(lay, busy) or repolock.collision(lay, reserved):
-                continue
-            run_id = store.queue_after_limit(conn, task)
-            if run_id is None:
-                continue
-            queued.append(run_id)
-            free -= 1
-            reserved_agents[agent["id"]] += 1
-            reserved.append((lay, store.ref_text(task["key"], task["number"])))
+    cache.closed = True
+    try:
+        with db.tx(conn):
+            for task, review in _to_continue(conn, workers, now, cache):
+                run_id = store.queue_review(conn, task) if review else store.queue_after_limit(conn, task)
+                if run_id is not None:
+                    queued.append(run_id)
+    except Unseen:
+        return []  # nothing was written: the next tick looks again
     return queued
 
 
+def _to_continue(conn, workers: int, now: int, cache: dict) -> list[tuple]:
+    """What `continue_limited` may start now: (task, whether it is a review)."""
+    due = [(task, False) for task in due_to_continue(conn, now)]
+    due += [(task, True) for task in due_reviews(conn, now)]
+    if not due or week_pause(conn, now):
+        return []
+    busy = repolock.holds(conn, cache)
+    load = agent_load(conn)
+    percent = usage.used_percent(conn, now)
+    batch = 1 if percent is not None and percent >= THROTTLE_PERCENT else settings.value("limit_batch")
+    free = workers - active_count(conn)
+    picked: list[tuple] = []
+    reserved: list[tuple[repolock.Layout, str]] = []
+    reserved_agents: Counter = Counter()
+    for task, review in due:
+        if len(picked) >= min(batch, free):
+            break
+        agent = reviews.agent_reviewer(conn, task) if review else agents.for_task(conn, task)
+        if agent is None:
+            continue
+        if len(load.get(agent["id"], [])) + reserved_agents[agent["id"]] >= agents.max_parallel(agent):
+            continue
+        lay = layout(conn, task, cache)
+        if repolock.collision(lay, busy) or repolock.collision(lay, reserved):
+            continue
+        picked.append((task, review))
+        reserved_agents[agent["id"]] += 1
+        reserved.append((lay, store.ref_text(task["key"], task["number"])))
+    return picked
+
+
 # ------------------------------------------------------------- the plan
+
+
+class Unseen(Exception):
+    """A folder `Seen` was not asked about before it was closed."""
+
+
+class Seen(dict):
+    """The cache of folder layouts (repolock.py) for a decision made twice:
+    first freely, asking git, then `closed` inside the write transaction,
+    where git is never run: a repository on a disk that does not answer would
+    hold the lock, and every other write would fail as "database is locked".
+    A folder that is new since the first look raises `Unseen`."""
+    closed = False
+
+    def __contains__(self, key) -> bool:
+        found = super().__contains__(key)
+        if self.closed and not found:
+            raise Unseen(key)
+        return found
 
 
 def layout(conn, task, cache: dict) -> repolock.Layout:
@@ -309,6 +384,10 @@ def agent_load(conn) -> dict[int, list[str]]:
     return load
 
 
+def active_count(conn) -> int:
+    return conn.execute("SELECT count(*) FROM runs WHERE status IN ('queued', 'running')").fetchone()[0]
+
+
 def workers_now(conn) -> int:
     """The workers the daemon runs with: what it recorded when it started
     (the setting may have changed since, and counts after a restart), else the setting."""
@@ -332,7 +411,7 @@ def queued_tasks(conn, project_id: int | None = None) -> list:
     ).fetchall()
 
 
-def plan(conn, workers: int, now: int | None = None, cap: int | None = None) -> dict:
+def plan(conn, workers: int, now: int | None = None, cap: int | None = None, cache: dict | None = None) -> dict:
     """What the queue would do now, without doing it.
 
     Returns {"pause": limit_pause(...), "throttle": percent of the usage
@@ -343,11 +422,11 @@ def plan(conn, workers: int, now: int | None = None, cap: int | None = None) -> 
     and for the reasons that name numbers: "agent" (name), "busy" and "limit"
     (the agent's active runs and `max_parallel`), "workers", "usage")}.
     `cap` (set while tasks stopped by the limit are still continuing) is how
-    many new runs may start."""
+    many new runs may start. `cache`: see `Seen`."""
     now = db.now() if now is None else now
     pause = limit_pause(conn, now)
     held = held_ids(conn)
-    cache: dict = {}
+    cache = {} if cache is None else cache
     busy = repolock.holds(conn, cache)
     load = agent_load(conn)
     percent = usage.used_percent(conn, now)
@@ -363,6 +442,12 @@ def plan(conn, workers: int, now: int | None = None, cap: int | None = None) -> 
     started = 0
     entries = []
     position = 0
+    # Read once, not per task: a long To do asked for the same few agents and
+    # people again and again, and most tasks wait for nothing.
+    people = {row["id"]: row for row in conn.execute("SELECT * FROM actors WHERE kind = 'human'")}
+    picked: dict = {}  # (the task's agent, its project) -> agent
+    linked = {row[0] for row in conn.execute(
+        "SELECT task_id FROM task_deps UNION SELECT parent_id FROM tasks WHERE parent_id IS NOT NULL")}
     for task in queued_tasks(conn):
         ref = store.ref_text(task["key"], task["number"])
         entry = {"task_id": task["id"], "ref": ref, "position": None, "reason": None,
@@ -374,15 +459,20 @@ def plan(conn, workers: int, now: int | None = None, cap: int | None = None) -> 
         if task["id"] in held:
             entry["reason"] = "held"
             continue
-        person = actors.task_human(conn, task)
+        person = people.get(task["assignee_id"])
         if person is not None:
             entry.update(reason="person", person=person["name"])
             continue
-        agent = agents.for_task(conn, task)
+        choice = (task["agent_id"], task["project_id"])
+        if choice not in picked:
+            picked[choice] = agents.for_task(conn, task)
+        agent = picked[choice]
         if agent is None:
             entry["reason"] = "no_agent"
             continue
-        deps = store.open_dependencies(conn, task["id"])
+        deps = store.open_dependencies(conn, task["id"]) if task["id"] in linked else []
+        if task["id"] in linked and not agents.field(task, "is_epic", 0):
+            deps += [ref for ref in store.open_subtasks(conn, task["id"]) if ref not in deps]
         if deps:
             entry.update(reason="deps", blocker=", ".join(deps))
             continue
@@ -432,20 +522,31 @@ def week_pause(conn, now: int | None = None) -> dict | None:
 def claim(conn, workers: int, now: int | None = None, cap: int | None = None) -> list[int]:
     """Start a run for every queued task that may start now (at most `cap`
     when given). Returns run ids."""
-    # Most ticks find an empty queue: look first without the write lock.
+    # Most ticks find an empty queue, or no room: look first without the write
+    # lock and without asking git about every project.
+    now = db.now() if now is None else now
     if conn.execute("SELECT 1 FROM tasks WHERE kind = 'once' AND status = 'todo' LIMIT 1").fetchone() is None:
         return []
+    if cap == 0 or active_count(conn) >= workers or limit_pause(conn, now) or week_pause(conn, now):
+        return []
+    cache = Seen()
+    if not any(entry["take"] for entry in plan(conn, workers, now, cap, cache)["entries"]):
+        return []
     queued = []
-    with db.tx(conn):
-        for entry in plan(conn, workers, now, cap)["entries"]:
-            if not entry["take"]:
-                continue
-            task = store.get_task(conn, entry["task_id"])
-            run_id = db.queue_run(conn, task["id"], "manual", **store.run_args(conn, task))
-            if run_id is None:
-                continue
-            store.set_status(conn, task["id"], "in_progress")
-            queued.append(run_id)
+    cache.closed = True
+    try:
+        with db.tx(conn):
+            for entry in plan(conn, workers, now, cap, cache)["entries"]:
+                if not entry["take"]:
+                    continue
+                task = store.get_task(conn, entry["task_id"])
+                run_id = db.queue_run(conn, task["id"], "manual", **store.run_args(conn, task))
+                if run_id is None:
+                    continue
+                store.set_status(conn, task["id"], "in_progress")
+                queued.append(run_id)
+    except Unseen:
+        return []  # nothing was written: the next tick looks again
     return queued
 
 

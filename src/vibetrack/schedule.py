@@ -13,6 +13,7 @@ from datetime import datetime, time, timedelta
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 UNITS = {"m": 60, "h": 3600, "d": 86400}
 MIN_INTERVAL_SEC = 60
+MAX_INTERVAL_SEC = 366 * 86400  # past the year 9999 a date cannot even be shown
 
 
 class ScheduleError(ValueError):
@@ -45,11 +46,13 @@ def parse(spec: str) -> Schedule:
     head, tail = parts
 
     if head == "every":
-        if len(tail) < 2 or tail[-1] not in UNITS or not tail[:-1].isdigit():
+        if len(tail) < 2 or tail[-1] not in UNITS or not (tail[:-1].isascii() and tail[:-1].isdigit()):
             raise ScheduleError(f"bad interval {tail!r}: expected e.g. 30m, 2h, 1d")
         seconds = int(tail[:-1]) * UNITS[tail[-1]]
         if seconds < MIN_INTERVAL_SEC:
             raise ScheduleError("interval must be at least 1 minute")
+        if seconds > MAX_INTERVAL_SEC:
+            raise ScheduleError("interval must be at most 366 days")
         return Schedule(every_sec=seconds)
 
     if head == "daily":

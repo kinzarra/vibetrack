@@ -98,25 +98,31 @@ def git_env() -> dict[str, str]:
 
 
 def run_git(folder, *args: str, timeout: int = GIT_TIMEOUT, check: bool = True,
-            git_dir: bool = False) -> subprocess.CompletedProcess:
-    """`git -C <folder> <args>` (with `git_dir`: `git --git-dir=<folder> <args>`)."""
+            git_dir: bool = False, exact: bool = False) -> subprocess.CompletedProcess:
+    """`git -C <folder> <args>` (with `git_dir`: `git --git-dir=<folder> <args>`).
+    `exact`: the output keeps its line ends (CRLF, a lone CR) as git gave them."""
     binary = shutil.which("git")
     if binary is None:
         raise WorktreeError("git not found in PATH")
     where = [f"--git-dir={folder}"] if git_dir else ["-C", str(folder)]
     try:
         done = subprocess.run(
-            [binary, *where, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, env=git_env(), stdin=subprocess.DEVNULL,
+            [binary, *where, *args], capture_output=True, timeout=timeout, env=git_env(), stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
         raise WorktreeError(f"git {args[0]} timed out after {timeout}s in {folder}") from None
     except OSError as exc:
         raise WorktreeError(f"cannot run git: {exc}") from None
+    done.stdout, done.stderr = _text(done.stdout, exact), _text(done.stderr, exact)
     if check and done.returncode != 0:
         detail = (done.stderr or done.stdout).strip()[:ERROR_LIMIT] or f"exit code {done.returncode}"
         raise WorktreeError(f"git {args[0]} failed in {folder}: {detail}")
     return done
+
+
+def _text(raw: bytes, exact: bool) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    return text if exact else text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 # One lock per repository: runs of one project start in threads of the daemon
@@ -143,6 +149,16 @@ def locate(folder) -> Location | None:
     if len(lines) < 2 or not lines[0]:
         return None
     return Location(Path(lines[0]), lines[1].rstrip("/"))
+
+
+def prefix_on_disk(folder) -> str | None:
+    """`locate(folder).prefix` without asking git: where the folder lies below
+    the nearest one that has a `.git`. None when no folder above has one."""
+    here = Path(os.path.realpath(folder))
+    if not here.is_dir():
+        return None
+    top = next((up for up in (here, *here.parents) if (up / ".git").exists()), None)
+    return None if top is None else "" if top == here else here.relative_to(top).as_posix()
 
 
 def is_worktree_root(folder) -> bool:
@@ -312,12 +328,49 @@ def diff(root, base: str, limit: int = DIFF_LIMIT) -> str:
 
 def save_changes(root, message: str) -> bool:
     """Commit what is uncommitted in a worktree to its branch (so removing the
-    folder loses nothing). True if there was something to commit."""
-    run_git(root, "add", "--all", check=False)
-    if run_git(root, "diff", "--cached", "--quiet", check=False).returncode == 0:
+    folder loses nothing). True if there was something to commit. Raises
+    WorktreeError when something in the folder cannot be saved that way (git
+    refuses to add it, a repository of its own inside the folder, no branch
+    checked out): the caller must then keep the folder."""
+    run_git(root, "add", "--all")
+    nested = unsaved_repositories(root)
+    if nested:
+        for path in nested:  # not a link to a commit nobody else has
+            run_git(root, "reset", "--quiet", "--", path, check=False)
+        raise WorktreeError(
+            f"{', '.join(nested)} in {root} is a git repository of its own, so its files cannot be saved in the "
+            "task's branch. Remove the `.git` inside it (its files then belong to the branch) or the whole folder")
+    unchanged = run_git(root, "diff", "--cached", "--quiet", check=False).returncode == 0
+    if current_branch(root) is None and not (unchanged and run_git(
+            root, "for-each-ref", "--count=1", "--contains", "HEAD", "refs/heads").stdout.strip()):
+        raise WorktreeError(f"{root} has no branch checked out (a rebase or a checkout that was not finished?), so "
+                            "its changes cannot be saved in the task's branch")
+    if unchanged:
         return False
     run_git(root, *IDENTITY, "commit", "--quiet", "--no-verify", "-m", message)
     return True
+
+
+def unsaved_repositories(root) -> list[str]:
+    """Paths of git repositories inside a worktree whose content would be lost
+    with the folder: the branch only records a commit id for them. A submodule
+    is one of them only while it holds changes or commits its remote lacks."""
+    listed = run_git(root, "ls-files", "--stage", "-z").stdout.split("\0")
+    links = [entry.split("\t", 1)[1] for entry in listed if entry.startswith("160000 ")]
+    links = [path for path in links if (Path(root) / path / ".git").exists()]
+    if not links:
+        return []
+    known = run_git(root, "config", "--file", ".gitmodules", "-z", "--get-regexp", r"^submodule\..*\.path$",
+                    check=False).stdout.split("\0")
+    modules = {entry.split("\n", 1)[1] for entry in known if "\n" in entry}
+    return [path for path in links if path not in modules or _only_here(Path(root) / path)]
+
+
+def _only_here(module: Path) -> bool:
+    """The submodule holds changes, or commits that are on none of its remote branches."""
+    if run_git(module, "status", "--porcelain").stdout.strip():
+        return True
+    return bool(run_git(module, "rev-list", "--max-count=1", "HEAD", "--not", "--remotes").stdout.strip())
 
 
 def processes_in(root) -> list[int]:
@@ -431,10 +484,11 @@ def changes(repo_top, base: str, branch: str, root=None) -> Changes:
     its worktree `root` still exists, what is not committed there yet (new
     files included). Read-only as far as the user's repository goes. Raises
     WorktreeError if git cannot tell (the commit or the branch is gone)."""
+    added = None
     if root is not None and is_worktree_of(root, repo_top):
         where, target = root, [base]
         # new files count: mark them "intent to add" in the worktree's own index
-        run_git(root, "add", "--intent-to-add", "--all", check=False)
+        added = run_git(root, "add", "--intent-to-add", "--all", check=False)
     else:
         if not branch_exists(repo_top, branch):
             raise WorktreeError(f"branch {branch} no longer exists")
@@ -455,6 +509,10 @@ def changes(repo_top, base: str, branch: str, root=None) -> Changes:
     if len(files) > CHANGES_FILES:
         return Changes(shown, len(files), total_added, total_deleted, too_big=True)
     if not files:
+        if added is not None and added.returncode != 0:
+            # there may be new files git could not mark: "nothing changed" would let the folder be deleted
+            raise WorktreeError(f"git could not look at the new files in {root}: "
+                                f"{added.stderr.strip()[:ERROR_LIMIT] or 'git add failed'}")
         return Changes((), 0, 0, 0)
     text, big = _capped_git(where, "diff", *flags, *target, "--", limit=CHANGES_BYTES)
     if big:
@@ -527,7 +585,8 @@ def abort_merge(folder) -> None:
 
 def conflicted_files(folder) -> list[str]:
     """Files with unresolved conflicts in a working tree."""
-    return run_git(folder, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
+    out = run_git(folder, "diff", "--name-only", "--diff-filter=U", "-z", check=False).stdout
+    return [name for name in out.split("\0") if name]
 
 
 def has_identity(top) -> bool:

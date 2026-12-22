@@ -420,6 +420,7 @@ def test_continue_now_ends_the_wait_before_the_reset(conn, env, client):
     response = client.post("/limit/continue", data={"_token": client.app.state.token, "next": "/", "ctx": "home"},
                            follow_redirects=False)
     assert response.status_code in (302, 303)
+    now = db.now()  # the page may have answered a second later
     assert taskqueue.limit_pause(conn, now) is None
     assert len(taskqueue.continue_limited(conn, 4, now=now)) == 1 and active(conn) == [task]
     assert "Subscription limit" not in client.get("/").text or "continue" in client.get("/").text
@@ -487,6 +488,99 @@ def test_a_limited_run_is_shown_as_a_usage_limit_not_a_failure(conn, env, client
 
 def run_id_of(conn, task):
     return conn.execute("SELECT max(id) FROM runs WHERE task_id = ?", (task,)).fetchone()[0]
+
+
+# ------------------------------------ what is not a limit, and what ends one
+
+
+@pytest.mark.parametrize("text", [
+    "Claude AI usage limit reached|1767225600", "5-hour limit reached ∙ resets 3pm",
+    "You've hit your limit · resets 6pm", "You've hit your 5-hour limit", "Weekly limit reached",
+    "You've hit your weekly limit",
+])
+def test_the_subscriptions_limit_is_recognised(text):
+    assert taskqueue.hit_limit(text)
+
+
+@pytest.mark.parametrize("text", [
+    "Added rate limiting to the API", "the rate limiter counts per user", "Context limit reached · /compact or /clear to continue",
+    "The turn limit reached", "output token limit exceeded",
+])
+def test_other_limits_are_not_the_subscriptions(text):
+    assert not taskqueue.hit_limit(text)
+
+
+def test_an_agents_own_words_about_limits_do_not_make_its_run_limited(conn, env, repo, monkeypatch):
+    fake = env / "words.py"
+    fake.write_text("import json, sys\nsys.stdin.read()\n"
+                    "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'The usage limit page works.'}))\n"
+                    "sys.exit(1)\n")
+    launcher = env / "words"
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n')
+    launcher.chmod(0o755)
+    monkeypatch.setenv("VIBETRACK_CLAUDE_BIN", str(launcher))
+    project = store.create_project(conn, "Site", "SITE", [str(repo)])
+    run_id = store.run_now(conn, store.create_task(conn, project, "Change", "x"))
+    assert execute(run_id) == "failed"
+    assert taskqueue.limit_pause(conn) is None
+
+
+def test_only_a_run_that_started_after_the_limit_and_worked_ends_the_pause(conn, env):
+    now = db.now()
+    limited(conn, project(conn, env, "AA"), "a", at=now - 50, until=now + 7200)
+    other = store.create_task(conn, project(conn, env, "BB"), "b", "x", status="backlog")
+    todo = store.create_task(conn, project(conn, env, "CC"), "c", "x")
+    waiting = store.run_now(conn, other)
+    assert runner.cancel_run(conn, waiting, wait=0) == "cancelled"  # it never started: it says nothing
+    for status, started in (("interrupted", now - 10), ("failed", now - 10), ("ok", now - 90)):
+        run_id = db.queue_run(conn, other, "manual")
+        conn.execute("UPDATE runs SET status = ?, error = 'boom', started_at = ?, finished_at = ? WHERE id = ?",
+                     (status, started, now - 1, run_id))
+        assert taskqueue.limit_pause(conn, now) is not None, status
+        assert taskqueue.claim(conn, 4, now=now) == []
+    run_id = db.queue_run(conn, other, "manual")
+    conn.execute("UPDATE runs SET status = 'ok', started_at = ?, finished_at = ? WHERE id = ?", (now - 10, now, run_id))
+    assert taskqueue.limit_pause(conn, now) is None
+    assert len(taskqueue.claim(conn, 4, now=now)) == 1 and active(conn) == [todo]
+
+
+def test_a_task_the_limit_stops_again_and_again_comes_to_a_person(conn, repo, monkeypatch):
+    monkeypatch.setattr(taskqueue, "MAX_LIMIT_REPEATS", 2)
+    until = db.now() + 3600
+    task, _ = hit_limit(conn, repo, monkeypatch, until)
+    (second,) = taskqueue.continue_limited(conn, 4, now=until + 1)
+    monkeypatch.setenv("FAKE_CLAUDE_LIMIT", f"Claude AI usage limit reached|{until}")
+    assert execute(second) == "limited"
+    assert task_of(conn, task)["status"] == "review"
+    assert taskqueue.continue_limited(conn, 4, now=until + 1) == []
+    note = conn.execute("SELECT body FROM comments WHERE task_id = ? ORDER BY id DESC", (task,)).fetchone()[0]
+    assert "2 times in a row" in note
+    # a reply begins a new count
+    assert execute(store.send_to_agent(conn, task, "go on")) == "limited"
+    assert task_of(conn, task)["status"] == "in_progress"
+
+
+def test_a_review_the_limit_stopped_starts_again_after_the_reset(conn, repo, monkeypatch):
+    until = db.now() + 3600
+    project = store.create_project(conn, "Site", "SITE", [str(repo)])
+    agent = store.create_agent(conn, "Reviewer")
+    reviewer = conn.execute("SELECT actor_id FROM agents WHERE id = ?", (agent,)).fetchone()[0]
+    task = store.create_task(conn, project, "Change", "x", reviewer_id=reviewer, status="in_progress")
+    store.set_status(conn, task, "review")
+    (first,) = [r["id"] for r in conn.execute("SELECT id FROM runs WHERE trigger = 'review'")]
+    monkeypatch.setenv("FAKE_CLAUDE_LIMIT", f"Claude AI usage limit reached|{until}")
+    assert execute(first) == "limited"
+    assert conn.execute("SELECT count(*) FROM comments WHERE task_id = ?", (task,)).fetchone()[0] == 0
+    assert taskqueue.continue_limited(conn, 4, now=until - 1) == []
+    assert taskqueue.continue_limited(conn, 0, now=until + 1) == []  # no free worker
+    (second,) = taskqueue.continue_limited(conn, 4, now=until + 1)
+    again = run_of(conn, second)
+    assert (again["trigger"], again["agent_id"], again["task_id"]) == ("review", agent, task)
+    # past the cap a person gives the verdict
+    monkeypatch.setattr(taskqueue, "MAX_LIMIT_REPEATS", 2)
+    assert execute(second) == "limited"
+    assert "without a verdict" in conn.execute("SELECT body FROM comments WHERE task_id = ?", (task,)).fetchone()[0]
+    assert taskqueue.continue_limited(conn, 4, now=until + 1) == []
 
 
 # ------------------------------------------------------------- the migration

@@ -391,6 +391,19 @@ def test_a_run_that_is_only_queued_does_not_hold_up_the_restart(conn, home):
     assert conn.execute("SELECT status FROM runs").fetchone()[0] == "queued"  # for the next daemon
 
 
+def test_pull_requests_are_watched_while_a_restart_waits(conn, home, monkeypatch):
+    """A restart that waits for long runs must not stop the look at open pull
+    requests: a merge on the host closes its task at once, not hours later."""
+    store.run_now(conn, store.create_task(conn, 1, "working", "plain"))
+    conn.execute("UPDATE runs SET status = 'running'")
+    restart.request_soft(conn, "restart --wait")
+    daemon = scheduler.Daemon()
+    asked = []
+    monkeypatch.setattr(daemon, "dispatch_delivery", lambda c: asked.append(True))
+    daemon.tick(conn)
+    assert asked == [True] and not daemon.stopping.is_set()
+
+
 def test_without_the_flag_the_daemon_takes_work_as_before(conn, home):
     task = store.create_task(conn, 1, "queued", "plain")
     store.run_now(conn, task)

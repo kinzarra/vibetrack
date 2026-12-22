@@ -68,23 +68,30 @@ def carried(conn, epic_id: int) -> dict[str, list[str]]:
     return found
 
 
-def open_for_epic(conn, epic_id: int) -> list[int]:
+def open_for_epic(conn, epic_id: int, still=None) -> list[int]:
     """A merge request task for each branch of the epic's work not merged yet
     and not carried already. Git is read here, outside any transaction; the
-    push and the merge request are the delivery worker's. Returns the new
-    tasks' ids."""
+    push and the merge request are the delivery worker's. `still()` is asked
+    before the first one is made: False (the epic changed while git answered)
+    makes none. Returns the new tasks' ids."""
     from vibetrack import plans  # plans calls this module
 
     epic = store.get_task(conn, epic_id)
     repos = conn.execute("SELECT * FROM repos WHERE project_id = ? ORDER BY id", (epic["project_id"],)).fetchall()
     by_path = {str(Path(r["path"])): r for r in repos}
-    first = repos[0]["id"] if repos else None
     by_pr = delivery.way(conn, epic)["way"] == "pr"
+    # The repository the epic's own pull request carries (its branch, where the subtasks landed): its work goes
+    # there, not in a merge request task. That is the repository of the epic's own row, which is the one its
+    # subtasks worked in, not always the project's first one; with no row yet, the first one.
+    own = {str(Path(r["repo_top"])) for r in conn.execute(
+        "SELECT repo_top FROM pull_requests WHERE task_id = ? AND repo_top IS NOT NULL", (epic_id,))}
+    carried = ({by_path[path]["id"] for path in own if path in by_path} if own
+               else ({repos[0]["id"]} if repos else set()))
     taken = {(t["repo_id"], t["delivers"]) for t in tasks_of(conn, epic_id)}
     made = []
     for item in plans.unmerged(conn, epic_id):
         repo = by_path.get(str(Path(item["repo"])))
-        if repo is None or (by_pr and repo["id"] == first) or (repo["id"], item["branch"]) in taken:
+        if repo is None or (by_pr and repo["id"] in carried) or (repo["id"], item["branch"]) in taken:
             continue
         if delivery.origin_url(item["repo"]) is None:
             continue  # nowhere to push: the final report names the branch
@@ -93,6 +100,8 @@ def open_for_epic(conn, epic_id: int) -> list[int]:
         label = item["label"]
         title = " ".join(f"MR {label}: {epic['title']}".split())[:TITLE_MAX]
         with db.tx(conn):
+            if not made and still is not None and not still():
+                return []
             task_id = store.create_task(
                 conn, epic["project_id"], title, prompt(conn, epic, item), repo_id=repo["id"], parent_id=epic_id,
                 priority=epic["priority"], status="in_progress",
@@ -109,8 +118,9 @@ def open_for_epic(conn, epic_id: int) -> list[int]:
 
 def open_for_side(conn, task, side) -> list[int]:
     """The merge request task of a run's branch in another repository
-    (siderepos.py), under the task: made once per branch; a later run on the
-    same branch asks its live merge request to push again. A subtask of an
+    (siderepos.py), under the task: one per branch while its merge request is
+    open; a later run on the same branch asks that one to push again. Once it
+    was merged or closed, new work on the branch gets a new task. A subtask of an
     epic gets none: its epic opens them when it closes (`open_for_epic`).
     The task itself waits in Review while they are open, not Done."""
     if delivery.unit_of(conn, task)["id"] != task["id"]:
@@ -121,14 +131,9 @@ def open_for_side(conn, task, side) -> list[int]:
                               "that repository has no origin to open a merge request on, so merge it by hand.",
                               actors.system_id(conn))
         return []
-    existing = conn.execute("SELECT id FROM tasks WHERE parent_id = ? AND delivers = ? AND repo_id IS ?",
-                            (task["id"], side["branch"], side["repo_id"])).fetchone()
-    if existing is not None:
-        row = delivery.current(conn, existing["id"])
-        if row is not None and row["state"] in delivery.LIVE:
-            with db.tx(conn):
-                conn.execute("UPDATE pull_requests SET push_wanted = 1, next_poll_at = ? WHERE id = ?",
-                             (db.now(), row["id"]))
+    existing = conn.execute("SELECT id FROM tasks WHERE parent_id = ? AND delivers = ? AND repo_id IS ? "
+                            "ORDER BY id DESC", (task["id"], side["branch"], side["repo_id"])).fetchone()
+    if existing is not None and not push_again(conn, delivery.latest(conn, existing["id"]), side):
         return []
     ref = store.ref_of(conn, task["id"])
     title = " ".join(f"MR {side['label']}: {task['title']}".split())[:TITLE_MAX]
@@ -155,6 +160,22 @@ def open_for_side(conn, task, side) -> list[int]:
         if store.get_task(conn, task["id"])["status"] == "done":
             store.set_status(conn, task["id"], "review")  # not shipped yet: its merge request is open
     return [task_id]
+
+
+def push_again(conn, row, side) -> bool:
+    """A branch that has a merge request task already: its merge request is
+    asked to push again (a failed one is tried again) while there is one.
+    True when it was merged or closed and the branch holds work that came
+    after it, which needs a merge request of its own."""
+    if row is not None and row["state"] in delivery.CURRENT:
+        with db.tx(conn):
+            conn.execute("UPDATE pull_requests SET push_wanted = 1, next_poll_at = ?, error = NULL, poll_errors = 0, "
+                         "state = CASE WHEN state != 'failed' THEN state WHEN number IS NULL THEN 'opening' "
+                         "ELSE 'open' END WHERE id = ?", (db.now(), row["id"]))
+        return False
+    tip = worktree.run_git(side["top"], "rev-parse", "--verify", "--quiet", f"refs/heads/{side['branch']}",
+                           check=False).stdout.strip()
+    return bool(tip) and (row is None or tip not in (row["pushed_sha"], row["head_sha"]))
 
 
 def prompt(conn, epic, item) -> str:
@@ -187,11 +208,11 @@ def worktree_for(conn, task, place) -> dict | None:
     """Where a run of a merge request task works (runner.isolate): the
     branch it carries, in the worktree of VibeTrack that has it checked out,
     else a worktree of its own (`mr-<task id>`). None when the branch is gone,
-    its merge request is not live, or the branch is checked out outside
+    its merge request is merged or closed, or the branch is checked out outside
     VibeTrack's worktrees (your working copy): the run would fight over it."""
     branch = agents.field(task, "delivers")
     row = delivery.current(conn, task["id"])
-    if place is None or not branch or row is None or row["state"] not in delivery.LIVE:
+    if place is None or not branch or row is None:
         return None
     if not worktree.branch_exists(place.top, branch):
         return None

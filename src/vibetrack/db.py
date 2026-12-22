@@ -1310,6 +1310,11 @@ def refuse_agent_run(what: str) -> None:
         raise SchemaError(f"`vibetrack {what}`: " + AGENT_RUN.format(env=AGENT_RUN_ENV, path=paths.db_path()))
 
 
+def casefold(value):
+    """SQL function: text for a comparison that ignores case in any alphabet."""
+    return value.casefold() if isinstance(value, str) else value
+
+
 def connect(path: Path | None = None, check_same_thread: bool = True, adopt: bool = False,
             tolerate: bool = False) -> sqlite3.Connection:
     """`check_same_thread=False` is for the web UI, where one request may open
@@ -1334,6 +1339,8 @@ def connect(path: Path | None = None, check_same_thread: bool = True, adopt: boo
         for suffix in ("", "-wal", "-shm"):
             paths.chmod_quietly(Path(f"{path}{suffix}"), paths.PRIVATE_FILE)
         conn.row_factory = sqlite3.Row
+        # SQLite's own lower() and NOCASE know only the letters A to Z
+        conn.create_function("casefold", 1, casefold, deterministic=True)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 15000")
@@ -1534,6 +1541,9 @@ TICK_INDEXES = (
     "CREATE INDEX IF NOT EXISTS tasks_by_kind_status ON tasks(kind, status)",
     "CREATE INDEX IF NOT EXISTS tasks_due ON tasks(next_run_at) WHERE kind = 'recurring' AND enabled = 1",
     "CREATE INDEX IF NOT EXISTS runs_limited ON runs(limit_until) WHERE status = 'limited'",
+    # a task's feed and an agent's last runs, read on every task and Agents page
+    "CREATE INDEX IF NOT EXISTS comments_by_task_id ON comments(task_id, id)",
+    "CREATE INDEX IF NOT EXISTS runs_by_agent_id ON runs(agent_id, id)",
 )
 
 
@@ -1552,19 +1562,25 @@ def backups_dir(db_file: Path) -> Path:
 def backup(conn: sqlite3.Connection, db_file: Path, label: str, keep: int = BACKUPS_KEEP) -> Path | None:
     """A consistent copy of the database (SQLite's online backup, safe while
     others write) as `backups/vibetrack-<label>.db`; only the newest `keep`
-    copies stay. Best effort: a failed copy never stops the caller."""
+    copies stay. Best effort: a failed copy never stops the caller, and leaves
+    nothing behind that could pass for a good one (or push a good one out)."""
     if str(db_file) in ("", ":memory:"):
         return None
     try:
         folder = backups_dir(db_file)
         folder.mkdir(mode=0o700, exist_ok=True)
         target = folder / f"vibetrack-{label}.db"
-        copy = sqlite3.connect(target)
+        partial = folder / f".{target.name}.{os.getpid()}.partial"
         try:
-            conn.backup(copy)
+            copy = sqlite3.connect(partial)
+            try:
+                conn.backup(copy)
+            finally:
+                copy.close()
+            os.chmod(partial, 0o600)
+            os.replace(partial, target)
         finally:
-            copy.close()
-        os.chmod(target, 0o600)
+            partial.unlink(missing_ok=True)
         old = sorted(folder.glob("vibetrack-*.db"), key=lambda p: p.stat().st_mtime, reverse=True)[keep:]
         for stale in old:
             stale.unlink(missing_ok=True)

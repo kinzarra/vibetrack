@@ -132,11 +132,12 @@ fi
 # --------------------------------------------------------------- 6. start
 say "Start VibeTrack"
 if [ "$DRY" = 1 ]; then
-  note "would run: uv run vibetrack install, then uv run vibetrack open"
+  note "would run: uv run vibetrack install --wait, then uv run vibetrack open"
   printf '\nNothing was changed (--dry-run).\n'
   exit 0
 fi
-(cd "$DIR" && uv run vibetrack install) || fail "'uv run vibetrack install' failed. Run it in $DIR to see why."
+# --wait: run again while agents work, new code starts once they are done
+(cd "$DIR" && uv run vibetrack install --wait) || fail "'uv run vibetrack install' failed. Run it in $DIR to see why."
 (cd "$DIR" && uv run vibetrack open) || note "Open the dashboard with:  cd $DIR && uv run vibetrack open"
 
 cat <<EOF

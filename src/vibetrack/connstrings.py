@@ -1,10 +1,11 @@
 """What the owner pastes on the Connections page, taken apart into fields.
 
-An `ssh` command (`ssh -p 63010 -L 8200:127.0.0.1:8200 scooby@81.4.165.98`)
+An `ssh` command (`ssh -p 2201 -L 8200:127.0.0.1:8200 deploy@203.0.113.10`)
 becomes an address, a port, a key of `~/.ssh` and the tunnels; a
 connection string (`postgresql+asyncpg://user:secret@db:5432/shop`) becomes
 the kind of database, its host, port, name and user. A password found in
-a string is handed back apart, for a check only: it is never kept.
+a string is handed back apart: a check uses it, and a saved database keeps it
+in the Keychain (keychain.py), never in a file.
 
 The project's env files are read here too, to check a connection whose
 settings are there (the usual case): only the variables asked for, and
@@ -14,7 +15,7 @@ nothing read is kept or shown.
 import re
 import shlex
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from vibetrack import store
 
@@ -31,11 +32,21 @@ SCHEMES = {
     "mongodb": "mongo", "mongo": "mongo",
     "redis": "redis", "rediss": "redis",
 }
+# Schemes that change how a client connects, and the options worth keeping for the same reason.
+KEPT_SCHEMES = ("mongodb+srv", "rediss")
+URL_OPTIONS = {
+    "postgres": ("sslmode", "target_session_attrs"),
+    "mysql": ("ssl-mode",),
+    "mongo": ("tls", "ssl", "authSource", "authMechanism", "replicaSet", "directConnection"),
+    "clickhouse": ("secure",),
+}
+OPTION_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 DEFAULT_PORTS = {"postgres": 5432, "mysql": 3306, "clickhouse": 9000, "mongo": 27017, "redis": 6379}
 ENV_FILES = (".env", ".env.local", ".env.production", ".env.prod")
 ENV_FOLDER = ".envs"
 ENV_MAX_BYTES = 64 * 1024
 ENV_LINE_RE = re.compile(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
+QUOTED_RE = re.compile(r"""(['"])(.*?)\1\s*(?:#.*)?""")  # a quoted value, and a comment after it
 VAR_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,99}")
 # what a project's env files usually call a database's connection string
 DSN_VARS = ("DATABASE_URL", "DB_URL", "POSTGRES_URL", "POSTGRES_DSN", "DATABASE_DSN", "SQLALCHEMY_DATABASE_URI",
@@ -46,7 +57,7 @@ def port_number(value, field: str = "port") -> int | None:
     text = str(value or "").strip()
     if not text:
         return None
-    if not text.isdigit() or not 1 <= int(text) <= 65535:
+    if not text.isdecimal() or not 1 <= int(text) <= 65535:
         raise store.Invalid("the port is a number from 1 to 65535", field)
     return int(text)
 
@@ -69,11 +80,14 @@ def parse_ssh(text: str) -> dict:
         word = words[index]
         index += 1
         if word == "--":
-            target = words[index] if index < len(words) else None
+            if target is None:
+                target = words[index] if index < len(words) else None
             break
         if not word.startswith("-") or word == "-":
+            if target is not None:
+                break  # a command to run there: not part of the connection
             target = word
-            break  # what follows the host is a command to run there: not part of the connection
+            continue  # ssh reads the options after the host too: `ssh root@host -p 2222`
         flags = word[1:]
         for at, flag in enumerate(flags):
             if flag not in SSH_VALUE_OPTS:
@@ -145,8 +159,10 @@ def _ssh_option(found: dict, flag: str, value: str) -> None:
 
 def parse_dsn(text: str) -> dict:
     """A connection string into fields: {"kind", "driver", "host", "port",
-    "database", "user", "password"}. The password is for a check only:
-    whoever keeps the rest must drop it. Raises Invalid."""
+    "database", "user", "password", "scheme", "options"}. Whoever keeps the
+    rest must drop the password. `scheme` is set where it says more than the
+    kind (TLS, a DNS seed list), `options` are the known ones of the query:
+    the others are dropped, as they may hold a secret. Raises Invalid."""
     text = (text or "").strip()
     if "://" not in text:
         raise store.Invalid("a connection string looks like postgresql://user@host:5432/name", "dsn")
@@ -155,13 +171,13 @@ def parse_dsn(text: str) -> dict:
     kind = SCHEMES.get(base)
     if kind is None:
         raise store.Invalid(f"{scheme}:// is not a database VibeTrack knows", "dsn")
-    if base == "mongodb" and driver == "srv":
-        driver = "srv"
     try:
         parts = urlsplit("db://" + rest)
         port = parts.port
     except ValueError:
         raise store.Invalid("the host and port are not readable in this string", "dsn") from None
+    if "@" in rest and "@" not in parts.netloc:  # cut short by a `#`, `/` or `?` in the password
+        raise store.Invalid("a #, / or ? in the password has to be written as %23, %2F or %3F", "dsn")
     host = parts.hostname or ""
     if host and not HOST_RE.fullmatch(host):
         raise store.Invalid("the host is a name or an address, like db.internal", "dsn")
@@ -170,17 +186,23 @@ def parse_dsn(text: str) -> dict:
         raise store.Invalid("the user is letters, digits, dots, dashes and underscores", "dsn")
     database = unquote(parts.path.lstrip("/").split("/", 1)[0])
     if kind == "redis":
-        database = database if database.isdigit() else ""
+        database = database if database.isdecimal() else ""
     if database and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}", database):
         raise store.Invalid("the database's name is letters, digits, dots, dashes and underscores", "dsn")
+    given = dict(parse_qsl(parts.query))
+    if kind == "postgres" and "ssl" in given:  # asyncpg's name for it, which psql refuses
+        given.setdefault("sslmode", given["ssl"])
+    options = {key: given[key] for key in URL_OPTIONS.get(kind, ()) if OPTION_RE.fullmatch(given.get(key, ""))}
     return {"kind": kind, "driver": driver, "host": host, "port": port, "database": database, "user": user,
+            "scheme": scheme.lower() if scheme.lower() in KEPT_SCHEMES else "", "options": options,
             "password": unquote(parts.password) if parts.password is not None else None}
 
 
 def _unquote_env(value: str) -> str:
     value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        return value[1:-1]
+    quoted = QUOTED_RE.fullmatch(value)
+    if quoted:
+        return quoted.group(2)
     return value.split(" #", 1)[0].strip()
 
 

@@ -113,6 +113,12 @@ if "[deploy-check]" in prompt and os.environ.get("FAKE_CLAUDE_VERIFIED"):
                       "result": "I opened the live page and looked at the new section.\n\n"
                                 f"VERIFIED: {os.environ['FAKE_CLAUDE_VERIFIED']}\n\nRESULT: DONE"}), flush=True)
     sys.exit(0)
+if "WAITS" in prompt and "VibeTrack, not from the user" not in prompt:
+    # the agent ends its message to wait for its background render, with no RESULT line
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.01,
+                      "result": "The render runs on the server, I wait for the notification."}), flush=True)
+    time.sleep(60)
+    sys.exit(0)
 if "LINGER" in prompt:
     # the final message, then `claude` stays up for a background task of its
     # tools (a test suite started with run_in_background) that nobody waits for

@@ -4,11 +4,13 @@ import json
 import os
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
-from vibetrack import agents, db, plans, router, runner, settings, store, taskqueue, usage
+from vibetrack import agents, db, plans, router, runner, scheduler, settings, store, taskqueue, usage
 
 
 @pytest.fixture
@@ -240,6 +242,94 @@ def test_an_epic_comes_back_when_its_subtasks_are_closed(conn, project):
         store.set_status(conn, sub, "done")
     assert plans.settle_epics(conn) == [epic["id"]]
     assert store.get_task(conn, epic["id"])["status"] == "review"
+
+
+def finished_epic(conn, project, title="Plans feature"):
+    """An epic In progress whose only subtask is closed."""
+    epic = store.create_task(conn, project, title, "big", status="in_progress")
+    conn.execute("UPDATE tasks SET is_epic = 1 WHERE id = ?", (epic,))
+    sub = store.create_task(conn, project, "Part", "p", parent_id=epic)
+    store.set_status(conn, sub, "done")
+    return epic
+
+
+def wait_for(what, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not what() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return what()
+
+
+def test_a_host_that_does_not_answer_holds_up_only_the_epics(conn, project, monkeypatch):
+    """The tick asked it itself: no run started and no schedule fired meanwhile."""
+    epic = finished_epic(conn, project)
+    asked, answer_now = threading.Event(), threading.Event()
+    monkeypatch.setattr(plans, "unmerged", lambda c, e: asked.set() or answer_now.wait(20) and [])
+    daemon = scheduler.Daemon(workers=1)
+    started = []
+    monkeypatch.setattr(daemon, "dispatch", started.append)
+    try:
+        daemon.tick(conn)
+        assert asked.wait(10) and daemon.settling
+        waiting = task(conn, project, "Next", status="todo")
+        daemon.tick(conn)  # goes on while the host is silent
+        assert len(started) >= 1 and store.has_active_run(conn, waiting["id"])
+        conn.execute("UPDATE runs SET status = 'cancelled', finished_at = ?", (db.now(),))
+        daemon.drain(conn, {"requested_by": "test"})
+        assert daemon.stop_reason is None  # a restart waits for the pass
+        answer_now.set()
+        assert wait_for(lambda: not daemon.settling)
+        assert store.get_task(conn, epic)["status"] == "review"
+    finally:
+        answer_now.set()
+        daemon.stop()
+
+
+def test_an_epic_changed_while_the_host_answered_is_left_alone(conn, project, monkeypatch):
+    canceled, grown = finished_epic(conn, project, "One"), finished_epic(conn, project, "Two")
+
+    def meanwhile(c, epic_id):
+        if epic_id == canceled:
+            store.set_status(conn, canceled, "canceled")
+        else:
+            store.create_task(conn, project, "One more", "p", parent_id=grown)
+        return [{"repo": path, "branch": "vibetrack/SITE-2-run-1",
+                 "number": 2, "label": "repo", "run": 1, "base": "main", "ahead": 1, "stat": "", "holds": []}]
+
+    from vibetrack import delivery
+    path = conn.execute("SELECT path FROM repos").fetchone()[0]
+    monkeypatch.setattr(plans, "unmerged", meanwhile)
+    monkeypatch.setattr(delivery, "origin_url", lambda top: "git@github.com:o/r.git")
+    before = conn.execute("SELECT count(*) FROM tasks").fetchone()[0]
+    assert plans.settle_epics(conn) == []
+    assert store.get_task(conn, canceled)["status"] == "canceled"
+    assert store.get_task(conn, grown)["status"] == "in_progress"
+    assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == before + 1  # no merge request task
+    assert conn.execute("SELECT count(*) FROM comments").fetchone()[0] == 0
+
+
+def test_an_epic_that_fails_holds_up_no_other_and_is_tried_again_later(conn, project, monkeypatch):
+    broken, fine = finished_epic(conn, project, "Broken"), finished_epic(conn, project, "Fine")
+
+    def unmerged(c, epic_id):
+        if epic_id == broken:
+            raise RuntimeError("no luck")
+        return []
+
+    monkeypatch.setattr(plans, "unmerged", unmerged)
+    daemon = scheduler.Daemon(workers=1)
+    try:
+        daemon.dispatch_epics(conn)
+        assert wait_for(lambda: not daemon.settling)
+        assert [store.get_task(conn, e)["status"] for e in (broken, fine)] == ["in_progress", "review"]
+        daemon.dispatch_epics(conn)
+        assert not daemon.settling  # not on every tick
+        monkeypatch.setattr(plans, "unmerged", lambda c, e: [])
+        daemon.settle_at = 0.0
+        daemon.dispatch_epics(conn)
+        assert wait_for(lambda: store.get_task(conn, broken)["status"] == "review")
+    finally:
+        daemon.stop()
 
 
 def git(folder, *args):

@@ -121,8 +121,13 @@ def start(conn, what: str) -> bool:
     if what not in (INSTALL, LOGIN) or not _lock.acquire(blocking=False):
         return False
     _alive.set()
-    save(conn, what, "running")
-    threading.Thread(target=work, args=(what,), name=f"claude-{what}", daemon=True).start()
+    try:
+        save(conn, what, "running")
+        threading.Thread(target=work, args=(what,), name=f"claude-{what}", daemon=True).start()
+    except BaseException:  # no thread will release it, and the button would do nothing until a restart
+        _alive.clear()
+        _lock.release()
+        raise
     return True
 
 

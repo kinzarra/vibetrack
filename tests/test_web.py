@@ -324,7 +324,7 @@ def test_plain_form_actions_redirect(client, conn, token, data):
     response = client.post(f"/tasks/{data['once']}/run", data={"_token": token, "next": f"/tasks/{data['once']}"},
                            follow_redirects=False)
     assert response.status_code == 303 and response.headers["location"] == f"/tasks/{data['once']}"
-    response = client.post(f"/tasks/{data['once']}/status", data={"_token": token, "status": "done",
+    response = client.post(f"/tasks/{data['once']}/status", data={"_token": token, "status": "canceled",
                                                                   "next": "https://evil.example/"},
                            follow_redirects=False)
     assert response.headers["location"] == f"/tasks/{data['once']}"
@@ -1911,3 +1911,98 @@ def test_a_finished_epic_shows_its_final_report_at_the_top(client, conn, repo):
     assert "final report" in panel
     assert 'href="https://gitlab.example/mr/7"' in panel
     assert "Plan ready" not in panel
+
+
+# ------------------------------------------------- what the review found
+
+
+def test_no_template_has_an_inline_handler():
+    """The Content-Security-Policy runs none, so a confirmation in one never asks."""
+    from vibetrack.web.app import TEMPLATES
+
+    assert [name for name, text in TEMPLATES.items() if re.search(r"<[^>]*\son[a-z]+\s*=", text)] == []
+
+
+def test_the_task_form_asks_for_the_delivery_once(client, data):
+    assert client.get(f"/tasks/new?project={data['project']}").text.count('name="delivery"') <= 3
+    from vibetrack.web.app import TEMPLATES
+    assert TEMPLATES["task_form.html"].count("delivery_field.html") == 1
+
+
+@pytest.mark.parametrize("sent", [{"pid": "12x"}, {"task_id": ""}, {"own_pid": "²"}, {"own_folder": ""}])
+def test_a_stop_button_with_a_bad_id_stops_nothing(client, token, monkeypatch, sent):
+    from vibetrack import leftovers
+
+    calls = []
+    for name in ("stop", "stop_own", "stop_process", "stop_all"):
+        monkeypatch.setattr(leftovers, name, lambda *a, **k: calls.append(1) or 0)
+    assert client.post("/processes/stop", data={"_token": token, **sent}).status_code == 422 and not calls
+    client.post("/processes/stop", data={"_token": token}, follow_redirects=False)
+    assert len(calls) == 2
+
+
+def edit(client, token, data, **more):
+    files = more.pop("files", None)
+    return client.post(f"/tasks/{data['once']}", files=files, follow_redirects=False, data={
+        "_token": token, "project_id": str(data["project"]), "title": "New", "prompt": "p", "timeout_sec": "600", **more})
+
+
+def test_a_refused_file_leaves_the_task_as_it_was(client, conn, token, data):
+    before = store.get_task(conn, data["once"])["title"]
+    assert edit(client, token, data, files={"files": ("empty.txt", b"")}).status_code == 422
+    assert store.get_task(conn, data["once"])["title"] == before
+
+
+def test_the_edit_form_keeps_the_time_of_a_due_date(client, conn, token, data):
+    store.update_task(conn, data["once"], due_at="2030-05-01T14:30")
+    due = store.get_task(conn, data["once"])["due_at"]
+    assert edit(client, token, data, due="2030-05-01").status_code == 303
+    assert store.get_task(conn, data["once"])["due_at"] == due
+    edit(client, token, data, due="2030-05-02")
+    assert store.due_label(store.get_task(conn, data["once"])["due_at"]) == "2030-05-02"
+
+
+def test_a_project_deleted_meanwhile_gives_the_form_back(client, token, data):
+    response = edit(client, token, data, project_id="9999", title="Typed text")
+    assert response.status_code == 422 and "Typed text" in response.text
+
+
+def test_a_stranger_gets_no_page_and_no_token_for_a_wrong_address(app, client, token):
+    stranger = TestClient(app, base_url=BASE)
+    response = stranger.get("/static/nope")
+    assert response.status_code == 404 and token not in response.text and "<html" not in response.text
+    assert "There is nothing at this address" in client.get("/nope").text
+
+
+@pytest.mark.parametrize("path", ["/tasks/99999999999999999999", "/runs/99999999999999999999"])
+def test_an_id_too_large_for_the_database_is_not_found(client, path):
+    assert client.get(path).status_code == 404
+
+
+def test_a_busy_database_does_not_hold_the_other_pages(app, client, monkeypatch):
+    """The session is looked up off the event loop: one that waits holds only its own request."""
+    import threading
+
+    from vibetrack.web import app as web
+
+    seen = []
+    real = web.session_user
+    monkeypatch.setattr(web, "session_user", lambda request: seen.append(threading.current_thread().name) or real(request))
+    loop = []
+
+    @app.get("/healthz-loop")
+    async def on_loop():
+        loop.append(threading.current_thread().name)
+        return {}
+
+    client.get("/healthz-loop")
+    assert seen and loop and seen[0] != loop[0]
+
+
+def test_usage_settings_are_saved_all_or_none(client, token):
+    from vibetrack import settings
+
+    before = settings.load()
+    response = client.post("/settings/usage", data={"_token": token, "profile": "custom", "workers": "2",
+                                                    "opus_share": "900"})
+    assert response.status_code == 422 and settings.load() == before

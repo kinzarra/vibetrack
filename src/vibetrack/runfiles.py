@@ -71,6 +71,9 @@ class Found:
         return PurePosixPath(self.path).name if self.path else "Files"
 
 
+NAME_MAX = 255  # bytes in one name, the file system's limit: asking for a longer one is an error
+
+
 def clean(path: str) -> str | None:
     """`path` as a relative path inside the repository, or None when it is
     not one (absolute, climbing out, or something git would read as an option)."""
@@ -80,7 +83,7 @@ def clean(path: str) -> str | None:
     if not path or "\0" in path or path.startswith(("/", "-", "~")) or len(path) > 1000:
         return None
     parts = path.split("/")
-    if any(part in ("", ".", "..") for part in parts) or parts[0] == ".git":
+    if any(part in ("", ".", "..") or len(part.encode()) > NAME_MAX for part in parts) or parts[0] == ".git":
         return None
     return path
 
@@ -174,7 +177,7 @@ def match(files: frozenset[str], text: str) -> str | None:
             if found:
                 return found
     head, _, tail = text.rpartition(":")
-    if head and tail.replace("-", "").isdigit():
+    if head and tail.replace("-", "").isdecimal():
         text = head  # a line number, or a range of them
     path = clean(text)
     if path is None or " " in path:
@@ -250,7 +253,7 @@ def in_reports(src: Source, text: str) -> str | None:
         if full:
             break
     head, _, tail = text.rpartition(":")
-    if head and tail.replace("-", "").isdigit():
+    if head and tail.replace("-", "").isdecimal():
         text = head
     path = clean(text) if text else ""
     if path is None or " " in path:
@@ -265,7 +268,9 @@ def in_reports(src: Source, text: str) -> str | None:
 def is_folder(src: Source, path: str) -> bool:
     if is_report(path):
         return (place := _report(src, path)) is not None and place.is_dir()
-    return any((place := _inside(root, path)) is not None and place.is_dir() for root, _ in roots(src))
+    # the cheap look first: most candidates are not there, and `resolve` walks every part of the path
+    return any((root / path).is_dir() and (place := _inside(root, path)) is not None and place.is_dir()
+               for root, _ in roots(src))
 
 
 SKIPPED_FOLDERS = ("node_modules", "__pycache__")
@@ -284,7 +289,7 @@ def on_disk(src: Source, text: str, contexts: list[str]) -> str | None:
     wants_folder = "/" in text.strip("/") or text.endswith("/")
     text = text.rstrip("/")
     head, _, tail = text.rpartition(":")
-    if head and tail.replace("-", "").isdigit():
+    if head and tail.replace("-", "").isdecimal():
         text = head
     path = clean(text)
     if path is None or " " in path:
@@ -399,10 +404,14 @@ def _where(src: Source, path: str) -> tuple[Path, str] | None:
     for root, label in roots(src):
         if root is not src.root and path in listing(src):
             continue  # the run's own version of the file is the one to show, not the user's copy of it
+        if not (root / path).is_file():
+            continue  # most candidates are not there: `resolve` below walks every part of the path
         target = _inside(root, path)
         if target is None or not target.is_file():
             continue
-        if media_type(path) or path in disk_listing(root) or _written(src, target, path):
+        # a link opens what it points at, so that file has to be one that may be shown too
+        real = target.relative_to(root.resolve()).as_posix()
+        if all(media_type(name) or name in disk_listing(root) or _written(src, target, name) for name in {path, real}):
             return target, label
     return None
 
@@ -413,13 +422,24 @@ def _local(src: Source, path: str) -> Path | None:
 
 
 def _blob(src: Source, path: str) -> bytes:
+    """The file's content. Its size is asked first: git would hand over a huge one whole, into memory."""
+    if _blob_size(src, path) > BLOB_LIMIT:
+        raise NotThere("The file is too large to read from git.")
+    return _cat(src, path, "blob")
+
+
+def _blob_size(src: Source, path: str) -> int:
+    return int(_cat(src, path, "-s"))
+
+
+def _cat(src: Source, path: str, what: str) -> bytes:
     if path not in listing(src):
         raise NotThere(f"{path} is not in {src.label}.")
     binary = shutil.which("git")
     if binary is None:
         raise NotThere("git not found in PATH")
     try:
-        done = subprocess.run([binary, "-C", str(src.top), "cat-file", "blob", f"{src.ref}:{path}"],
+        done = subprocess.run([binary, "-C", str(src.top), "cat-file", what, f"{src.ref}:{path}"],
                               capture_output=True, timeout=READ_TIMEOUT, env=worktree.git_env(),
                               stdin=subprocess.DEVNULL)
     except (subprocess.TimeoutExpired, OSError):
@@ -497,7 +517,7 @@ def raw(conn, run, path: str) -> tuple[Path | None, bytes, str]:
         raise NotThere("Only images, video, sound and PDF are sent as files.")
     if local is not None:
         return local, b"", mime
-    return None, _sent_blob(src, checked), mime
+    return None, _blob(src, checked), mime
 
 
 def download(conn, run, path: str) -> tuple[Path | None, bytes, str]:
@@ -508,14 +528,7 @@ def download(conn, run, path: str) -> tuple[Path | None, bytes, str]:
         return local, b"", local.name
     if checked not in listing(src):
         raise NotThere(f"{checked} is not a file in {src.label}.")
-    return None, _sent_blob(src, checked), PurePosixPath(checked).name
-
-
-def _sent_blob(src: Source, path: str) -> bytes:
-    data = _blob(src, path)
-    if len(data) > BLOB_LIMIT:
-        raise NotThere("The file is too large to send from git.")
-    return data
+    return None, _blob(src, checked), PurePosixPath(checked).name
 
 
 def read(conn, run, path: str) -> Found:
@@ -536,7 +549,7 @@ def read(conn, run, path: str) -> Found:
     if kind in SHOWN_KINDS:
         if local is not None:
             return Found(checked, kind, local.stat().st_size, label=label)
-        return Found(checked, kind, len(_blob(src, checked)), label=src.label)
+        return Found(checked, kind, _blob_size(src, checked), label=src.label)
     if local is not None:
         size = local.stat().st_size
         with local.open("rb") as handle:

@@ -6,6 +6,7 @@ launchd starts. The file does: the daemon, the dashboard, the CLI and the MCP
 server all read the same one. Set values with `vibetrack config KEY VALUE`.
 """
 
+import fcntl
 import json
 import os
 from dataclasses import dataclass
@@ -166,20 +167,44 @@ def current_profile() -> str | None:
 
 
 def apply_profile(key: str) -> None:
-    for name, wanted in PROFILES[key]["values"].items():
-        save(name, wanted)
+    save_many(PROFILES[key]["values"])
 
 
 def save(key: str, value: int | None) -> None:
     """Write one value; None removes it (back to the default)."""
-    if key not in SETTINGS:
-        raise KeyError(key)
-    data = load()
-    if value is None:
-        data.pop(key, None)
-    else:
-        data[key] = int(value)
+    save_many({key: value})
+
+
+def save_many(values: dict[str, int | None]) -> None:
+    """Write these values together. The dashboard and the `vibetrack config`
+    of a terminal are different processes, and each writes the whole file back:
+    under a lock, so that neither undoes the other's change. A file that is
+    there but cannot be read is left alone: it holds someone's settings."""
+    for key in values:
+        if key not in SETTINGS:
+            raise KeyError(key)
     target = path()
-    temp = target.with_name(target.name + ".tmp")
-    paths.write_private(temp, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode())
-    os.replace(temp, target)
+    with open(target.with_name(target.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = load()
+        if not data and target.exists() and not readable(target):
+            raise Unreadable(f"{target} is not valid JSON: correct it or move it away, then save again")
+        for key, value in values.items():
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = int(value)
+        temp = target.with_name(target.name + ".tmp")
+        paths.write_private(temp, (json.dumps(data, indent=2, sort_keys=True) + "\n").encode())
+        os.replace(temp, target)
+
+
+class Unreadable(ValueError):
+    """settings.json holds something, but not settings."""
+
+
+def readable(target) -> bool:
+    try:
+        return isinstance(json.loads(target.read_text(encoding="utf-8") or "{}"), dict)
+    except (OSError, ValueError):
+        return False

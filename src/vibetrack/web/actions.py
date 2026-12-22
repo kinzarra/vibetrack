@@ -14,7 +14,7 @@ from vibetrack import (
 )
 from vibetrack.web import views
 from vibetrack.web.app import (
-    connections_page, current_actor_id, get_conn, is_htmx, not_found, page, render, render_text, require_token,
+    connections_page, current_actor_id, due_input, get_conn, is_htmx, not_found, page, render, render_text, require_token,
     task_board_version, task_form_page, tasks_ctx,
 )
 
@@ -99,17 +99,15 @@ def usage_save(request: Request, form: dict = Depends(form_data), conn=Depends(g
     once no agent is working)."""
     before = settings.workers()
     profile = form.get("profile") or ""
-    if profile in settings.PROFILES:
-        settings.apply_profile(profile)
-    else:
-        for key in USAGE_KEYS:
-            if key not in form:
-                continue
-            number = settings.parse(key, form[key])
-            if number is None:
-                return failed(request, conn, store.Invalid(f"{key} must be {settings.SETTINGS[key].describe()}"),
-                              "/usage")
-            settings.save(key, number)
+    values = {} if profile in settings.PROFILES else {
+        key: settings.parse(key, form[key]) for key in USAGE_KEYS if key in form}
+    wrong = next((key for key, number in values.items() if number is None), None)
+    if wrong is not None:  # looked at before anything is saved: half a form is worse than none
+        return failed(request, conn, store.Invalid(f"{wrong} must be {settings.SETTINGS[wrong].describe()}"), "/usage")
+    try:
+        settings.save_many(values or settings.PROFILES.get(profile, {}).get("values", {}))
+    except settings.Unreadable as exc:
+        return failed(request, conn, store.Invalid(str(exc)), "/usage")
     saved = "1"
     if settings.workers() != before:
         restart.request_soft(conn, "Usage page: agents at once changed")
@@ -144,7 +142,7 @@ def plan_approve(request: Request, task_id: int, form: dict = Depends(form_data)
         change = {}
         if f"agent_{key}" in form:
             raw = form[f"agent_{key}"]
-            change["agent_id"] = int(raw) if raw.isdigit() else None
+            change["agent_id"] = int(raw) if raw.isdecimal() else None
         if form.get(f"model_{key}") in plans.MODEL_CHOICES:
             change["model"] = form[f"model_{key}"]
         overrides[key] = change
@@ -411,6 +409,9 @@ def task_update(request: Request, task_id: int, form: dict = Depends(form_data),
             raise store.Invalid("choose a project", "project_id")
         if "parent" in form and task["kind"] == "once":
             fields["parent_id"] = parent_of(conn, form, fields["project_id"])
+        if "due_at" in fields and task["due_at"] and (fields["due_at"] or "").strip() == due_input(task["due_at"]):
+            fields["due_at"] = task["due_at"]  # the form shows the date only: a time set elsewhere stays
+        store.check_uploads(files, store.attachment_count(conn, task_id))  # before the task is saved, not after
         store.update_task(conn, task_id, **fields)
         with db.tx(conn):
             for name, data in files:
@@ -569,16 +570,18 @@ def processes_stop(request: Request, form: dict = Depends(form_data), conn=Depen
     started (`own_pid`) or all of them in a folder (`own_folder`); with none
     of these, Stop all: everything ended runs left and every program no agent
     started. What belongs to a run in progress keeps going."""
-    pid, task_id = str(form.get("pid") or ""), str(form.get("task_id") or "")
-    own_pid, own_folder = str(form.get("own_pid") or ""), str(form.get("own_folder") or "")
-    if own_pid.isdigit():
-        count = leftovers.stop_own(pid=int(own_pid))
-    elif own_folder:
-        count = leftovers.stop_own(folder=own_folder)
-    elif pid.isdigit():
-        count = leftovers.stop_process(conn, int(pid))
-    elif task_id.isdigit():
-        count = leftovers.stop(conn, int(task_id))
+    named = {key: str(form[key]) for key in ("own_pid", "own_folder", "pid", "task_id") if key in form}
+    if any(not value if key == "own_folder" else not value.isdecimal() for key, value in named.items()):
+        # an id that cannot be read must never mean "all of them"
+        return failed(request, conn, store.Invalid("Nothing was stopped: reload the page and try again."), "/processes")
+    if "own_pid" in named:
+        count = leftovers.stop_own(pid=int(named["own_pid"]))
+    elif "own_folder" in named:
+        count = leftovers.stop_own(folder=named["own_folder"])
+    elif "pid" in named:
+        count = leftovers.stop_process(conn, int(named["pid"]))
+    elif "task_id" in named:
+        count = leftovers.stop(conn, int(named["task_id"]))
     else:
         count = leftovers.stop_all(conn) + leftovers.stop_own(everything=True)
     url = f"/processes?stopped={count}"
@@ -1062,7 +1065,7 @@ def pull_request_retry(request: Request, pr_id: int, form: dict = Depends(form_d
     if not is_htmx(request) or task is None:
         return back(form, f"/tasks/{row['task_id']}")
     return fragment(request, "partials/pull_request.html", t=task, pr=delivery.for_task(conn, row["task_id"]),
-                    way=delivery.way(conn, task), v="")
+                    way=delivery.way(conn, task), mrs=delivery.merge_request_tasks(conn, task), v="")
 
 
 # ---------------------------------------------------------------- servers
@@ -1088,7 +1091,7 @@ def server_args(form: dict) -> dict:
 def server_back(form: dict) -> dict:
     """The server form as it was sent, to show it again."""
     return {**{field: form.get(field) or "" for field in SERVER_FIELDS}, "kind": form.get("kind") or "ssh",
-            "may": form.get("may") or [], "project_ids": [int(v) for v in form.get("projects") or [] if str(v).isdigit()]}
+            "may": form.get("may") or [], "project_ids": [int(v) for v in form.get("projects") or [] if str(v).isdecimal()]}
 
 
 def probe_answer(request: Request, conn, found: dict, what: str, form: dict):
@@ -1149,7 +1152,7 @@ def database_back(form: dict) -> dict:
     """The database form as it was sent, without the pasted connection
     string (it may hold a password): its fields come back instead."""
     back = {"name": form.get("name") or "", **{field: form.get(field) or "" for field in DATABASE_FIELDS},
-            "project_ids": [int(v) for v in form.get("projects") or [] if str(v).isdigit()]}
+            "project_ids": [int(v) for v in form.get("projects") or [] if str(v).isdecimal()]}
     try:
         parsed = connstrings.parse_dsn(form["dsn"]) if (form.get("dsn") or "").strip() else {}
     except store.Invalid:

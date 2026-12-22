@@ -178,6 +178,22 @@ def test_a_run_that_stays_up_after_its_final_message_ends_with_it(conn, monkeypa
     assert not alive(live.pid) and not alive(live.child)
 
 
+def test_a_run_that_ended_to_wait_for_its_background_task_is_continued_not_reviewed(conn, monkeypatch):
+    """The agent wrote "I wait for the notification" with no RESULT line and
+    `claude` stayed up for its background task: the work is not done, so the
+    task stays In progress and the session goes on with a note."""
+    monkeypatch.setattr(runner, "RESULT_GRACE", 0.5)
+    task_id = once_task(conn, "SPAWN WAITS")
+    store.set_status(conn, task_id, "in_progress")
+    run_id = store.run_now(conn, task_id)
+    live = Running(conn, run_id)
+    assert live.finish() == "interrupted"
+    assert row(conn, run_id)["error"] == runner.WAITED
+    assert store.get_task(conn, task_id)["status"] == "in_progress"
+    nxt = conn.execute("SELECT * FROM runs WHERE task_id = ? AND id > ?", (task_id, run_id)).fetchone()
+    assert nxt["status"] == "queued" and nxt["resume_session"] and "RESULT line" in nxt["message"]
+
+
 def test_the_cli_stops_a_task_by_its_key(conn):
     task_id = once_task(conn, "SLEEP")
     run_id = store.run_now(conn, task_id)
@@ -477,6 +493,6 @@ def test_a_run_killed_from_outside_without_a_stop_request_is_failed(conn):
     run_id = store.run_now(conn, task_id)
     live = Running(conn, run_id)
     assert os.getpgid(live.pid) == live.pid and os.getpgid(live.child) == live.pid
-    assert runner.process_is_ours(live.pid)
+    assert runner.process_is_ours(live.pid, row(conn, run_id)["session_id"])
     os.killpg(live.pid, signal.SIGKILL)
     assert live.finish() == "failed"  # killed from outside, not by a stop request

@@ -41,6 +41,7 @@ ENTITY_END = re.compile(r"&(?:#x?\w+|\w+);$")
 ENTITY_MAX = 12  # the longest entity `html.escape` writes is `&quot;`
 BOLD = re.compile(r"\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*")
 ITALIC = re.compile(r"(?<![\w*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\w*])")
+FILE_LINK = re.compile(r"<a [^>]*>(.*)</a>")  # what `code` makes of a span that names a file
 STASH = re.compile("\x00(\\d+)\x00")
 # A list item that starts with a file name written without backticks
 # (`- report.md (texts for the channel)`): the name, with an extension, up to
@@ -86,11 +87,15 @@ def inline(text: str, files=None) -> str:
         kept.append(markup)
         return f"\x00{len(kept) - 1}\x00"
 
+    def label(text: str) -> str:
+        """A link's words; a code span in them is set aside already, and a file link gives only its name."""
+        return STASH.sub(lambda m: FILE_LINK.sub(r"\1", kept[int(m.group(1))]), text)
+
     text = html.escape(text.replace("\x00", ""), quote=True)
     text = CODE.sub(code, text)
     text = LINK.sub(
         lambda m: keep(
-            f'<a href="{m.group(2)}" rel="noopener noreferrer" target="_blank">{m.group(1)}</a>'
+            f'<a href="{m.group(2)}" rel="noopener noreferrer" target="_blank">{label(m.group(1))}</a>'
         ),
         text,
     )

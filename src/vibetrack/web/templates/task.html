@@ -32,7 +32,7 @@
       </form>
     </section>
     {% endif %}
-    {% if not recurring %}{% with pr=d.pull_request, way=d.delivery_way, v=v_pr %}{% include "partials/pull_request.html" %}{% endwith %}{% endif %}
+    {% if not recurring %}{% with pr=d.pull_request, way=d.delivery_way, mrs=d.merge_request_tasks, v=v_pr %}{% include "partials/pull_request.html" %}{% endwith %}{% endif %}
     {% if left_running %}{% include "partials/left_running.html" %}{% endif %}
     {% if d.review %}{% include "partials/review_panel.html" %}{% elif d.blocked %}{% include "partials/blocked_panel.html" %}{% endif %}
     {% if d.epic %}{% include "partials/epic_panel.html" %}{% endif %}

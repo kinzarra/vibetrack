@@ -160,19 +160,24 @@ def settle(conn, run_id: int) -> list[int]:
         return []
     task = store.get_task(conn, run["task_id"])
     ref = store.ref_of(conn, task["id"])
-    changed = []
+    changed, unsaved = [], []
     for side in sides:
         root = Path(side["root"])
         try:
             if root.is_dir():
                 worktree.save_changes(root, f"{ref}: the changes of run {run_id} in {side['label']}")
-            ahead = worktree.run_git(side["top"], "rev-list", "--count", f"{side['base']}..{side['branch']}",
-                                     check=False).stdout.strip()
+            ahead = worktree.run_git(side["top"], "rev-list", "--count",
+                                     f"{side['base']}..{side['branch']}").stdout.strip()
         except worktree.WorktreeError as exc:
             print(f"run {run_id}: side worktree {root}: {exc}", flush=True)
             changed.append(side)  # cannot tell: kept
+            unsaved.append(side)
+            with db.tx(conn):
+                store.add_comment(conn, task["id"], f"The changes in {side['label']} could not be saved on the branch "
+                                  f"`{side['branch']}`, so they are only in the folder `{root}`, which is kept: {exc}. "
+                                  "Reply to the agent to put it right.", actors.system_id(conn))
             continue
-        if ahead in ("", "0") and not worktree.processes_in(root):
+        if ahead == "0" and not worktree.processes_in(root):
             try:
                 worktree.remove(root, repo=side["top"], branch=side["branch"])
             except worktree.WorktreeError:
@@ -181,6 +186,7 @@ def settle(conn, run_id: int) -> list[int]:
         changed.append(side)
     conn.execute("UPDATE runs SET side_worktrees = ? WHERE id = ?",
                  (json.dumps(changed) if changed else None, run_id))
+    changed = [side for side in changed if side not in unsaved]
     if not changed or run["status"] != "ok":
         return []
     if not delivery.is_pr_task(conn, task):

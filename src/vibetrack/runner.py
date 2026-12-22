@@ -3,13 +3,17 @@
 import json
 import re
 import os
+import queue
 import shutil
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
 import uuid
 from collections import deque
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from vibetrack import (
@@ -35,10 +39,28 @@ STOPPED_NOTE = "Run stopped by the user"
 DEFERRED = "deferred"
 
 # Tools that wait for a later turn; an unattended run has none (deny_rules).
-UNATTENDED_TOOLS = ("ScheduleWakeup", "CronCreate")
+UNATTENDED_TOOLS = ("ScheduleWakeup", "CronCreate", "Monitor")
 # How long `claude` may stay up after its final message (a background task of
 # its tools still running) before the run is closed by that message.
 RESULT_GRACE = 30.0
+# How long output is still read after `claude` itself has exited, while another
+# process (an MCP server, a hook) keeps its output open.
+EXIT_GRACE = 2.0
+# The end of a run is written this many times, this far apart, before it counts
+# as crashed: a database that is locked for a moment must not cost the result.
+RECORD_TRIES = 3
+RECORD_WAIT_SEC = 5.0
+# A run stopped that way whose message has no RESULT line was not finished: the
+# agent ended it to wait for its background task ("the render is going, I wait
+# for the notification"). It is continued, not put in Review.
+WAITED = "the agent ended its message to wait for a background task, which nothing resumes in an unattended run"
+WAITED_NOTE = (
+    "(This message comes from VibeTrack, not from the user.) Your last message ended while you were waiting for "
+    "a background task of your tools, without the RESULT line. Nothing resumes you in this run: that background "
+    "task was stopped with your message. Check where the work stands (a render or a deploy on a server may have "
+    "gone on by itself), wait for what is left in the foreground (a loop with a Bash timeout of up to 10 "
+    "minutes, repeated), finish the task and end with the RESULT line."
+)
 
 SYSTEM_NOTE = (
     "You are running unattended as a VibeTrack task: nobody can answer "
@@ -50,8 +72,9 @@ SYSTEM_NOTE = (
     "Your run ends with your final message: nothing wakes you up later. So "
     "wait for every command you need in the foreground (give a long test run "
     "or build a large Bash timeout, up to 10 minutes, or split it), never end a "
-    "message while a background task of your tools is still running, and do "
-    "not schedule wakeups. "
+    "message while a background task of your tools is still running (a render "
+    "or a deploy you wait for: poll it in the foreground, in a loop with a "
+    "Bash timeout), and do not schedule wakeups. "
     "If the owner asks to start something and leave it up (a local server to "
     "look at the result, a preview), do it, never answer with steps to start "
     "it themselves: install what it needs, start it so that it outlives this "
@@ -70,7 +93,12 @@ SYSTEM_NOTE = (
     "owner accepts it in Review and it is merged into the main branch. So never "
     "ask the owner to push, to open a pull request or to merge, never end with "
     "`RESULT: BLOCKED` for that, and never write that a pull request is missing "
-    "because you cannot push or have no `gh`. If a commit is refused, do not "
+    "because you cannot push or have no `gh`. The same goes for a deploy: a "
+    "change of yours reaches production only after that merge, and a blocked "
+    "run delivers nothing. When the rest of the task needs your change live (a "
+    "rerun, a check on production), end with `RESULT: DONE`, and say in your "
+    "summary what is to be done once it is deployed; never end blocked to wait "
+    "for a deploy of your own branch. If a commit is refused, do not "
     "stop for it: leave the changes in your folder, VibeTrack commits what is "
     "left there when it takes the work further. "
     "End your final message with exactly one line: "
@@ -104,7 +132,8 @@ LOG_LINE_MAX = 256 * 1024
 
 
 class RunLog:
-    """The log file of one run, with the size limits above."""
+    """The log file of one run, with the size limits above. A file that cannot
+    be written (a full disk) costs lines of the log, never the run."""
 
     def __init__(self, handle, limit: int | None = None, line_limit: int | None = None) -> None:
         self.handle = handle
@@ -119,8 +148,13 @@ class RunLog:
             self.skipped += 1
             self.skipped_chars += len(line)
             return
-        self.handle.write(line)
-        self.handle.flush()  # the run page follows the file while the run is live
+        try:
+            self.handle.write(line)
+            self.handle.flush()  # the run page follows the file while the run is live
+        except OSError:
+            self.skipped += 1
+            self.skipped_chars += len(line)
+            return
         self.size += len(line)
 
     def close(self) -> None:
@@ -129,11 +163,16 @@ class RunLog:
                 note = {
                     "type": "vibetrack_note",
                     "text": f"{self.skipped} events ({self.skipped_chars // 1024} KB) are not in this log: "
-                            "too large or past the size limit of a run log.",
+                            "too large, past the size limit of a run log, or the disk was full.",
                 }
                 self.handle.write(json.dumps(note) + "\n")
+        except OSError:
+            pass
         finally:
-            self.handle.close()
+            try:
+                self.handle.close()
+            except OSError:
+                pass
 
 
 # The line may carry a reason after the word ("RESULT: BLOCKED - no VIBETR-7").
@@ -527,6 +566,22 @@ def pick_model(conn, task, run, settings: dict, planning: bool) -> tuple[dict, s
     return settings, None, None
 
 
+# A command line holds about 1 MB on macOS, environment included, and the deny
+# list grows with the attachments of all tasks: a longer one goes in a file.
+SETTINGS_INLINE_MAX = 128 * 1024
+
+
+def settings_value(settings: str, name: str) -> str:
+    """What `--settings` gets: the JSON itself, or, when it is too long for a
+    command line, the private file it is written to (in `logs`, which no
+    agent may read or edit; housekeeping removes it with the old logs)."""
+    if len(settings.encode()) <= SETTINGS_INLINE_MAX:
+        return settings
+    path = paths.logs_dir() / f"settings-{name}.json"
+    paths.write_private(path, settings.encode())
+    return str(path)
+
+
 SKILL_PACK = Path(__file__).parent / "skill_pack"
 
 
@@ -560,7 +615,7 @@ def build_command(
         # Always explicit: without it a run would inherit `defaultMode` from
         # the user's or the repository's settings, possibly looser than ours.
         f"--permission-mode={access.cli_mode(settings['permission_mode'])}",
-        f"--settings={run_settings(task['id'], deny, trusted)}",
+        "--settings=" + settings_value(run_settings(task["id"], deny, trusted), str(task["id"])),
     ]
     if settings["model"]:
         cmd.append(f"--model={settings['model']}")
@@ -826,8 +881,15 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     # place. A run that collides with another run stays queued for a later tick.
     only = bool(agents.field(task, "repo_only", 0)) and len(repos) > 1
     lock = repolock.arrange(repos, place.top if place is not None else None, only)
+    cache = taskqueue.Seen()
+    repolock.holds(conn, cache)  # asks git about the waiting runs' folders before the transaction, not in it
+    cache.closed = True
     with db.tx(conn):
-        if repolock.blocker(run_id, (run["queued_at"], run_id), lock, repolock.holds(conn)) is not None:
+        try:
+            blocked = repolock.blocker(run_id, (run["queued_at"], run_id), lock, repolock.holds(conn, cache)) is not None
+        except taskqueue.Unseen:
+            blocked = True  # a run queued this very moment: look again on the next tick
+        if blocked:
             claimed = conn.execute("SELECT 1 FROM runs WHERE id = ? AND status = 'queued'", (run_id,)).fetchone()
             return DEFERRED if claimed else "skipped"
         claimed = conn.execute(
@@ -951,6 +1013,20 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
     note = "\n\n".join(filter(None, [note, store.inherited_note(conn, task),
                                        store.follow_up_note(conn, task) if handing else None])) or None
     cmd = build_command(claude, task, session_id, extra_dirs, note, resume, settings, deny, trusted)
+    reused = created is not None and not created.fresh
+    text = run_input(conn, run, task, resume, files_note, reused, settings["use_browser"])
+
+    def not_started(status: str, error: str) -> str:
+        """The run ends before its agent began: what was made for it goes."""
+        siderepos.discard(conn, run_id, sides)
+        if planning or verifying:
+            discard_reading(conn, run, created, prior, place)
+        elif created is not None and created.fresh:
+            discard_worktree(conn, run_id, created)
+        return finish(conn, run, task, status, error=error)
+
+    if stopping.is_set():  # asked for while the worktree was made
+        return not_started("interrupted", "daemon is shutting down")
     try:
         log = RunLog(paths.open_private(log_path, "w"))
         proc = subprocess.Popen(
@@ -966,93 +1042,19 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
             start_new_session=True,
         )
     except OSError as exc:
-        siderepos.discard(conn, run_id, sides)
-        if planning or verifying:
-            discard_reading(conn, run, created, prior, place)
-        elif created is not None and created.fresh:
-            discard_worktree(conn, run_id, created)
-        return finish(conn, run, task, "failed", error=f"cannot start claude: {exc}")
+        return not_started("failed", f"cannot start claude: {exc}")
 
-    registry.add(run_id, proc)
-    if task["kind"] == "once":
-        # The board shows this session as the agent on the task.
-        conn.execute(
-            "UPDATE tasks SET claimed_at = ?, claimed_session = ? WHERE id = ?",
-            (db.now(), session_id, task["id"]),
-        )
-    conn.execute("UPDATE runs SET pid = ? WHERE id = ?", (proc.pid, run_id))
-    # A stop asked for before the pid was recorded found nothing to kill. The
-    # pid is written first and the flag read second (`cancel_run` does the
-    # opposite), so one of the two always sees the other.
-    if cancel_requested(conn, run_id):
-        kill_group(proc.pid)
-
-    timed_out = threading.Event()
-
-    def on_timeout() -> None:
-        timed_out.set()
-        kill_group(proc.pid)
-
-    timer = threading.Timer(task["timeout_sec"], on_timeout)
-    timer.daemon = True
-    timer.start()
-
-    # After its final message `claude --print` may stay up waiting for a
-    # background task of its tools (a test suite started with
-    # run_in_background): nobody resumes the agent, so the process would only
-    # hang until the time limit. The run ends with that message: past
-    # RESULT_GRACE the process is stopped and the run counts as finished.
-    # A new turn (the agent going on after a notification) holds it off.
-    lingered = threading.Event()
-    linger: threading.Timer | None = None
-
-    def on_linger() -> None:
-        if proc.poll() is None:
-            lingered.set()
-            kill_group(proc.pid)
-
-    result = None
-    tail: deque[str] = deque(maxlen=20)
-    try:
-        try:
-            reused = created is not None and not created.fresh
-            proc.stdin.write(run_input(conn, run, task, resume, files_note, reused, settings["use_browser"]))
-            proc.stdin.close()
-        except OSError:
-            pass
-        for line in proc.stdout:
-            try:
-                event = json.loads(line)
-            except ValueError:
-                log.write(line)
-                if line.strip():
-                    tail.append(line.rstrip())
-                continue
-            log.write(line, essential=isinstance(event, dict) and event.get("type") == "result")
-            if isinstance(event, dict) and event.get("type") == "result":
-                result = event
-                if linger is not None:
-                    linger.cancel()
-                linger = threading.Timer(RESULT_GRACE, on_linger)
-                linger.daemon = True
-                linger.start()
-            elif isinstance(event, dict) and event.get("type") == "assistant" and linger is not None:
-                linger.cancel()
-                linger = None
-            elif isinstance(event, dict) and event.get("type") == "rate_limit_event":
-                record_usage(conn, event)
-        exit_code = proc.wait()
-    finally:
-        timer.cancel()
-        if linger is not None:
-            linger.cancel()
-        registry.remove(run_id)
-        log.close()
+    seen = follow(conn, run_id, task, session_id, proc, log, text, stopping, registry)
+    result, exit_code = seen.result, seen.exit_code
+    # The process was ended by us after the agent's final message: that message
+    # is the run's result, whatever ended the process.
+    answered = (seen.answered and not result.get("is_error")
+                and (seen.lingered or seen.timed_out or (stopping.is_set() and exit_code != 0)))
 
     # `finish` turns any non-ok end of a run the user asked to stop into `cancelled`.
-    if lingered.is_set() and not timed_out.is_set() and result is not None and not result.get("is_error"):
+    if answered:
         status, error = "ok", None
-    elif timed_out.is_set():
+    elif seen.timed_out:
         status, error = "timeout", (
             f"killed after {task['timeout_sec']}s: the run took longer than the task's time limit. If the work "
             "needs more (a render, a long build), raise Timeout under Edit task, or the limit of the whole "
@@ -1065,17 +1067,23 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         error = (
             (result or {}).get("result")
             or (result or {}).get("subtype")
-            or "\n".join(tail)
+            or "\n".join(seen.tail)
             or f"claude exited with code {exit_code}"
         )
         # The subscription's limit is not the agent's failure: the work waits
-        # for the reset and continues (`taskqueue.continue_limited`).
-        status = "limited" if taskqueue.hit_limit(error) else "failed"
+        # for the reset and continues (`taskqueue.continue_limited`). An answer
+        # that is not an error is the agent's own words, which may be about limits.
+        own_words = result is not None and not result.get("is_error")
+        status = "limited" if not own_words and taskqueue.hit_limit(error) else "failed"
 
     # What the run was refused (the safety check, or a tool nothing allows): the
     # task page shows it and offers to allow it for the project (see trust.py).
-    conn.execute("UPDATE runs SET refused = ? WHERE id = ?", (trust.dumps(trust.refused(result)), run_id))
+    patiently(lambda: conn.execute("UPDATE runs SET refused = ? WHERE id = ?",
+                                   (trust.dumps(trust.refused(result)), run_id)))
     outcome, summary = split_verdict((result or {}).get("result")) if status == "ok" else (None, None)
+    if (answered and outcome is None and task["kind"] == "once"
+            and not (planning or reviewing or verifying or merging)):
+        status, error, summary = "interrupted", WAITED, None
     said_blocked = outcome == "blocked"
     verdict = None
     if planning:
@@ -1093,7 +1101,7 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         discard_reading(conn, run, created, prior, place)
     elif status == "ok" and created is not None and not merging:
         outcome = settle_empty(created, place, outcome)
-    ended = finish(
+    ended = patiently(lambda: finish(
         conn,
         run,
         task,
@@ -1105,7 +1113,7 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         cost_usd=(result or {}).get("total_cost_usd"),
         said_blocked=said_blocked,
         verdict=verdict,
-    )
+    ))
     if ended == "ok":
         try:
             # a `pr` project: the daemon pushes the work and opens (or updates) the pull request
@@ -1119,6 +1127,163 @@ def _execute(conn, run_id: int, stopping: threading.Event, registry: Registry) -
         except Exception as exc:  # noqa: BLE001 - like delivery: the run is recorded already
             print(f"run {run_id}: could not settle its other repositories: {exc!r}", flush=True)
     return ended
+
+
+@dataclass
+class Followed:
+    """What came of a run's process."""
+    result: dict | None = None  # the last `result` event
+    answered: bool = False  # nothing followed that event: it is the agent's final message
+    exit_code: int | None = None
+    timed_out: bool = False
+    lingered: bool = False  # it stayed up after the final message and was stopped
+    tail: deque = field(default_factory=lambda: deque(maxlen=20))  # the last lines that are not events
+
+
+def follow(conn, run_id: int, task, session_id: str, proc, log: RunLog, text: str, stopping: threading.Event,
+           registry: Registry) -> Followed:
+    """Give the agent its input and read it to its end. Whatever happens here,
+    the process is gone or its end was seen when this returns or raises: an
+    agent nobody watches would work on with no time limit and no Stop."""
+    seen = Followed()
+    timed_out, lingered = threading.Event(), threading.Event()
+
+    def stop(why: threading.Event) -> None:
+        why.set()
+        kill_group(proc.pid)
+
+    timer = threading.Timer(task["timeout_sec"], stop, (timed_out,))
+    timer.daemon = True
+    # After its final message `claude --print` may stay up waiting for a
+    # background task of its tools (a test suite started with
+    # run_in_background): nobody resumes the agent, so the process would only
+    # hang until the time limit. The run ends with that message: past
+    # RESULT_GRACE the process is stopped and the run counts as finished.
+    # A new turn (the agent going on after a notification) holds it off.
+    linger: threading.Timer | None = None
+    registry.add(run_id, proc)
+    try:
+        timer.start()
+        if stopping.is_set():
+            # `kill_all` may have looked before this process was there. Its pid is
+            # not recorded: a reply it never read then goes with the next run.
+            kill_group(proc.pid)
+        else:
+            if task["kind"] == "once":
+                # The board shows this session as the agent on the task.
+                conn.execute("UPDATE tasks SET claimed_at = ?, claimed_session = ? WHERE id = ?",
+                             (db.now(), session_id, task["id"]))
+            conn.execute("UPDATE runs SET pid = ? WHERE id = ?", (proc.pid, run_id))
+        # A stop asked for before the pid was recorded found nothing to kill. The
+        # pid is written first and the flag read second (`cancel_run` does the
+        # opposite), so one of the two always sees the other.
+        if cancel_requested(conn, run_id):
+            kill_group(proc.pid)
+        try:
+            proc.stdin.write(text)
+            proc.stdin.close()
+        except OSError:
+            pass
+        with closing(output(proc, lambda: seen.answered or timed_out.is_set())) as lines:
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    log.write(line)
+                    if line.strip():
+                        seen.tail.append(line.rstrip())
+                    continue
+                kind = event.get("type") if isinstance(event, dict) else None
+                log.write(line, essential=kind == "result")
+                if kind == "result":
+                    seen.result, seen.answered = event, True
+                    if linger is not None:
+                        linger.cancel()
+                    linger = threading.Timer(RESULT_GRACE, stop, (lingered,))
+                    linger.daemon = True
+                    linger.start()
+                elif kind == "assistant":
+                    seen.answered = False
+                    if linger is not None:
+                        linger.cancel()
+                        linger = None
+                elif kind == "rate_limit_event":
+                    record_usage(conn, event)
+        seen.exit_code = proc.wait()
+    except BaseException:
+        kill_group(proc.pid)
+        proc.wait()
+        raise
+    finally:
+        timer.cancel()
+        if linger is not None:
+            linger.cancel()
+        registry.remove(run_id)
+        log.close()
+    seen.timed_out, seen.lingered = timed_out.is_set(), lingered.is_set()
+    return seen
+
+
+def output(proc, enough):
+    """The lines of the process until it closes its output, or until
+    EXIT_GRACE after it exited: a process it started (an MCP server, a hook)
+    may hold the output open long after. Such processes of its own group are
+    stopped then; what is read from others is thrown away, by a thread that
+    ends when they do. While lines still come after the exit they are read,
+    unless `enough()` (the answer is there, or the time is up)."""
+    lines: queue.Queue = queue.Queue(maxsize=1000)
+    left = threading.Event()  # nobody reads the queue any more
+
+    def hand_on(line: str | None) -> None:
+        while not left.is_set():
+            try:
+                return lines.put(line, timeout=1)
+            except queue.Full:
+                continue
+
+    def pump() -> None:
+        try:
+            for line in proc.stdout:
+                hand_on(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            hand_on(None)
+            proc.stdout.close()
+
+    threading.Thread(target=pump, name=f"output-{proc.pid}", daemon=True).start()
+    exited = None
+    try:
+        while True:
+            try:
+                line = lines.get(timeout=0.5)
+            except queue.Empty:
+                line = ""
+            if line is None:
+                return
+            if line:
+                yield line
+            if proc.poll() is None:
+                continue
+            if exited is None or (line and not enough()):
+                exited = time.monotonic()
+            if time.monotonic() - exited >= EXIT_GRACE:
+                kill_group(proc.pid)
+                return
+    finally:
+        left.set()
+
+
+def patiently(write):
+    """Do `write` (the end of a run), again when the database is locked or
+    the disk is full: RECORD_TRIES times, then the error goes on."""
+    for left in range(RECORD_TRIES - 1, -1, -1):
+        try:
+            return write()
+        except sqlite3.OperationalError:
+            if not left:
+                raise
+            time.sleep(RECORD_WAIT_SEC)
 
 
 def writes_elsewhere(task, planning, verifying, reviewing, merging, only) -> bool:
@@ -1166,7 +1331,8 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
     already finished the work (`ok`). Nothing continues or retries it.
 
     A run that stopped on the usage limit (`limited`) leaves a one-off task
-    In progress, not in Review: it continues when the limit resets. A
+    In progress, not in Review: it continues when the limit resets (until it
+    did so MAX_LIMIT_REPEATS times in a row: then a person looks). A
     planning run (an epic's Product Owner) always waits for a person in Review.
 
     A run whose agent reported `RESULT: BLOCKED` puts a one-off task in
@@ -1189,6 +1355,8 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
             status, error, summary, outcome = "cancelled", STOPPED_NOTE, None, None
         finished_at = db.now()
         until = taskqueue.limit_until(conn, error, finished_at) if status == "limited" else None
+        if status == "failed":
+            until = finished_at  # judged not to be the limit, whatever its error says (`taskqueue.limit_pause`)
         conn.execute(
             "UPDATE runs SET status = ?, finished_at = ?, error = ?, summary = ?, "
             "exit_code = ?, cost_usd = ?, outcome = ?, limit_until = ? WHERE id = ?",
@@ -1205,7 +1373,9 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
             ),
         )
         reviewed = run["trigger"] == reviews.TRIGGER
-        continued = status == "interrupted" and not reviewed and continue_run(conn, run)
+        worn_out = status == "limited" and not reviewed and taskqueue.limit_worn_out(conn, task["id"])
+        continued = (status == "interrupted" and not reviewed
+                     and continue_run(conn, run, WAITED_NOTE if error == WAITED else None))
         if reviewed and task["kind"] == "once":
             # a review run never moves the task: the verdict does (store.submit_review)
             store.settle_review_run(conn, run, task, status)
@@ -1220,7 +1390,7 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
                 "INSERT INTO comments (task_id, run_id, actor_id, author, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (task["id"], run["id"], actors.system_id(conn), actors.SYSTEM_NAME, STOPPED_NOTE, db.now()),
             )
-        elif task["kind"] == "once" and not continued and status != "limited":
+        elif task["kind"] == "once" and not continued and (status != "limited" or worn_out):
             # A run the agent finished (done, failed or timed out) waits for
             # the user in Review; only a person closes a task, unless the
             # agent may close tasks without review and the work is done.
@@ -1233,6 +1403,10 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
             # the queue would start it again, and again.
             # Keep any status someone explicitly set while the run was active.
             reason, landing = None, None
+            if worn_out:
+                store.add_comment(conn, task["id"], f"The usage limit stopped this task {taskqueue.MAX_LIMIT_REPEATS} times "
+                                  "in a row, so it is not continued by itself any more. Look at the error of its last "
+                                  "run; a reply continues it.", actors.system_id(conn))
             if status == "interrupted":
                 column = "backlog"
             elif status == "ok" and outcome == "blocked" and said_blocked and not planning:
@@ -1260,12 +1434,13 @@ def finish(conn, run, task, status: str, *, error=None, summary=None, exit_code=
                 # a project that merges by itself puts the finished work in the merge queue (not the work of a
                 # merge request task: it goes to its merge request, and the task closes when that is merged)
                 mergequeue.auto_enqueue(conn, run, task)
-        plan_retry(conn, run, task, status, until)
+        plan_retry(conn, run, task, status, until if status == "limited" and not worn_out else None)
     return status
 
 
-def process_is_ours(pid: int | None) -> bool:
-    """Whether `pid` is still a `claude` started as a run's own process group.
+def process_is_ours(pid: int | None, session: str | None = None) -> bool:
+    """Whether `pid` is still a `claude` started as a process group of its own
+    (with `session`: the one of the run with that session).
     A pid can be reused by an unrelated program after the run ended."""
     if not pid:
         return False
@@ -1276,7 +1451,7 @@ def process_is_ours(pid: int | None) -> bool:
         return False
     from vibetrack import scheduler
 
-    return scheduler.looks_like_claude(pid)
+    return scheduler.looks_like_claude(pid, session)
 
 
 def cancel_run(conn, run_id: int, registry: Registry | None = None, wait: float = CANCEL_WAIT_SEC) -> str:
@@ -1306,7 +1481,7 @@ def cancel_run(conn, run_id: int, registry: Registry | None = None, wait: float 
             return "cancelled"
         run = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()  # it just started
     proc = registry.get(run_id) if registry else None
-    pid = proc.pid if proc else (run["pid"] if process_is_ours(run["pid"]) else None)
+    pid = proc.pid if proc else (run["pid"] if process_is_ours(run["pid"], run["session_id"]) else None)
     if pid:
         kill_group(pid)
     # With a process to kill, its owner records the end within moments. A
@@ -1321,7 +1496,7 @@ def cancel_run(conn, run_id: int, registry: Registry | None = None, wait: float 
         if time.monotonic() >= deadline:
             break
         time.sleep(0.1)
-    if run["status"] == "running" and run["pid"] and not process_is_ours(run["pid"]):
+    if run["status"] == "running" and run["pid"] and not process_is_ours(run["pid"], run["session_id"]):
         return finish(conn, run, task, "cancelled", error=STOPPED_NOTE, expect=("running",))
     return "stopping"
 
@@ -1338,7 +1513,7 @@ def skips_review(conn, run, task) -> bool:
     return bool(agents.field(row, "skip_review", 0))
 
 
-def continue_run(conn, run) -> bool:
+def continue_run(conn, run, note: str | None = None) -> bool:
     """A run cut off by the scheduler stopping (a restart, an update, a crash
     or a reboot) is not lost: a new run is queued at once that resumes the
     same Claude session, so the agent picks up where it stopped. It starts on
@@ -1355,7 +1530,7 @@ def continue_run(conn, run) -> bool:
     # line of the run it continues: it finishes the work it left in the
     # repository before runs that were queued behind it start there.
     run_id = db.queue_run(conn, run["task_id"], "retry", chain + 1, run["scheduled_for"], agent_id,
-                          resume_session=session, message=message if pid is None else None,
+                          resume_session=session, message=note or (message if pid is None else None),
                           queued_at=queued_at, purpose=purpose)
     return run_id is not None
 

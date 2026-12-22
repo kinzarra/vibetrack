@@ -446,6 +446,19 @@ def start(conn, version: str) -> dict:
 # ------------------------------------------------------------ the update
 
 
+def sync(uv: str, root) -> str | None:
+    """Install the dependencies of the checkout. None, or why it failed: a
+    timeout is a failure like any other, and the update has to be undone."""
+    try:
+        done = subprocess.run([uv, "sync", "--frozen"], cwd=str(root), capture_output=True, text=True,
+                              timeout=SYNC_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return f"uv did not finish in {SYNC_TIMEOUT_SEC} s"
+    except OSError as exc:
+        return str(exc)
+    return None if done.returncode == 0 else (done.stderr.strip()[-300:] or f"exit code {done.returncode}")
+
+
 def apply(conn, version: str, log=print) -> dict:
     """Install release `version` in this checkout (steps in the module doc).
     The progress must have been claimed already (`claim`). Returns the final
@@ -488,15 +501,16 @@ def apply(conn, version: str, log=print) -> dict:
                         f"by itself; nothing was changed. Update by hand: {manual_steps(root)}")
         step("Installing dependencies")
         uv = find_uv()
-        synced = subprocess.run([uv, "sync", "--frozen"], cwd=str(root), capture_output=True, text=True,
-                                timeout=SYNC_TIMEOUT_SEC, stdin=subprocess.DEVNULL) if uv else None
-        if synced is None or synced.returncode != 0:
-            detail = synced.stderr.strip()[-300:] if synced is not None else "uv is not found"
-            git(root, "reset", "--keep", old_head)
-            if uv:
-                subprocess.run([uv, "sync", "--frozen"], cwd=str(root), capture_output=True,
-                               timeout=SYNC_TIMEOUT_SEC, stdin=subprocess.DEVNULL)
-            return fail(f"uv sync failed, VibeTrack stays at {about.current_version()}: {detail}")
+        detail = sync(uv, root) if uv else "uv is not found"
+        if detail is not None:
+            back = git(root, "reset", "--keep", old_head)
+            if back.returncode != 0:
+                return fail(f"uv sync failed ({detail}), and the folder could not go back to {old_head[:12]}: "
+                            f"{back.stderr.strip()[-300:]}. Update by hand: {manual_steps(root)}")
+            again = sync(uv, root) if uv else None
+            return fail(f"uv sync failed, VibeTrack stays at {about.current_version()}: {detail}"
+                        + (f". Its dependencies could not be put back either ({again}): run uv sync in {root}"
+                           if again else ""))
         step("Restarting")
         if restart.daemon_alive(conn):
             # The daemon restarts itself once no agent is working (none cut off).
@@ -541,6 +555,9 @@ def banner(conn) -> dict | None:
     """
     state = settle(conn, progress(conn))
     current = about.current_version()
+    if (state and state.get("status") == "done"
+            and (about.parse_version(state.get("to")) or (0,)) < (about.parse_version(current) or (0,))):
+        state = None  # updated by hand since: that update is history, no restart is awaited
     if state:
         status = state.get("status")
         if status == "running":

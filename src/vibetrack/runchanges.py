@@ -277,11 +277,24 @@ _changed: dict[tuple, tuple[float, bool]] = {}
 
 def has_changes(conn, run) -> bool:
     """The run's branch (or its worktree) holds something its base lacks. False
-    when git cannot tell: an unreadable repository never blocks anything."""
+    when git cannot tell: an unreadable repository never blocks anything. But
+    a worktree git reads and cannot save (`worktree.changes`) holds changes."""
     found = inspect(conn, run)
-    if found["changes"] is None or found["changes"].empty:
+    if found["changes"] is None:
+        return _dirty(run)
+    if found["changes"].empty:
         return False
     return not landed_by_another_way(conn, run)
+
+
+def _dirty(run) -> bool:
+    """The run's worktree is there and has something uncommitted in it."""
+    root = Path(run["worktree"]) if run["worktree"] else None
+    try:
+        return (root is not None and worktree.is_worktree_root(root)
+                and bool(worktree.run_git(root, "status", "--porcelain").stdout.strip()))
+    except worktree.WorktreeError:
+        return False
 
 
 def landed_by_another_way(conn, run) -> bool:

@@ -18,7 +18,7 @@ Either can also live in the project's env files, as it usually does: then
 only the variables are named here (a database's `DATABASE_URL` by default),
 and the agent is told to read them there. An `ssh` command or a connection
 string pasted on the page is taken apart into the fields (connstrings.py);
-a password in it is used for a check at most, never kept.
+a password in it is never written to a file.
 
 Only names and choices are kept, in `<home>/servers.json`: no key and no
 password, ever. A key is named by its file, a password by the env file and
@@ -33,7 +33,10 @@ import json
 import os
 import re
 import tempfile
+import threading
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote, urlencode
 
 from vibetrack import connstrings, db, keychain, paths, store, trust
 
@@ -42,6 +45,7 @@ NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 ADDRESS_RE = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9._-]{0,63}@)?[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 HOSTPORT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}(:[0-9]{1,5})?")
+TUNNEL_RE = re.compile(r"(?:^|:)([0-9]+):(\[[^\]]+\]|[^:\[\]]+):([0-9]+)$")  # an IPv6 host stands in brackets
 NOT_KEYS = ("config", "known_hosts", "authorized_keys", "environment")
 DB_KINDS = (("postgres", "PostgreSQL", "psql"), ("mysql", "MySQL or MariaDB", "mysql"),
             ("clickhouse", "ClickHouse", "clickhouse-client"), ("mongo", "MongoDB", "mongosh"),
@@ -177,6 +181,20 @@ def clean_vars(value, default: str, field: str) -> str:
     return ", ".join(names) or default
 
 
+
+# One change of the file at a time: each reads all of it and writes all of it back.
+_guard = threading.RLock()
+
+
+@contextmanager
+def editing():
+    """The file's content to change; written when the block ends without an error."""
+    with _guard:
+        data = load()
+        yield data
+        _write(data)
+
+
 def clean_tunnels(value) -> list[str]:
     """`-L` forwards, like 8200:127.0.0.1:8200, one per line or comma."""
     items = value if isinstance(value, list) else re.split(r"[\s,]+", (value or "").strip())
@@ -194,8 +212,8 @@ def clean_tunnels(value) -> list[str]:
 
 def tunnel_parts(tunnel: str) -> tuple[int, str, int]:
     """`[bind:]8200:127.0.0.1:8200` into (8200, "127.0.0.1", 8200)."""
-    head, host, port = tunnel.rsplit(":", 2)
-    return int(head.rsplit(":", 1)[-1]), host.strip("[]"), int(port)
+    local, host, port = TUNNEL_RE.search(tunnel).groups()
+    return int(local), host, int(port)
 
 
 def reach(name: str, item: dict) -> list[str]:
@@ -260,9 +278,8 @@ def save(conn, name, note=None, may=(), how=None, projects=(), address=None, por
     Raises Invalid."""
     name, item = build(conn, name, note, may, how, projects, address=address, port=port, key=key, kind=kind,
                        kubeconfig=kubeconfig, namespace=namespace, source=source, env=env, tunnels=tunnels)
-    data = load()
-    data["servers"][name] = item
-    _write(data)
+    with editing() as data:
+        data["servers"][name] = item
     return name
 
 
@@ -315,14 +332,13 @@ def build(conn, name, note=None, may=(), how=None, projects=(), address=None, po
 
 def remove(name) -> None:
     name = clean_name(name)
-    data = load()
-    if data["servers"].pop(name, None) is None:
-        raise store.Invalid(f"no server {name}", "name")
-    data["checks"].pop(name, None)
-    for item in data["databases"].values():
-        if item.get("server") == name:
-            item["server"] = ""  # the database stays described; where it runs has to be said again
-    _write(data)
+    with editing() as data:
+        if data["servers"].pop(name, None) is None:
+            raise store.Invalid(f"no server {name}", "name")
+        data["checks"].pop(name, None)
+        for item in data["databases"].values():
+            if item.get("server") == name:
+                item["server"] = ""  # the database stays described; where it runs has to be said again
 
 
 def clean_word(value, field: str, what: str, pattern=WORD_RE) -> str:
@@ -347,24 +363,34 @@ def save_database(conn, name, kind=None, server=None, container=None, host=None,
         clean_projects(conn, projects, "database")  # raises: a saved database is for some project
     given = password if (password or "") != "" else item.pop("_password", None)
     item.pop("_password", None)
-    data = load()
-    before = data["databases"].get(name) or {}
+    twin = next((other for other in load()["databases"] if other != name and env_names(other) == env_names(name)), None)
+    if twin is not None:
+        raise store.Invalid(f"too close to the database {twin}: agents would get both in the same variable "
+                            f"({env_names(name)[0]})", "name")
     if given:
         keychain.save(name, given)
-        item["keychain"] = True
-    else:
-        item["keychain"] = bool(before.get("keychain")) and keychain.get(name) is not None
-    data["databases"][name] = item
-    data["db_checks"].pop(name, None)
-    _write(data)
+        kept = True
+    else:  # a Keychain that cannot be asked now (locked) still has it
+        kept = bool((load()["databases"].get(name) or {}).get("keychain")) and not keychain.missing(name)
+    with editing() as data:  # read after the Keychain, which may wait for the owner to unlock it
+        before = data["databases"].get(name) or {}
+        item["keychain"] = kept
+        if not (dsn or "").strip() and (before.get("kind"), before.get("host")) == (item["kind"], item["host"]):
+            # the form shows neither, so a string pasted earlier still says them
+            item["scheme"], item["options"] = before.get("scheme") or "", before.get("options") or {}
+        data["databases"][name] = item
+        data["db_checks"].pop(name, None)
     return name
 
 
 def split_host(host: str, port) -> tuple[str, int | None]:
     """`db.internal:5432` and a port field into the host and the port."""
     host = (host or "").strip()
-    if ":" in host and not port:
-        host, _, port = host.rpartition(":")
+    if ":" in host:
+        host, _, own = host.rpartition(":")
+        if port and str(port).strip() != own:
+            raise store.Invalid(f"the host says port {own} and the port field {port}: keep one", "port")
+        port = own
     return host, connstrings.port_number(port)
 
 
@@ -398,7 +424,9 @@ def build_database(conn, name, kind=None, server=None, container=None, host=None
             "database": clean_word(database, "database", "the database's name"),
             "user": clean_word(user, "user", "the user's name"),
             "secret": clean_text(secret, NOTE_MAX, "secret") if source == "here" else "",
-            "note": clean_text(note, NOTE_MAX, "note"), "saved_at": db.now()}
+            "note": clean_text(note, NOTE_MAX, "note"), "saved_at": db.now(),
+            "scheme": parsed.get("scheme") or "" if parsed.get("kind") == kind else "",
+            "options": parsed.get("options") or {} if parsed.get("kind") == kind else {}}
     try:
         item["projects"] = clean_projects(conn, projects, "database")
     except store.Invalid:
@@ -412,11 +440,10 @@ def build_database(conn, name, kind=None, server=None, container=None, host=None
 
 def remove_database(name) -> None:
     name = clean_name(name)
-    data = load()
-    if data["databases"].pop(name, None) is None:
-        raise store.Invalid(f"no database {name}", "name")
-    data["db_checks"].pop(name, None)
-    _write(data)
+    with editing() as data:
+        if data["databases"].pop(name, None) is None:
+            raise store.Invalid(f"no database {name}", "name")
+        data["db_checks"].pop(name, None)
     keychain.forget(name)
 
 
@@ -430,9 +457,9 @@ def check(name, conn=None) -> dict:
     if item is None:
         raise store.Invalid(f"no server {name}", "name")
     found = conncheck.server(name, item, conncheck.folders(conn, item.get("projects")) if conn else [])
-    data = load()
-    data["checks"][name] = {"ok": found["ok"], "error": found["error"], "at": db.now()}
-    _write(data)
+    with editing() as data:
+        if name in data["servers"]:  # not removed while it was checked
+            data["checks"][name] = {"ok": found["ok"], "error": found["error"], "at": db.now()}
     return {"name": name, "ok": found["ok"], "error": found["error"]}
 
 
@@ -448,15 +475,16 @@ def check_database(conn, name, password: str | None = None) -> dict:
     if password is None and item.get("keychain"):
         password = keychain.get(name)
         if password is None:
-            found = {"ok": False, "error": "its password is not in the Keychain any more: type it in the form "
-                                           "and save again", "note": None}
-            data["db_checks"][name] = {**found, "at": db.now()}
-            _write(data)
+            found = {"ok": False, "note": None, "error": (
+                "its password is not in the Keychain any more: type it in the form and save again"
+                if keychain.missing(name) else "the Keychain did not give its password: unlock it and check again")}
+            with editing() as data:
+                data["db_checks"][name] = {**found, "at": db.now()}
             return {"name": name, **found}
     found = conncheck.database(item, conncheck.folders(conn, item.get("projects")), data["servers"], password)
-    data = load()
-    data["db_checks"][name] = {**found, "at": db.now()}
-    _write(data)
+    with editing() as data:
+        if name in data["databases"]:  # not removed while it was checked
+            data["db_checks"][name] = {**found, "at": db.now()}
     return {"name": name, **found}
 
 
@@ -518,15 +546,17 @@ def said(item: dict) -> str:
 
 def forget_project(project_id: int) -> None:
     """A deleted project is taken off every server and database."""
-    data = load()
-    changed = False
-    for kind in ("servers", "databases"):
-        for item in data[kind].values():
-            if project_id in (item.get("projects") or ()):
-                item["projects"] = [i for i in item["projects"] if i != project_id]
-                changed = True
-    if changed:
-        _write(data)
+    if not any(for_project(project_id, kind) for kind in ("servers", "databases")):
+        return
+    with editing() as data:
+        for kind in ("servers", "databases"):
+            for item in data[kind].values():
+                item["projects"] = [i for i in item.get("projects") or () if i != project_id]
+
+
+def sentence(text: str) -> str:
+    """Its first letter as a capital; `capitalize` lowers the rest, and names keep their case."""
+    return text[:1].upper() + text[1:]
 
 
 def describe_database(name: str, item: dict, servers_by_name: dict) -> str:
@@ -548,7 +578,7 @@ def describe_database(name: str, item: dict, servers_by_name: dict) -> str:
     facts = [f"database name `{item['database']}`" if item.get("database") else "",
              f"user `{item['user']}`" if item.get("user") else "",
              f"client `{client}`" if client else ""]
-    lines.append("Where: " + ", ".join(where) + ". " + "; ".join(filter(None, facts)).capitalize() + ".")
+    lines.append("Where: " + ", ".join(where) + ". " + sentence("; ".join(filter(None, facts))) + ".")
     if item.get("keychain"):
         password_var, url_var = env_names(name)
         through = (" The address in it is the one the server sees: open a tunnel through that server first "
@@ -563,8 +593,9 @@ def describe_database(name: str, item: dict, servers_by_name: dict) -> str:
                "a command line is visible to every program on this Mac." if example else
                " Prefer giving the password to the client through its environment over an argument: a command "
                "line is visible to every program on this Mac.")
-        lines.append(f"Its password is in the environment of this run, variable `{password_var}`, and the whole "
-                     f"connection string in `{url_var}`.{how} They are the ones "
+        lines.append(f"Its password is in the environment of this run, variable `{password_var}`"
+                     + (f", and the whole connection string in `{url_var}`" if item.get("kind") in URL_SCHEMES else "")
+                     + f".{how} They are the ones "
                      "to use: not a database address from the project's env files, which may point to a local "
                      f"copy.{through} Never print them, never write them into a file, a report or a comment, "
                      "and never put the value itself in a command you quote: pass the variable.")
@@ -591,19 +622,22 @@ def env_names(name: str) -> tuple[str, str]:
     return stem + "_PASSWORD", stem + "_URL"
 
 
-URL_SCHEMES = {"postgres": "postgresql", "mysql": "mysql", "mongodb": "mongodb", "redis": "redis",
+URL_SCHEMES = {"postgres": "postgresql", "mysql": "mysql", "mongo": "mongodb", "redis": "redis",
                "clickhouse": "clickhouse"}
 
 
-def connection_url(item: dict, password: str) -> str:
-    from urllib.parse import quote
+def connection_url(item: dict, password: str) -> str | None:
+    """None for a kind of database whose connection strings VibeTrack does not know."""
+    if item.get("kind") not in URL_SCHEMES:
+        return None
 
     host, port = split_host(item.get("host") or "", item.get("port"))
-    scheme = URL_SCHEMES.get(item.get("kind") or "", item.get("kind") or "postgresql")
+    scheme = item.get("scheme") or URL_SCHEMES[item["kind"]]
     user = quote(item.get("user") or "", safe="")
     auth = f"{user}:{quote(password, safe='')}@" if user else f":{quote(password, safe='')}@"
-    where = f"{host or '127.0.0.1'}{f':{port}' if port else ''}"
-    return f"{scheme}://{auth}{where}/{quote(item.get('database') or '', safe='')}"
+    where = f"{host or '127.0.0.1'}{f':{port}' if port and scheme != 'mongodb+srv' else ''}"
+    options = f"?{urlencode(item['options'])}" if item.get("options") else ""
+    return f"{scheme}://{auth}{where}/{quote(item.get('database') or '', safe='')}{options}"
 
 
 def run_env(project_id: int) -> dict[str, str]:
@@ -619,7 +653,9 @@ def run_env(project_id: int) -> dict[str, str]:
             continue
         password_var, url_var = env_names(name)
         out[password_var] = password
-        out[url_var] = connection_url(item, password)
+        url = connection_url(item, password)
+        if url is not None:
+            out[url_var] = url
     return out
 
 

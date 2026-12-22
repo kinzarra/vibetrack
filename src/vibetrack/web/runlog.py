@@ -53,7 +53,8 @@ def read_tail(path: Path, limit: int = MAX_BYTES) -> tuple[list[str], bool]:
     if cut:
         # Drop the partial first line.
         data = data.split(b"\n", 1)[1] if b"\n" in data else b""
-    return data.decode("utf-8", errors="replace").splitlines(), cut
+    # Not splitlines(): JSON may hold U+2028 or U+0085 as they are, and it would cut the event in two.
+    return data.decode("utf-8", errors="replace").split("\n"), cut
 
 
 def clip(text: str, limit: int) -> str:

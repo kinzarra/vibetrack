@@ -136,3 +136,14 @@ def plain_project(conn, name, key, repo_paths, labels=None) -> int:
     project = store.create_project(conn, name, key, repo_paths, labels)
     store.set_project_allow_no_git(conn, project, True)
     return project
+
+
+@pytest.fixture(autouse=True)
+def local_by_default(request, monkeypatch):
+    """Tests build projects on repositories with made-up GitHub or GitLab
+    origins and choose the delivery themselves; a new project of the real
+    app opens pull requests when its repository has a host
+    (store.default_delivery, tested on its own: mark `real_default_delivery`)."""
+    if "real_default_delivery" not in request.keywords:
+        from vibetrack import store
+        monkeypatch.setattr(store, "default_delivery", lambda repo_paths: "local")

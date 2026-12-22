@@ -270,6 +270,30 @@ def test_apply_rolls_back_when_uv_sync_fails(conn, checkout, monkeypatch):
     assert restart.pending(conn) is None
 
 
+def test_apply_rolls_back_when_uv_sync_hangs(conn, checkout, monkeypatch, tmp_path):
+    """A timeout left the new code in place with the old dependencies, and no way back."""
+    store_release(conn)
+    slow = tmp_path / "slow-uv"
+    slow.write_text("#!/bin/sh\nexec sleep 5\n")
+    slow.chmod(0o755)
+    monkeypatch.setattr(updates, "find_uv", lambda: str(slow))
+    monkeypatch.setattr(updates, "SYNC_TIMEOUT_SEC", 0.3)
+    before = run(checkout, "git", "rev-parse", "HEAD")
+    updates.claim(conn, "0.5.0")
+    final = updates.apply(conn, "0.5.0", log=lambda text: None)
+    assert final["status"] == "failed" and "did not finish" in final["error"] and "put back" in final["error"]
+    assert run(checkout, "git", "rev-parse", "HEAD") == before and head_version(checkout) == "0.4.0"
+
+
+def test_an_update_left_behind_by_a_newer_version_shows_no_restart(conn, monkeypatch):
+    updates.claim(conn, "0.5.0")
+    updates.write(conn, status="done", finished_at=1)
+    monkeypatch.setattr(updates.about, "current_version", lambda: "0.4.0")
+    assert updates.banner(conn)["state"] == "restarting"
+    monkeypatch.setattr(updates.about, "current_version", lambda: "0.6.0")
+    assert updates.banner(conn) is None
+
+
 def test_apply_refuses_a_tag_with_another_version(conn, checkout, tmp_path):
     upstream = tmp_path / "upstream"
     commit_version(upstream, "0.5.1-wrong", "bad")

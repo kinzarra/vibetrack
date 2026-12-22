@@ -83,10 +83,6 @@
       {% with chosen=form.get("delivery", ""), oob=False %}{% include "partials/delivery_field.html" %}{% endwith %}
       {% endif %}
 
-      {% if not recurring and not (task and task.parent_id) %}
-      {% with chosen=form.get("delivery", ""), oob=False %}{% include "partials/delivery_field.html" %}{% endwith %}
-      {% endif %}
-
       {% if not recurring %}
       <div class="field-row plan-fields">
         <div class="field{{ ' bad' if errors.get('priority') }}">

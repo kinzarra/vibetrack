@@ -191,8 +191,8 @@ shows orange and a failed one red, on the card and on the task page. Only a
 person moves a task to Done. Open the task: a **Review** panel at the top
 shows the agent, its result and what to do next:
 
-- **Mark as done** closes the task.
-- **Back to In Progress** sends your comment to the agent, which continues
+- **Approve** closes the task (**Approve and merge** when the run changed files).
+- **Request changes** sends your comment to the agent, which continues
   the same Claude session when it can be resumed (else a fresh agent gets the
   prompt, the previous result and your reply). The task goes back to In
   progress and comes back to Review when the agent finishes. Cmd+Enter does
@@ -245,7 +245,7 @@ items strictly one at a time and, for each one:
 1. saves uncommitted changes of your working copy (tracked files) as a local commit
    "WIP before merging SITE-12", running your pre-commit hook; when the hook
    refuses, the item fails with that reason and your working copy is untouched;
-2. builds the merge in a worktree of its own, `~/.vibetrack/worktrees/merge-SITE-12`
+2. builds the merge in a worktree of its own, `~/.vibetrack/worktrees.noindex/merge-SITE-12`
    on the branch `merge/SITE-12` made from the current main: the run's branch is
    merged there with `git merge --no-ff` (never a rebase: the agent's history is
    not rewritten);
@@ -313,7 +313,7 @@ marked "sent to Backend" in the activity feed.
 Moving a card to To do queues it for a fresh agent; moving it to In
 progress starts its agent at once (from Review, its own session continues
 with your notes, see above). Review, Done and Canceled never start anything.
-To continue the agent's session with a reply, use **Back to In Progress** or
+To continue the agent's session with a reply, use **Request changes** or
 **Send to agent**. (The Autopilot switch of earlier versions is gone: the To
 do queue and the In progress column replaced it.)
 
@@ -637,6 +637,10 @@ background, and the banner shows each step:
 5. restarts the scheduler like `vibetrack restart --wait`: it takes no new
    runs, waits for the agents that are working, and restarts with the new
    code. No agent is cut off. The page reloads by itself on the new version.
+   One exception: a release that changes the database is applied to it by the
+   first new process, so a `vibetrack` command or a new Claude Code session
+   opened while the restart waits makes the scheduler restart at once (the
+   working agents are interrupted and continue in a new run).
 
 When the button cannot do it (uncommitted changes, local commits, not a git
 checkout), the banner says why and **Copy update command** gives the manual
@@ -650,9 +654,11 @@ so) still needs `vibetrack install` once no agent is working.
 Everything lives in `~/.vibetrack` (a SQLite file, run logs, attachments,
 `settings.json` and the dashboard's login secret). The folder and its files
 are readable by you only. Nothing about you or your tasks is sent anywhere
-by VibeTrack itself; the one request it makes is the update check below,
-which asks GitHub for the latest release and sends only `vibetrack/<version>`
-as its User-Agent (`vibetrack config update_check 0` turns it off).
+by VibeTrack itself. Its requests go to GitHub or GitLab only: the update
+check, which asks for the latest release and sends only `vibetrack/<version>`
+as its User-Agent (`vibetrack config update_check 0` turns it off); in
+projects that deliver by pull request, the branches, pull requests and
+their checks on your own host; and the files of an agent you import by a link.
 
 What grows, and what keeps it in check (the daemon cleans up at start and
 about once an hour):
@@ -716,7 +722,7 @@ The dashboard header shows the latest usage the runs saw, such as
   refuses `/`, your home folder and its own data folder as repositories.
 - **A run never works in your own copy.** Each run gets a git worktree of the
   project's first repository, from its current HEAD, in
-  `~/.vibetrack/worktrees/<run id>` on the branch
+  `~/.vibetrack/worktrees.noindex/<run id>` on the branch
   `vibetrack/<TASK-KEY>-run-<run id>`; your files, index and HEAD stay as
   they are, and the run records the worktree, the branch and the commit it
   started from. The agent gets a clean checkout: not your uncommitted changes,

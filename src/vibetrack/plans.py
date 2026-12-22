@@ -17,6 +17,7 @@ merged yet, repository by repository, and what the last subtask reported.
 
 import json
 import re
+import threading
 from pathlib import Path
 
 from vibetrack import actors, agents, db, router, store, worktree
@@ -329,35 +330,62 @@ def reject(conn, task_id: int) -> None:
         conn.execute("UPDATE plans SET status = 'rejected', decided_at = ? WHERE id = ?", (db.now(), row["id"]))
 
 
-def settle_epics(conn) -> list[int]:
+TO_SETTLE = (
+    "SELECT t.id FROM tasks t WHERE t.is_epic = 1 AND t.status = 'in_progress' "
+    "AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id) "
+    "AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id AND c.status NOT IN ('done', 'canceled')) "
+    "AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = t.id AND r.status IN ('queued', 'running'))")
+
+
+def epics_to_settle(conn) -> list[int]:
+    """Epics In progress whose subtasks are all closed. Database only: the
+    scheduler asks on every tick."""
+    return [row["id"] for row in conn.execute(TO_SETTLE)]
+
+
+def settle_epics(conn, stopping: threading.Event | None = None) -> list[int]:
     """Epics In progress whose subtasks are all closed go to Review with
-    their final report (`final_report`). Returns their ids."""
-    rows = conn.execute(
-        "SELECT t.id FROM tasks t WHERE t.is_epic = 1 AND t.status = 'in_progress' "
-        "AND EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id) "
-        "AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id = t.id AND c.status NOT IN ('done', 'canceled')) "
-        "AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.task_id = t.id AND r.status IN ('queued', 'running'))"
-    ).fetchall()
+    their final report. Returns their ids. The repositories' hosts are asked
+    (git fetch), which can take minutes: the daemon calls this in a worker of
+    its own. An epic that fails is left for a later pass and holds up no other."""
+    done = []
+    for epic_id in epics_to_settle(conn):
+        if stopping is not None and stopping.is_set():
+            break
+        try:
+            if settle_epic(conn, epic_id):
+                done.append(epic_id)
+        except Exception as exc:  # noqa: BLE001 - one epic must not keep the others from their owner
+            print(f"epic {epic_id}: could not be settled yet: {exc!r}", flush=True)
+    return done
+
+
+def settle_epic(conn, epic_id: int) -> bool:
+    """Open the merge requests of the epic's work, or else put it in Review
+    with its final report (True). Git is read outside the transactions, and
+    while it answers a person may cancel the epic, reopen a subtask or add
+    one: each write first looks whether the epic is still to be settled."""
     from vibetrack import repomrs  # repomrs builds on this module
 
-    done = []
-    for row in rows:
-        made = repomrs.open_for_epic(conn, row["id"])  # git, outside the transaction
-        if made:
-            # the epic waits for its merge requests: it settles again once their tasks are closed
-            with db.tx(conn):
-                refs = ", ".join(store.ref_of(conn, i) for i in made)
-                store.add_comment(conn, row["id"], f"All subtasks are closed. Their code is on branches that are not "
-                                  f"merged yet: each goes in a merge request of its own, carried by {refs}. The epic "
-                                  "comes back to Review with its final report once those are merged.",
-                                  actors.system_id(conn))
-            continue
-        report = final_report(conn, row["id"])  # git, outside the transaction
+    made = repomrs.open_for_epic(conn, epic_id, still=lambda: epic_id in epics_to_settle(conn))
+    if made:
+        # the epic waits for its merge requests: it settles again once their tasks are closed
         with db.tx(conn):
-            store.set_status(conn, row["id"], "review")
-            store.add_comment(conn, row["id"], report, actors.system_id(conn), limit=REPORT_LIMIT)
-        done.append(row["id"])
-    return done
+            refs = ", ".join(store.ref_of(conn, i) for i in made)
+            store.add_comment(conn, epic_id, f"All subtasks are closed. Their code is on branches that are not "
+                              f"merged yet: each goes in a merge request of its own, carried by {refs}. The epic "
+                              "comes back to Review with its final report once those are merged.",
+                              actors.system_id(conn))
+        return False
+    if epic_id not in epics_to_settle(conn):
+        return False  # changed meanwhile: the report would only ask the hosts once more
+    report = final_report(conn, epic_id)
+    with db.tx(conn):
+        if epic_id not in epics_to_settle(conn):
+            return False
+        store.set_status(conn, epic_id, "review")
+        store.add_comment(conn, epic_id, report, actors.system_id(conn), limit=REPORT_LIMIT)
+    return True
 
 
 REPORT_MAX = 8000  # characters of the last subtask's report quoted in the epic's final report

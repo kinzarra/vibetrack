@@ -49,6 +49,7 @@ testpaths = ["tests"]
 # workers; a test that cannot run beside others takes @pytest.mark.xdist_group("name").
 # For debugging: `pytest -n 0` (or `-p no:xdist -o addopts=""`).
 addopts = "-n auto --dist loadgroup"
+markers = ["real_default_delivery: the test sees store.default_delivery as it is (conftest makes it local)"]
 filterwarnings = [
     # Starlette suggests httpx2 for its TestClient; httpx still works.
     "ignore:Using `httpx` with `starlette.testclient` is deprecated",

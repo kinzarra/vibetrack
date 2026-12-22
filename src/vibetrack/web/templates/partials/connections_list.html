@@ -85,7 +85,7 @@
           <button class="btn sm" type="submit">Check</button>
         </form>
         <a class="btn sm" href="/connections/new?server={{ s.name|urlencode }}">Change</a>
-        <form class="inline" method="post" action="/servers/remove" onsubmit="return confirm('Remove {{ s.name }}? Agents lose what you allowed there.')">
+        <form class="inline" method="post" action="/servers/remove" data-confirm="Remove {{ s.name }}? Agents lose what you allowed there.">
           <input type="hidden" name="_token" value="{{ token }}">
           <input type="hidden" name="name" value="{{ s.name }}">
           <button class="btn sm danger" type="submit">Remove</button>
@@ -121,7 +121,7 @@
           <button class="btn sm" type="submit">Check</button>
         </form>
         <a class="btn sm" href="/connections/new?database={{ d.name|urlencode }}">Change</a>
-        <form class="inline" method="post" action="/databases/remove" onsubmit="return confirm('Remove {{ d.name }}? Agents are no longer told about it.')">
+        <form class="inline" method="post" action="/databases/remove" data-confirm="Remove {{ d.name }}? Agents are no longer told about it.">
           <input type="hidden" name="_token" value="{{ token }}">
           <input type="hidden" name="name" value="{{ d.name }}">
           <button class="btn sm danger" type="submit">Remove</button>

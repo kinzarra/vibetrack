@@ -913,14 +913,14 @@ def test_a_task_handed_to_a_person_never_wakes_an_agent_in_the_merge_queue(conn,
 
 def test_values_of_an_attachment_stop_the_merge_and_go_back_to_the_agent(conn, project, repo):
     task, run = work(conn, project, "Load receipts", {"loader.py": "def load(): ...\n",
-                                                     "fixture.py": "DOC = '00ЦБ-000137'\n"})
-    store.add_attachment(conn, task, "receipts.csv", "doc;qty\n00ЦБ-000137;2\n".encode())
+                                                     "fixture.py": "DOC = '00\u0426\u0411-000042'\n"})
+    store.add_attachment(conn, task, "receipts.csv", "doc;qty\n00\u0426\u0411-000042;2\n".encode())
     before = git(repo, "rev-parse", "HEAD")
     mergequeue.enqueue(conn, task)
     drain(conn, rounds=1)
     row = item(conn, task)
     assert row["status"] == "failed" and row["problem"] == "data"
-    assert "fixture.py:1" in row["reason"] and "00цб-000137" in row["reason"]
+    assert "fixture.py:1" in row["reason"] and "00\u0446\u0431-000042" in row["reason"]
     assert git(repo, "rev-parse", "HEAD") == before and not (repo / "fixture.py").exists()  # main untouched
     back = conn.execute("SELECT * FROM runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task,)).fetchone()
     assert back["id"] != run["id"] and back["purpose"] == "merge_return" and back["status"] == "queued"

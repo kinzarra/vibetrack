@@ -574,3 +574,12 @@ def test_a_merge_worktree_is_made_anew_from_a_commit(repo):
     worktree.fresh_worktree(repo, root, "merge/SITE-1", head)  # again: whatever it held goes
     assert not (root / "left.txt").exists() and worktree.current_branch(root) == "merge/SITE-1"
     assert git(repo, "status", "--porcelain") == ""
+
+
+def test_the_place_in_a_repository_is_found_without_git(tmp_path):
+    top = tmp_path / "mono"
+    (top / "web" / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(top)], check=True)
+    for folder in (top, top / "web", top / "web" / "app"):
+        assert worktree.prefix_on_disk(folder) == worktree.locate(folder).prefix
+    assert worktree.prefix_on_disk(tmp_path) is None and worktree.prefix_on_disk(top / "gone") is None

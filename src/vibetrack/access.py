@@ -11,6 +11,7 @@ Two layers:
 import json
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 
 MODES = (
@@ -44,20 +45,31 @@ OWN_SERVER = "vibetrack"
 
 
 def connectors() -> list[str]:
-    """Names of the MCP servers set up in the user's Claude Code. Read from
-    its config file, whose format is not ours: any surprise means no stickers."""
+    """Names of the MCP servers set up in the user's Claude Code."""
     config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     path = Path(config_dir) / ".claude.json" if config_dir else Path.home() / ".claude.json"
     try:
+        info = path.stat()
+    except OSError:
+        return []
+    return list(_connectors_in(path, info.st_mtime_ns, info.st_size, info.st_ino))
+
+
+@lru_cache(maxsize=4)
+def _connectors_in(path: Path, _mtime: int, _size: int, _inode: int) -> tuple[str, ...]:
+    """The names in one version of the config file. It can be megabytes, and
+    the Agents page asks twice per agent, so a version is read once. Its
+    format is not ours: any surprise means no stickers."""
+    try:
         servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers")
     except (OSError, ValueError, AttributeError):
-        return []
+        return ()
     if not isinstance(servers, dict):
-        return []
-    return sorted(
+        return ()
+    return tuple(sorted(
         name for name in servers
         if isinstance(name, str) and CONNECTOR_NAME.fullmatch(name) and name != OWN_SERVER
-    )
+    ))
 
 
 def options(names: list[str] | None = None) -> list[tuple[str, str, tuple[str, ...]]]:

@@ -192,7 +192,7 @@ def look(conn, row, now: int | None = None) -> None:
         host = host_of(row)
         runs = host.commit_runs(row["repo_slug"], row["merge_sha"], base)
     except prhost.HostError as exc:
-        if exc.status in (403, 404):
+        if exc.status in (403, 404) and not exc.temporary:
             end(conn, row, "none", text=no_rights(row))
             return
         if elapsed >= LIMIT_SEC:

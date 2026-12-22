@@ -32,7 +32,7 @@ def fmt_time(epoch: int | None) -> str:
 
 def table(rows: list[tuple], headers: tuple) -> None:
     rows = [tuple("" if c is None else str(c) for c in row) for row in rows]
-    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    widths = [max([len(h), *(len(r[i]) for r in rows)]) for i, h in enumerate(headers)]
     for row in [headers, *rows]:
         print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
 
@@ -177,11 +177,11 @@ def cmd_stop(args) -> None:
     records the end (see `runner.cancel_run`)."""
     conn = db.connect()
     target = args.target.strip()
-    if target.isdigit():
+    if target.isdecimal():
         run_id = int(target)
     else:
         key, _, number = target.rpartition("-")
-        if not key or not number.isdigit():
+        if not key or not number.isdecimal():
             sys.exit(f"{target!r} is neither a run id (12) nor a task (KEY-12)")
         try:
             task_id, _ = store.resolve_ref(conn, target)
@@ -261,8 +261,8 @@ def cmd_merge(args) -> None:
             print(text, flush=True)
             last = text
         if item["status"] in MERGE_FINAL:
-            if item["status"] == "failed":
-                sys.exit(f"{item['reason']}")
+            if item["status"] != "merged":  # a script that waits must not take it for merged
+                sys.exit(item["reason"] or f"the merge was {item['status']}")
             return
         time.sleep(1)
     sys.exit(f"still in the merge queue after {args.timeout}s; it carries on in the daemon")
@@ -812,5 +812,5 @@ def main(argv: list[str] | None = None) -> int:
     paths.secure_home()
     try:
         return args.func(args) or 0
-    except db.SchemaError as exc:
+    except (db.SchemaError, store.Invalid, settings.Unreadable) as exc:
         sys.exit(f"vibetrack: {exc}")

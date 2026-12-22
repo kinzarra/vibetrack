@@ -33,7 +33,8 @@ DEFAULT_LOG_DAYS = settings.SETTINGS["log_days"].default
 ATTACH_DAYS_ENV = settings.SETTINGS["attach_days"].env
 INTERVAL_SEC = 3600
 DAEMON_LOG_MAX = 5 * 1024 * 1024
-RUN_LOG = re.compile(r"(run-\d+\.jsonl|merge-\d+\.log)")  # a run's log, or the output of a merge check
+# a run's log, the output of a merge check, or the settings of a run too long for its command line
+RUN_LOG = re.compile(r"(run-\d+\.jsonl|merge-\d+\.log|settings-[a-z0-9-]+\.json)")
 RUN_WORKTREE = re.compile(r"\d+(-[A-Za-z0-9._-]+)?")  # a run's, or one of its other repositories (siderepos.py)
 
 
@@ -108,7 +109,8 @@ def prune_worktrees(conn, now: float | None = None, days: int | None = None) -> 
     for row in conn.execute(
         "SELECT worktree FROM runs WHERE status IN ('queued', 'running') AND worktree IS NOT NULL "
         "UNION SELECT w.worktree FROM runs q JOIN runs w ON w.session_id = q.resume_session "
-        "WHERE q.status = 'queued' AND w.worktree IS NOT NULL "
+        # running too: a run is claimed a moment before it records the worktree it takes up
+        "WHERE q.status IN ('queued', 'running') AND w.worktree IS NOT NULL "
         "UNION SELECT r.worktree FROM merge_queue m JOIN runs r ON r.task_id = m.task_id "
         "WHERE m.status IN ('queued', 'merging', 'resolving') AND r.worktree IS NOT NULL"
     ):
@@ -279,6 +281,7 @@ def vacuum_if_worth_it(conn, now: float | None = None) -> bool:
 
 BACKUP_KEY = "last_backup"
 BACKUP_EVERY_SEC = 24 * 3600
+BACKUP_RETRY_SEC = 3600  # a backup that failed (a full disk) is tried again after this, not a day later
 
 
 def daily_backup(conn, now: float | None = None) -> bool:
@@ -289,7 +292,8 @@ def daily_backup(conn, now: float | None = None) -> bool:
     if now - float(db.get_meta(conn, BACKUP_KEY) or 0) < BACKUP_EVERY_SEC:
         return False
     made = db.backup(conn, paths.db_path(), "daily-" + time.strftime("%Y%m%d-%H%M", time.localtime(now)))
-    db.set_meta(conn, BACKUP_KEY, str(int(now)))
+    done_at = now if made is not None else now - BACKUP_EVERY_SEC + BACKUP_RETRY_SEC
+    db.set_meta(conn, BACKUP_KEY, str(int(done_at)))
     return made is not None
 
 

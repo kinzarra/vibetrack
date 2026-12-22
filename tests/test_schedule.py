@@ -45,3 +45,11 @@ def test_interval():
 def test_bad_specs_are_rejected(spec):
     with pytest.raises(schedule.ScheduleError):
         schedule.parse(spec)
+
+
+@pytest.mark.parametrize("spec", ["every 9999999d", "every 99999999999999999999d", "every ²m", "every 367d"])
+def test_an_interval_nobody_can_wait_for_is_refused(spec):
+    """Past the year 9999 the date of the next run broke Home for good."""
+    with pytest.raises(schedule.ScheduleError):
+        schedule.parse(spec)
+    assert schedule.parse("every 366d").every_sec == 366 * 86400

@@ -10,14 +10,13 @@ from datetime import date, datetime, time
 from pathlib import Path
 
 from vibetrack import (
-    access, actors, agents, attachments, db, folders, logos, paths, reviews, schedule, trust, worktree,
+    access, actors, agents, attachments, db, folders, logos, paths, prhost, reviews, schedule, trust, worktree,
 )
 
 TITLE_MAX = 200
 PROMPT_MAX = 100000
 NAME_MAX = 100
 COMMENT_MAX = 2000
-MESSAGE_MAX = 8000  # the notes a card moved back to In progress carries to its agent
 LABEL_MAX = 30
 NOTE_MAX = 300
 BRIEF_MAX = 8000
@@ -226,12 +225,29 @@ def create_project(
         if conn.execute("SELECT 1 FROM projects WHERE key = ?", (key,)).fetchone():
             raise KeyTaken(f"project key {key!r} is taken", "key")
         project_id = conn.execute(
-            "INSERT INTO projects (key, name, brief, created_at) VALUES (?, ?, ?, ?)",
-            (key, name, brief, db.now()),
+            "INSERT INTO projects (key, name, brief, delivery, created_at) VALUES (?, ?, ?, ?, ?)",
+            (key, name, brief, default_delivery(list(repos)), db.now()),
         ).lastrowid
         for repo, (label, note) in repos.items():
             insert_repo(conn, project_id, repo, label, note)
     return project_id
+
+
+def default_delivery(repo_paths: list[str]) -> str:
+    """How a new project delivers: by pull request ("pr") when one of its
+    repositories can be pushed to GitHub or GitLab, so that its work reaches
+    the host and the local main never drifts from it; else "local". A push
+    URL that names no host (`no-push`, a repository nobody may push to) keeps
+    it local. Changed under Projects at any time."""
+    for path in repo_paths:
+        try:
+            fetch = worktree.run_git(path, "config", "--get", "remote.origin.url", check=False).stdout.strip()
+            push = worktree.run_git(path, "config", "--get", "remote.origin.pushurl", check=False).stdout.strip()
+        except (OSError, worktree.WorktreeError):
+            continue
+        if fetch and prhost.parse_remote(push or fetch) is not None:
+            return "pr"
+    return "local"
 
 
 def set_project_brief(conn, project_id: int, brief: str | None) -> None:
@@ -388,7 +404,7 @@ def set_project_timeout(conn, project_id: int, minutes) -> None:
     if not text:
         conn.execute("UPDATE projects SET run_timeout = NULL WHERE id = ?", (project_id,))
         return
-    if not text.isdigit():
+    if not text.isdecimal():
         raise Invalid("the time limit is a whole number of minutes", "run_timeout")
     seconds = int(text) * 60
     if not TIMEOUT_MIN <= seconds <= TIMEOUT_MAX:
@@ -475,7 +491,22 @@ def remove_repo(conn, repo_id: int) -> None:
         ).fetchone()[0]
         if count <= 1:
             raise Invalid("cannot remove the last repository of a project")
+        using = conn.execute(
+            "SELECT id FROM tasks WHERE repo_id = ? AND (kind = 'recurring' OR status NOT IN ('done', 'canceled')) "
+            "ORDER BY id", (repo_id,)).fetchall()
+        if using:  # they would go on in the project's first repository, which is not what they are about
+            refs = ", ".join(ref_of(conn, r["id"]) for r in using[:5]) + (", ..." if len(using) > 5 else "")
+            raise Invalid(f"open or recurring tasks work in this repository ({refs}): close them or pick another "
+                          "repository for them first")
         conn.execute("DELETE FROM repos WHERE id = ?", (repo_id,))
+
+
+def check_not_merging(conn, column: str, value: int) -> None:
+    """The merge queue is at work in git for the task: deleting it now would
+    leave a merge nobody records. `column` is one of the two callers' own."""
+    if conn.execute(f"SELECT 1 FROM merge_queue q JOIN tasks t ON t.id = q.task_id "
+                    f"WHERE {column} = ? AND q.status = 'merging'", (value,)).fetchone():
+        raise Invalid("the changes are being merged right now; try again in a moment")
 
 
 def delete_project(conn, project_id: int) -> None:
@@ -488,6 +519,7 @@ def delete_project(conn, project_id: int) -> None:
         ).fetchone()
         if active:
             raise Invalid("a task of this project is running; wait for it to finish")
+        check_not_merging(conn, "t.project_id", project_id)
         task_ids = [r["id"] for r in conn.execute("SELECT id FROM tasks WHERE project_id = ?", (project_id,))]
         stored, thumbs = attachments.names_of_tasks(conn, task_ids)
         logo = agents.field(get_project(conn, project_id), "logo")
@@ -831,10 +863,45 @@ def create_task(
     return task_id
 
 
+def first_repo(conn, project_id: int) -> int | None:
+    """The repository a task that names none works in."""
+    return conn.execute("SELECT min(id) FROM repos WHERE project_id = ?", (project_id,)).fetchone()[0]
+
+
+def guard_move(conn, task_id: int, fields: dict) -> None:
+    """A task keeps its project and repository while work of it hangs on them:
+    a run in progress, a place in the merge queue, or changes on a run's
+    branch. That branch is looked for in the task's repository, so after a
+    move Accept would not find it and the work would be left behind without
+    a word. Git is read, so call it before the transaction."""
+    task = get_task(conn, task_id)
+    project_id = fields.get("project_id", task["project_id"])
+    if project_id in (None, "") or not {"project_id", "repo_id"} & set(fields):
+        return
+    project_id = int(project_id)
+    if project_id == task["project_id"]:
+        wanted = check_repo(conn, project_id, fields.get("repo_id", task["repo_id"])) or first_repo(conn, project_id)
+        if wanted == (task["repo_id"] or first_repo(conn, project_id)):
+            return
+        what, field = "repository", "repo_id"
+    else:
+        what, field = "project", "project_id"
+    from vibetrack import mergequeue, runchanges  # both build on this module
+    if has_active_run(conn, task_id):
+        raise Invalid(f"The agent is running this task. Wait for the run to finish before changing its {what}.", field)
+    if mergequeue.active_item(conn, task_id) is not None:
+        raise Invalid(f"This task is in the merge queue. Change its {what} once it is merged.", field)
+    run = runchanges.unmerged_run(conn, task_id)
+    if run is not None and runchanges.has_changes(conn, run):
+        raise Invalid(f"This task has changes that are not merged yet. Accept or discard them before changing "
+                      f"its {what}.", field)
+
+
 def update_task(conn, task_id: int, **fields) -> None:
     unknown = set(fields) - set(TASK_FIELDS)
     if unknown:
         raise TypeError(f"unknown task fields: {', '.join(sorted(unknown))}")
+    guard_move(conn, task_id, fields)
     with db.tx(conn):
         task = get_task(conn, task_id)
         if "timeout_sec" in fields and fields["timeout_sec"] in (None, "") and "project_id" not in fields:
@@ -1042,9 +1109,11 @@ def change_status(conn, task_id: int, status: str) -> int | None:
     guard_done(conn, task_id, status)
     with db.tx(conn):
         task = get_task(conn, task_id)
+        if (status not in (task["status"], "canceled") and (task["status"], status) != ("todo", "backlog")
+                and has_active_run(conn, task_id)):
+            # the run's end would set the status again; Canceled stays the person's choice at any moment
+            raise Invalid("The agent is running this task. Wait for the run to finish, or stop it, before moving it.")
         if status == "in_progress" and task["kind"] == "once" and task["status"] != "in_progress":
-            if has_active_run(conn, task_id):
-                raise Invalid("The agent is running this task. Wait for the run to finish before moving it.")
             return start_work(conn, task)
         if closes_review(task, status):
             record_review(conn, task, reviews.APPROVE, "", review_actor(conn, task, None))
@@ -1089,6 +1158,7 @@ def delete_task(conn, task_id: int) -> None:
         get_task(conn, task_id)
         if has_active_run(conn, task_id):
             raise Invalid("this task is running; wait for the run to finish")
+        check_not_merging(conn, "t.id", task_id)
         stored, thumbs = attachments.names_of_tasks(conn, [task_id])
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
     # A file another task also uses stays (see `attachments.release`).
@@ -1107,12 +1177,15 @@ def check_uploads(files: list[tuple[str, bytes]], existing: int = 0) -> None:
             raise Invalid(f"{attachments.safe_name(name)} is larger than {limit}", "files")
 
 
+def attachment_count(conn, task_id: int) -> int:
+    return conn.execute("SELECT count(*) FROM attachments WHERE task_id = ?", (task_id,)).fetchone()[0]
+
+
 def add_attachment(conn, task_id: int, name: str, data: bytes) -> int:
     """Attach a file: images are made smaller and every content is stored
     once (see attachments.py). `MAX_BYTES` applies to the file as sent."""
     get_task(conn, task_id)
-    count = conn.execute("SELECT count(*) FROM attachments WHERE task_id = ?", (task_id,)).fetchone()[0]
-    check_uploads([(name, data)], count)
+    check_uploads([(name, data)], attachment_count(conn, task_id))
     row = attachments.prepare(name, data)
     attachment_id = conn.execute(
         "INSERT INTO attachments (task_id, name, stored, mime, size, original_size, sha256, created_at) "
@@ -1256,8 +1329,9 @@ def resumable_session(conn, task, agent_id: int | None = None) -> str | None:
     row = conn.execute("SELECT worktree FROM runs WHERE session_id = ? AND worktree IS NOT NULL "
                        "ORDER BY id DESC LIMIT 1", (session,)).fetchone()
     if row is not None:
-        place = worktree.locate(path) if Path(path).is_dir() else None
-        if place is not None and agents.session_exists(session, str(worktree.cwd_in(Path(row["worktree"]), place.prefix))):
+        # no git here: this is called inside a write transaction, which a slow repository would hold open
+        prefix = worktree.prefix_on_disk(path)
+        if prefix is not None and agents.session_exists(session, str(worktree.cwd_in(Path(row["worktree"]), prefix))):
             return session
     return None
 
@@ -1288,7 +1362,7 @@ def queue_dispatch(conn, task, resume: bool, with_notes: bool = False) -> int | 
     args = run_args(conn, task)
     session = resumable_session(conn, task, args["agent_id"]) if resume else None
     notes = new_notes(conn, task_id) if with_notes else []
-    message = "\n\n".join(n["body"] for n in notes)[:MESSAGE_MAX] or None
+    message = "\n\n".join(n["body"] for n in notes) or None  # whole: every one of them is marked as sent below
     run_id = db.queue_run(conn, task_id, "manual", resume_session=session, message=message, **args)
     if run_id is None:
         return None
@@ -1414,8 +1488,8 @@ def review_message(conn, row) -> str:
     as written (it always was), an agent reviewer's with its name."""
     reviewer = actors.get(conn, row["reviewer_id"])
     if reviewer is not None and reviewer["kind"] == "agent":
-        return f"(The review was done by the agent {reviewer['name']}.)\n\n{row['body']}"[:MESSAGE_MAX]
-    return row["body"][:MESSAGE_MAX]
+        return f"(The review was done by the agent {reviewer['name']}.)\n\n{row['body']}"
+    return row["body"]
 
 
 def write_review(conn, task, verdict: str, text: str, actor, run_id: int | None = None) -> int:
@@ -1540,6 +1614,9 @@ def settle_review_run(conn, run, task, status: str) -> None:
         return
     if status == "interrupted" and queue_review(conn, task) is not None:
         return
+    from vibetrack import taskqueue  # taskqueue builds on this module
+    if status == "limited" and not taskqueue.limit_worn_out(conn, task["id"], review=True):
+        return  # put off, not over: `taskqueue.continue_limited` starts it again after the reset
     who = conn.execute("SELECT name FROM agents WHERE id = (SELECT agent_id FROM runs WHERE id = ?)",
                        (run["id"],)).fetchone()
     conn.execute(
@@ -1787,7 +1864,30 @@ def check_parent(conn, task_id: int | None, project_id: int, parent_id) -> int |
             raise Invalid(
                 f"{ref_of(conn, parent_id)} is a subtask of {ref_of(conn, task_id)}, so it cannot be its "
                 "parent: that would make a cycle", "parent_id")
+        for row in conn.execute("SELECT depends_on_id FROM task_deps WHERE task_id = ?", (task_id,)).fetchall():
+            if row["depends_on_id"] in chain:
+                check_not_waiting_above(conn, task_id, row["depends_on_id"], "parent_id")
     return parent_id
+
+
+def ancestors(conn, task_id: int) -> list[int]:
+    """The task's parent, that one's parent and so on."""
+    return [r["id"] for r in conn.execute(
+        "WITH RECURSIVE up(id, parent_id) AS ("
+        " SELECT id, parent_id FROM tasks WHERE id = (SELECT parent_id FROM tasks WHERE id = ?)"
+        " UNION SELECT t.id, t.parent_id FROM tasks t JOIN up ON t.id = up.parent_id"
+        ") SELECT id FROM up", (task_id,))]
+
+
+def check_not_waiting_above(conn, task_id: int, above_id: int, field: str) -> None:
+    """A task above (`above_id`) is done after its subtasks, so a subtask that
+    waits for it would never start, and neither would the task above. One that
+    is no epic and was worked on already is fine: its agent hands on what is
+    left as a subtask to start once it is closed (FOLLOW_UP_NOTE)."""
+    above = get_task(conn, above_id)
+    if above["is_epic"] or above["status"] in ("backlog", "todo"):
+        raise Invalid(f"{ref_of(conn, task_id)} would wait for {ref_of(conn, above_id)}, which is above it and is "
+                      "done only after its subtasks: neither would start by itself", field)
 
 
 def dependency_path(conn, start: int, target: int) -> list[int] | None:
@@ -1822,6 +1922,8 @@ def insert_dependency(conn, task_id: int, depends_on_id: int) -> None:
     if back is not None:
         chain = " → ".join(ref_of(conn, i) for i in [task_id, *back])
         raise Invalid(f"that would make a cycle of dependencies: {chain}", "depends_on")
+    if depends_on_id in ancestors(conn, task_id):
+        check_not_waiting_above(conn, task_id, depends_on_id, "depends_on")
     conn.execute("INSERT INTO task_deps (task_id, depends_on_id, created_at) VALUES (?, ?, ?)",
                  (task_id, depends_on_id, db.now()))
 
@@ -1958,7 +2060,7 @@ def lookup_tasks(conn, project_id: int, query: str = "", exclude_id: int | None 
     """One-off tasks of a project whose title or ref (`LAND-12`) contains `query`,
     newest first: what the Parent task and Depends on fields suggest while typing.
     `open_only` leaves out done and canceled tasks (nothing waits for those)."""
-    escaped = query.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    escaped = query.strip().casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     needle = f"%{escaped}%"
     where = "WHERE t.project_id = ? AND t.kind = 'once' "
     args: list = [project_id]
@@ -1967,7 +2069,7 @@ def lookup_tasks(conn, project_id: int, query: str = "", exclude_id: int | None 
         args.append(exclude_id)
     if open_only:
         where += "AND t.status NOT IN ('done', 'canceled') "
-    where += ("AND (lower(t.title) LIKE ? ESCAPE '\\' OR lower(p.key || '-' || t.number) LIKE ? ESCAPE '\\') "
+    where += ("AND (casefold(t.title) LIKE ? ESCAPE '\\' OR lower(p.key || '-' || t.number) LIKE ? ESCAPE '\\') "
               "ORDER BY t.id DESC LIMIT ?")
     return conn.execute(RELATED + where, (*args, needle, needle, limit)).fetchall()
 
@@ -2000,6 +2102,18 @@ def open_dependencies(conn, task_id: int) -> list[str]:
     landing = landing_dependencies(conn, [r["id"] for r in rows if r["status"] == "done"])
     return [ref_text(r["key"], r["number"]) + (" (closed, not merged)" if r["id"] in landing else "")
             for r in rows if r["status"] not in CLOSED_STATUSES or r["id"] in landing]
+
+
+def open_subtasks(conn, task_id: int) -> list[str]:
+    """Refs of the task's subtasks that are not closed yet (merge request
+    tasks aside: they wait for a merge, not for work). A task that is not an
+    epic but has subtasks (a check to run once its parts are done) is not
+    started by the queue before them: it started at once and found nothing to do."""
+    rows = conn.execute(
+        "SELECT t.number, p.key FROM tasks t JOIN projects p ON p.id = t.project_id "
+        "WHERE t.parent_id = ? AND t.delivers IS NULL AND t.status NOT IN ('done', 'canceled') ORDER BY t.id", (task_id,),
+    ).fetchall()
+    return [ref_text(r["key"], r["number"]) for r in rows]
 
 
 def landing_dependencies(conn, done_ids: list[int]) -> set[int]:
@@ -2138,7 +2252,7 @@ def get_agent(conn, agent_id: int):
 
 def find_agent(conn, name: str):
     """An agent by name, ignoring case."""
-    row = conn.execute("SELECT * FROM agents WHERE name = ? COLLATE NOCASE", ((name or "").strip(),)).fetchone()
+    row = conn.execute("SELECT * FROM agents WHERE casefold(name) = casefold(?)", ((name or "").strip(),)).fetchone()
     if row is None:
         known = ", ".join(a["name"] for a in agents.all_agents(conn))
         raise NotFound(f"no agent {name!r}; agents: {known}")
@@ -2147,7 +2261,7 @@ def find_agent(conn, name: str):
 
 def check_agent_name(conn, name: str, agent_id: int | None = None) -> None:
     clash = conn.execute(
-        "SELECT 1 FROM agents WHERE name = ? COLLATE NOCASE AND id IS NOT ?", (name, agent_id)
+        "SELECT 1 FROM agents WHERE casefold(name) = casefold(?) AND id IS NOT ?", (name, agent_id)
     ).fetchone()
     if clash or any(
         a["name"].casefold() == name.casefold() and a["id"] != agent_id for a in agents.all_agents(conn)
@@ -2369,10 +2483,10 @@ def check_actor_name(conn, name: str, actor_id: int | None = None) -> None:
     """A person's name is unique among people and agents, so "assign to Ann"
     (MCP, the picker) always means one actor."""
     clash = conn.execute(
-        "SELECT kind FROM actors WHERE name = ? COLLATE NOCASE AND id IS NOT ?", (name, actor_id)
+        "SELECT kind FROM actors WHERE casefold(name) = casefold(?) AND id IS NOT ?", (name, actor_id)
     ).fetchone()
     if clash is None:
-        clash = conn.execute("SELECT 'agent' AS kind FROM agents WHERE name = ? COLLATE NOCASE "
+        clash = conn.execute("SELECT 'agent' AS kind FROM agents WHERE casefold(name) = casefold(?) "
                              "AND actor_id IS NOT ?", (name, actor_id)).fetchone()
     if clash is not None:
         what = {"agent": "an agent", "system": "VibeTrack itself"}.get(clash["kind"], "a person")
@@ -2412,10 +2526,10 @@ def update_person(conn, actor_id: int, name: str, contact: str | None = None) ->
 def find_actor(conn, name: str):
     """An agent's or a person's actor by name, ignoring case."""
     text = (name or "").strip()
-    agent = conn.execute("SELECT * FROM agents WHERE name = ? COLLATE NOCASE", (text,)).fetchone()
+    agent = conn.execute("SELECT * FROM agents WHERE casefold(name) = casefold(?)", (text,)).fetchone()
     if agent is not None:
         return actors.get(conn, actors.of_agent(conn, agent["id"]))
-    person = conn.execute("SELECT * FROM actors WHERE kind = 'human' AND name = ? COLLATE NOCASE",
+    person = conn.execute("SELECT * FROM actors WHERE kind = 'human' AND casefold(name) = casefold(?)",
                           (text,)).fetchone()
     if person is not None:
         return person

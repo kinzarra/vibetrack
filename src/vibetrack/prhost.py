@@ -25,6 +25,7 @@ GitLab; `VIBETRACK_API_BASE_<HOST>` (the host in capitals, other characters
 as `_`) replaces it, which is how the tests point it at a local stub.
 """
 
+import http.client
 import json
 import os
 import re
@@ -36,6 +37,8 @@ from dataclasses import dataclass, field
 HTTP_TIMEOUT = 30
 LOG_LIMIT = 200_000  # bytes of a job log read at most (its tail is what matters)
 READ_LIMIT = 5_000_000
+PAGE_SIZE = 100  # entries of a list the hosts give at most per call
+MAX_PAGES = 30
 USER_AGENT = "vibetrack"
 KINDS = ("github", "gitlab")
 WORDS = {"github": "pull request", "gitlab": "merge request"}  # what the UI calls one
@@ -55,11 +58,13 @@ SCP_URL = re.compile(r"^(?:[\w.-]+@)?(?P<host>[A-Za-z0-9.-]+):(?!//)(?P<path>.+)
 
 class HostError(Exception):
     """The host could not do what was asked; the message says why, for a
-    person. `status` is the HTTP status (0 when there was no answer)."""
+    person. `status` is the HTTP status (0 when there was no answer).
+    `temporary`: the same call may work later (no network, a rate limit, a
+    fault of the host), so the caller waits instead of giving up."""
 
-    def __init__(self, message: str, detail: str = "", status: int = 0) -> None:
+    def __init__(self, message: str, detail: str = "", status: int = 0, temporary: bool = False) -> None:
         super().__init__(message)
-        self.detail, self.status = detail, status
+        self.detail, self.status, self.temporary = detail, status, temporary
 
 
 @dataclass(frozen=True)
@@ -182,6 +187,17 @@ def scrub(text: str, token: str | None) -> str:
     return text.replace(token, "[token]") if token else text
 
 
+def rate_limited(status: int, headers, text: str) -> bool:
+    """The host refuses for now because of too many calls. GitHub answers 403
+    as well as 429 for that, with `x-ratelimit-remaining: 0`, `retry-after` or
+    only a message; a 403 without any of them is a missing right."""
+    if status == 429:
+        return True
+    get = headers.get if headers is not None else {}.get
+    return status == 403 and (get("x-ratelimit-remaining") == "0" or bool(get("retry-after"))
+                              or "rate limit" in text.lower())
+
+
 class Client:
     """Calls to one host's API with one token."""
 
@@ -216,31 +232,48 @@ class Client:
                 text = exc.read(4000).decode("utf-8", "replace")
             except OSError:
                 text = ""
-            raise HostError(self.explain(exc.code, text), scrub(text, self.token)[:2000], exc.code) from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+            limited = rate_limited(exc.code, exc.headers, text)
+            raise HostError(self.explain(exc.code, text, limited), scrub(text, self.token)[:2000], exc.code,
+                            temporary=limited or exc.code >= 500) from None
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             reason = getattr(exc, "reason", exc)
             raise HostError(f"{self.host} could not be reached ({scrub(str(reason), self.token)[:200]}). "
-                            "It is tried again.") from None
+                            "It is tried again.", temporary=True) from None
 
     def json(self, method: str, path: str, body: dict | None = None, query: dict | None = None):
         raw = self.raw(method, path, body, query)
         try:
             return json.loads(raw or b"null")
         except ValueError:
-            raise HostError(f"{self.host} answered with something that is not JSON.") from None
+            raise HostError(f"{self.host} answered with something that is not JSON.", temporary=True) from None
 
-    def explain(self, status: int, text: str) -> str:
+    def pages(self, path: str, query: dict | None = None, key: str | None = None) -> list:
+        """Every entry of a list, page after page (both hosts count pages from
+        1 and give PAGE_SIZE entries at most); `key`: the field of the answer
+        that holds the list. At most MAX_PAGES pages are read."""
+        found: list = []
+        for page in range(1, MAX_PAGES + 1):
+            answer = self.json("GET", path, query={**(query or {}), "per_page": PAGE_SIZE, "page": page}) or {}
+            part = (answer.get(key) if key else answer) or []
+            found += part
+            if len(part) < PAGE_SIZE:
+                break
+        return found
+
+    def explain(self, status: int, text: str, limited: bool = False) -> str:
         """A sentence for a person; never the token."""
         low = text.lower()
         if status == 401:
             return f"{self.host} rejected the token. Save a new one on the Connections page."
-        if status == 403 and "rate limit" in low:
+        if limited or (status == 403 and "rate limit" in low):
             return f"{self.host} says the API rate limit is used up. It is tried again later."
         if status == 403:
             return f"The token for {self.host} lacks the rights for this. See the how-to on the Connections page."
         if status == 404:
             return (f"{self.host} does not know this repository or pull request, or the token cannot see it. A token "
                     "limited to chosen repositories must include this one: see the Connections page.")
+        if status >= 500:
+            return f"{self.host} has a fault of its own (HTTP {status}). It is tried again later."
         if "no commits between" in low:
             return "The branch has no commits that the base branch lacks, so there is nothing to open a pull request for."
         if status in (409, 422) and "already exists" in low:
@@ -313,8 +346,7 @@ class GitHub(Provider):
         """The checks of a commit read from its GitHub Actions runs: one per
         run, and for a failed run one per failed job (its id opens the log)."""
         found: list[Check] = []
-        data = self.client.json("GET", f"/repos/{slug}/actions/runs", query={"head_sha": head, "per_page": 100}) or {}
-        for run in data.get("workflow_runs") or []:
+        for run in self.client.pages(f"/repos/{slug}/actions/runs", {"head_sha": head}, "workflow_runs"):
             status, conclusion = (run.get("status") or "").upper(), (run.get("conclusion") or "").upper()
             name = str(run.get("name") or "workflow")
             if status != "COMPLETED":
@@ -330,17 +362,15 @@ class GitHub(Provider):
 
     def failed_jobs(self, slug: str, run_id: int, name: str) -> list[Check]:
         """The failed jobs of a finished Actions run (one check per job; its id opens the log)."""
-        jobs = self.client.json("GET", f"/repos/{slug}/actions/runs/{int(run_id)}/jobs",
-                                query={"filter": "latest", "per_page": 100}) or {}
+        jobs = self.client.pages(f"/repos/{slug}/actions/runs/{int(run_id)}/jobs", {"filter": "latest"}, "jobs")
         return [Check(f"{name} / {job.get('name') or 'job'}", "failing", str(job["id"]))
-                for job in jobs.get("jobs") or [] if (job.get("conclusion") or "").upper() in FAILED_CONCLUSIONS]
+                for job in jobs if (job.get("conclusion") or "").upper() in FAILED_CONCLUSIONS]
 
     def commit_runs(self, slug: str, sha: str, branch: str) -> list[Pipeline]:
         """Every workflow run GitHub Actions started for a push of `sha` to `branch`."""
-        query = {"head_sha": sha, "event": "push", "per_page": 100, **({"branch": branch} if branch else {})}
-        data = self.client.json("GET", f"/repos/{slug}/actions/runs", query=query) or {}
+        query = {"head_sha": sha, "event": "push", **({"branch": branch} if branch else {})}
         found = []
-        for run in data.get("workflow_runs") or []:
+        for run in self.client.pages(f"/repos/{slug}/actions/runs", query, "workflow_runs"):
             if run.get("head_sha") not in (None, sha):
                 continue
             status, conclusion = (run.get("status") or "").upper(), (run.get("conclusion") or "").upper()
@@ -364,28 +394,32 @@ class GitHub(Provider):
             return view
         if head:
             try:
-                runs = self.client.json("GET", f"/repos/{slug}/commits/{head}/check-runs", query={"per_page": 100}) or {}
+                runs = self.client.pages(f"/repos/{slug}/commits/{head}/check-runs", key="check_runs")
             except HostError as exc:
                 # A fine-grained token may lack the Checks permission: the
                 # runs of GitHub Actions (permission Actions, read) say the same.
-                if exc.status not in (403, 404):
+                if exc.status not in (403, 404) or exc.temporary:
                     raise
-                runs = {}
+                runs = []
                 view.checks.extend(self.action_checks(slug, head))
-            for item in runs.get("check_runs") or []:
+            for item in runs:
                 status, conclusion = (item.get("status") or "").upper(), (item.get("conclusion") or "").upper()
                 word = ("pending" if status != "COMPLETED" else
                         "failing" if conclusion in FAILED_CONCLUSIONS else "passing")
                 actions = ((item.get("app") or {}).get("slug") or "") == "github-actions"
                 view.checks.append(Check(str(item.get("name") or "check"), word, str(item["id"]) if actions else ""))
-            status = self.client.json("GET", f"/repos/{slug}/commits/{head}/status") or {}
-            for item in status.get("statuses") or []:
+            for item in self.client.pages(f"/repos/{slug}/commits/{head}/status", key="statuses"):
                 state_word = (item.get("state") or "").upper()
                 word = "failing" if state_word in FAILED_CONCLUSIONS else "passing" if state_word == "SUCCESS" else "pending"
                 view.checks.append(Check(str(item.get("context") or "status"), word))
+        # the reviews are read after the comments and before their line comments, so what is submitted between
+        # two of these calls waits for the next look instead of being handed over in part, or twice
+        for comment in self.client.pages(f"/repos/{slug}/issues/{int(number)}/comments"):
+            view.feedback.append(self._item(comment, "comment", "created_at"))
         latest: dict[str, str] = {}
-        for review in self.client.json("GET", f"/repos/{slug}/pulls/{int(number)}/reviews",
-                                       query={"per_page": 100}) or []:
+        sent: dict = {}  # review id -> when it was submitted ("" while it is only a draft)
+        for review in self.client.pages(f"/repos/{slug}/pulls/{int(number)}/reviews"):
+            sent[review.get("id")] = str(review.get("submitted_at") or "")
             login, state_word = (review.get("user") or {}).get("login") or "", (review.get("state") or "").upper()
             if state_word in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
                 latest[login] = state_word
@@ -394,12 +428,14 @@ class GitHub(Provider):
             view.review = "changes_requested"
         elif "APPROVED" in latest.values():
             view.review = "approved"
-        for comment in self.client.json("GET", f"/repos/{slug}/issues/{int(number)}/comments",
-                                        query={"per_page": 100}) or []:
-            view.feedback.append(self._item(comment, "comment", "created_at"))
-        for comment in self.client.json("GET", f"/repos/{slug}/pulls/{int(number)}/comments",
-                                        query={"per_page": 100}) or []:
-            view.feedback.append(self._item(comment, "line", "created_at"))
+        for comment in self.client.pages(f"/repos/{slug}/pulls/{int(number)}/comments"):
+            item = self._item(comment, "line", "created_at")
+            # a comment written as part of a review is seen by others only once the review is submitted: that
+            # is its time, or one drafted before the last look and submitted after it would be passed over
+            if comment.get("pull_request_review_id") is not None:
+                review_at = sent.get(comment["pull_request_review_id"])
+                item["at"] = max(item["at"], review_at) if review_at else ""
+            view.feedback.append(item)
         view.feedback.sort(key=lambda f: f["at"])
         return view
 
@@ -457,8 +493,7 @@ class GitLab(Provider):
 
     def pipeline_failures(self, slug: str, pipeline_id: int) -> list[Check]:
         """The failed jobs of a pipeline that may not fail (one check per job; its id opens the log)."""
-        jobs = self.client.json("GET", self.project(slug) + f"/pipelines/{int(pipeline_id)}/jobs",
-                                query={"scope[]": "failed", "per_page": 100}) or []
+        jobs = self.client.pages(self.project(slug) + f"/pipelines/{int(pipeline_id)}/jobs", {"scope[]": "failed"})
         return [Check(str(j.get("name") or "job"), "failing", str(j.get("id") or "")) for j in jobs
                 if not j.get("allow_failure")]
 
@@ -467,8 +502,8 @@ class GitLab(Provider):
         scheduled, API, trigger or merge request pipelines of the same commit,
         which are not the deploy of the merge."""
         found = []
-        query = {"sha": sha, "source": "push", "per_page": 100, **({"ref": branch} if branch else {})}
-        for pipe in self.client.json("GET", self.project(slug) + "/pipelines", query=query) or []:
+        query = {"sha": sha, "source": "push", **({"ref": branch} if branch else {})}
+        for pipe in self.client.pages(self.project(slug) + "/pipelines", query):
             status = (pipe.get("status") or "").lower()
             state = ("passing" if status in ("success", "skipped") else
                      "failing" if status == "failed" else
@@ -485,7 +520,8 @@ class GitLab(Provider):
         where = self.project(slug) + f"/merge_requests/{int(number)}"
         mr = self.client.json("GET", where) or {}
         raw_state = mr.get("state") or ""
-        state = "merged" if raw_state == "merged" else "closed" if raw_state in ("closed", "locked") else "open"
+        # `locked` lasts only while GitLab merges it: still open, the next look sees how it ended
+        state = raw_state if raw_state in ("merged", "closed") else "open"
         view = View(int(mr.get("iid") or number), str(mr.get("web_url") or ""), state, str(mr.get("sha") or ""),
                     merged_as(mr) if state == "merged" else None)
         if state != "open":
@@ -504,7 +540,7 @@ class GitLab(Provider):
             approvals = self.client.json("GET", where + "/approvals") or {}
             if approvals.get("approved") is True and approvals.get("approved_by"):
                 view.review = "approved"
-        for note in self.client.json("GET", where + "/notes", query={"sort": "asc", "per_page": 100}) or []:
+        for note in self.client.pages(where + "/notes", {"sort": "asc"}):
             if note.get("system"):
                 continue
             author = note.get("author") or {}

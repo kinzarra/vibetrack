@@ -194,6 +194,19 @@ def test_queue_order_is_age_then_id_and_runs_never_start_twice(conn, home):
     assert entries[0]["reason"] == "starting" and not entries[0]["take"]
 
 
+def test_a_task_with_open_subtasks_waits_for_them(conn, home):
+    """A task that is not an epic but has subtasks (a check of their work)
+    started at once and found nothing to check: it waits for them now."""
+    p = project(conn, home, "AA")
+    parent = task(conn, p, "check the whole thing")
+    sub = store.create_task(conn, p, "part", "do the part", parent_id=parent)
+    entry = next(e for e in taskqueue.plan(conn, 2)["entries"] if e["task_id"] == parent)
+    assert entry["reason"] == "deps" and entry["blocker"] == store.ref_of(conn, sub)
+    store.set_status(conn, sub, "done")
+    entry = next(e for e in taskqueue.plan(conn, 2)["entries"] if e["task_id"] == parent)
+    assert entry["reason"] != "deps"
+
+
 def test_priority_orders_the_queue(conn, home):
     p = project(conn, home, "AA")
     first, urgent = task(conn, p, "first"), task(conn, p, "urgent")

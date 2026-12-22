@@ -1,7 +1,9 @@
 {# The task's pull (or merge) request: where it is, what to do next, and after the merge its deploy and the check of the live system (deploys.py). `pr` is delivery.for_task (None when there is none), `way` delivery.way, `t` the task. The slot polls itself while the request is live, while its deploy or check is going, or while one is still to come; app.js and htmx leave it alone when nothing changed. #}
 {% set done = pr and (pr.merged or pr.state == "closed") and pr.deploy_state not in ("waiting", "running") and pr.verify_state != "queued" %}
 {% set expected = not pr and way.way == "pr" and t.status in ("todo", "in_progress", "blocked", "review") %}
-<div id="pull-request" class="pr-slot"{% if (pr and not done) or expected %} hx-get="/partials/tasks/{{ t.id }}/pull-request?v={{ v }}" hx-trigger="every 8s" hx-swap="outerHTML" hx-sync="this:abort"{% endif %}>
+{% set mrs = mrs|default([]) %}
+{% set mrs_live = mrs|selectattr("status", "ne", "done")|selectattr("status", "ne", "canceled")|list %}
+<div id="pull-request" class="pr-slot"{% if (pr and not done) or expected or mrs_live %} hx-get="/partials/tasks/{{ t.id }}/pull-request?v={{ v }}" hx-trigger="every 8s" hx-swap="outerHTML" hx-sync="this:abort"{% endif %}>
 {% if pr %}
 {% set mark = "!" if pr.kind == "merge request" else "#" %}
 {% set name = pr.kind ~ ((" " ~ mark ~ pr.number) if pr.number else "") %}
@@ -73,6 +75,30 @@
     {% endif %}
   </div>
   {% endif %}
+</section>
+{% endif %}
+{% if not pr and not mrs and way.way == "local" and way.get("epic") and t.id != way.unit_id and t.status in ("review", "done") %}
+<section class="pr-block" aria-labelledby="h-mrs">
+  <header class="pr-head"><h2 id="h-mrs"><span class="pr-mark" aria-hidden="true"></span>Merge request</h2><span class="pr-status">Not opened yet</span></header>
+  <p class="pr-text">This task's code is merged into your local copy only, not pushed. Its epic <a href="/tasks/{{ way.unit_id }}">{{ way.unit_ref }}</a> opens a merge request for each repository once all of its subtasks are closed, and they are listed here.</p>
+</section>
+{% endif %}
+{% if mrs %}
+<section class="pr-block" aria-labelledby="h-mrs">
+  <header class="pr-head"><h2 id="h-mrs"><span class="pr-mark" aria-hidden="true"></span>Merge requests of this work</h2></header>
+  <p class="pr-note muted">The code is on branches that each go in a merge request of their own{% if t.id != way.unit_id %}, carried by tasks of <a href="/tasks/{{ way.unit_id }}">its epic</a>{% endif %}:</p>
+  <ul class="pr-list">
+    {% for m in mrs %}
+    {% set mpr = m.pr %}
+    <li><a href="/tasks/{{ m.id }}">{{ m.ref }}</a> <code>{{ m.branch }}</code>
+      {% if mpr and mpr.number %}
+        {% set mk = "!" if mpr.kind == "merge request" else "#" %}
+        {% if mpr.url and mpr.url.startswith(("https://", "http://")) %}<a href="{{ mpr.url }}" target="_blank" rel="noopener noreferrer">{{ mk }}{{ mpr.number }}<span class="sr"> (opens in a new tab)</span></a>{% else %}{{ mk }}{{ mpr.number }}{% endif %}
+        <span class="muted">{{ mpr.label }}</span>
+      {% elif mpr %}<span class="muted">{{ mpr.label }}</span>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
 </section>
 {% endif %}
 </div>

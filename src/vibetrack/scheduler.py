@@ -27,7 +27,8 @@ Reliability rules:
     of its own pushes finished work, opens the pull or merge request and
     looks at the open ones about once a minute; it never blocks runs;
   * a pending restart (`vibetrack restart --wait`, see restart.py) stops all
-    taking of new work; the daemon exits once the runs that work have ended.
+    taking of new work (the pull request worker still watches the host); the
+    daemon exits once the runs that work have ended.
     A stop by a signal (launchd's SIGTERM) still interrupts the runs, which
     continue after the next start.
 """
@@ -50,6 +51,7 @@ BLOCKED_RETRY_SEC = 60  # how often a daemon stuck on a failing migration looks 
 # The default number of workers; the `workers` setting (VIBETRACK_WORKERS) wins, see Daemon.
 WORKERS = settings.SETTINGS["workers"].default
 CATCHUP_AFTER_SEC = 300
+SETTLE_RETRY_SEC = 60  # a finished epic that could not be settled is tried again after this
 
 
 # Queued and running runs, in the one form the partial index answers (see `tick`).
@@ -111,8 +113,12 @@ def claim_due(conn, now: int | None = None) -> list[int]:
     return queued
 
 
-def looks_like_claude(pid: int) -> bool:
-    return "claude" in restart.process_command(pid, limit=None)
+def looks_like_claude(pid: int, session: str | None = None) -> bool:
+    """Whether `pid` is a `claude`, and with `session` the one of the run with
+    that session: a run's command line names it. After a reboot the pid can belong to any program,
+    also to a Claude Code the person works in, which must not be killed."""
+    command = restart.process_command(pid, limit=None)
+    return "claude" in command and (session is None or session in command)
 
 
 def recover(conn) -> int:
@@ -121,7 +127,7 @@ def recover(conn) -> int:
     interrupted one keeps its place in the line (`runner.continue_run`)."""
     stale = conn.execute("SELECT * FROM runs WHERE status = 'running'").fetchall()
     for run in stale:
-        if run["pid"] and looks_like_claude(run["pid"]):
+        if run["pid"] and run["session_id"] and looks_like_claude(run["pid"], run["session_id"]):
             runner.kill_group(run["pid"])
         task = conn.execute("SELECT * FROM tasks WHERE id = ?", (run["task_id"],)).fetchone()
         runner.finish(conn, run, task, "interrupted", error="daemon restarted during the run")
@@ -145,7 +151,15 @@ class Daemon:
         # never wait behind a merge, and never block a run.
         self.delivery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deliver")
         self.delivering = False
+        # Epics that are finished (plans.settle_epics) ask the host of each repository, and one that
+        # does not answer takes minutes: a worker of their own, so nothing else waits for it.
+        self.epic_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="epics")
+        self.settling = False
+        self.settle_at = 0.0  # not before this moment (monotonic), after a pass that left an epic behind
         self.dispatched: set[int] = set()
+        # Runs that ended while the database could not be written: run id -> the
+        # error. Each tick tries to record them again (`record_crashed`).
+        self.unrecorded: dict[int, BaseException] = {}
         self.lock = threading.Lock()
         self.stopped = False
         self.housekeeping_at = 0.0
@@ -164,6 +178,7 @@ class Daemon:
     def tick(self, conn) -> None:
         if self.newer_schema(conn) or self.orphaned():
             return
+        self.record_crashed()
         pending = restart.pending(conn)
         if pending is None:
             claim_due(conn)
@@ -175,7 +190,7 @@ class Daemon:
             # One-off tasks in To do, as far as free workers and repositories allow.
             taskqueue.claim(conn, self.workers, cap=cap)
             # Epics whose subtasks are all closed come back to the person.
-            plans.settle_epics(conn)
+            self.dispatch_epics(conn)
             # `status IN (...)` (without ORDER BY) is the one form SQLite answers
             # from the partial index `runs_one_active`; `status = 'queued'` or an
             # ORDER BY makes it read every run ever made on each tick.
@@ -188,7 +203,9 @@ class Daemon:
         mergequeue.settle(conn)
         if pending is None:
             self.dispatch_merge(conn)
-            self.dispatch_delivery(conn)
+        # Pull requests are watched while a restart waits for long runs too: a merge on the host must close its
+        # task, not wait hours for the restart. The worker starts no run (a fix it asks for waits in the queue).
+        self.dispatch_delivery(conn)
         db.set_meta(conn, "daemon_heartbeat", str(db.now()))
         if pending is not None:
             self.drain(conn, pending)
@@ -229,7 +246,7 @@ class Daemon:
         with self.lock:
             in_flight = len(self.dispatched)
         working = (max(restart.running_count(conn), in_flight) + (1 if self.merging else 0)
-                   + (1 if self.delivering else 0))
+                   + (1 if self.delivering else 0) + (1 if self.settling else 0))
         if working:
             if self.waiting_logged != working:
                 self.waiting_logged = working
@@ -305,6 +322,36 @@ class Daemon:
             with self.lock:
                 self.delivering = False
 
+    def dispatch_epics(self, conn) -> None:
+        """Hand the epics worker the epics whose subtasks are all closed."""
+        with self.lock:
+            if self.settling or self.stopping.is_set() or time.monotonic() < self.settle_at:
+                return
+            if not plans.epics_to_settle(conn):
+                return
+            self.settling = True
+        try:
+            self.epic_pool.submit(self.epics_pass)
+        except RuntimeError:  # the pool is shut down: the daemon is stopping
+            with self.lock:
+                self.settling = False
+
+    def epics_pass(self) -> None:
+        again = time.monotonic() + SETTLE_RETRY_SEC
+        try:
+            conn = db.connect()
+            try:
+                plans.settle_epics(conn, self.stopping)
+                if not plans.epics_to_settle(conn):
+                    again = 0.0
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 - a crash must not stop the daemon or leave the flag set
+            print(f"settling epics crashed: {exc!r}", flush=True)
+        finally:
+            with self.lock:
+                self.settle_at, self.settling = again, False
+
     def merge_pass(self) -> None:
         """Merge waiting items, one after the other, until none is ready."""
         conn = db.connect()
@@ -326,16 +373,49 @@ class Daemon:
             if run_id in self.dispatched:
                 return
             self.dispatched.add(run_id)
-        future = self.pool.submit(runner.execute, run_id, self.stopping, self.registry)
+        future = self.pool.submit(self.work, run_id)
         future.add_done_callback(lambda f, rid=run_id: self.done(rid, f))
+
+    def work(self, run_id: int) -> str:
+        """A worker takes a run. One that waited in the pool behind others
+        while a restart was asked for stays queued for the next daemon."""
+        conn = db.connect()
+        try:
+            if restart.pending(conn) is not None:
+                return runner.DEFERRED
+        finally:
+            conn.close()
+        return runner.execute(run_id, self.stopping, self.registry)
 
     def done(self, run_id: int, future) -> None:
         with self.lock:
             self.dispatched.discard(run_id)
+        if future.cancelled():
+            return  # the daemon stops: the run is still queued, the next one takes it
         error = future.exception()
         if error is not None:
             print(f"run {run_id} crashed: {error!r}", flush=True)
-            self.fail_crashed(run_id, error)
+            try:
+                self.fail_crashed(run_id, error)
+            except Exception as exc:  # noqa: BLE001 - the database is locked or the disk full: `tick` tries again
+                print(f"run {run_id}: could not record its end yet: {exc!r}", flush=True)
+                with self.lock:
+                    self.unrecorded[run_id] = error
+
+    def record_crashed(self) -> None:
+        """Runs whose end could not be written when it happened. Left
+        `running` with no process they would hold a worker, their agent and
+        their task, and a pending restart would wait for them for ever."""
+        with self.lock:
+            waiting = list(self.unrecorded.items())
+        for run_id, error in waiting:
+            try:
+                self.fail_crashed(run_id, error)
+            except Exception as exc:  # noqa: BLE001 - one run must not stop the tick
+                print(f"run {run_id}: could not record its end yet: {exc!r}", flush=True)
+                continue
+            with self.lock:
+                self.unrecorded.pop(run_id, None)
 
     def fail_crashed(self, run_id: int, error: BaseException) -> None:
         conn = db.connect()
@@ -470,6 +550,7 @@ class Daemon:
         # a merge in progress sees `stopping`, takes itself back and goes to the queue again
         self.merge_pool.shutdown(wait=True, cancel_futures=True)
         self.delivery_pool.shutdown(wait=True, cancel_futures=True)
+        self.epic_pool.shutdown(wait=True, cancel_futures=True)
 
     def run_forever(self) -> int:
         code = self.start()

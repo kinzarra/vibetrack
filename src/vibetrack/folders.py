@@ -184,7 +184,7 @@ def resolve_inside_home(raw: str | None) -> Path:
         candidate = root / candidate
     try:
         resolved = candidate.resolve(strict=True)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):  # ValueError: a NUL in the path
         raise Refused("this folder does not exist") from None
     if not inside(resolved, root):
         raise Refused("only folders inside your home directory can be browsed")

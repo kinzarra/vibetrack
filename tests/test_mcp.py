@@ -397,13 +397,15 @@ def test_server_create_task_takes_the_new_parameters(conn, data):
     server = mcp_server.build_server()
     plain = call(server, "create_task", {"project": "MISC", "title": "Plain", "prompt": "p"})
     assert not plain.is_error and set(json.loads(text_of(plain))) == {"id", "status", "kind", "note"}
+    first = json.loads(text_of(call(server, "create_task", {
+        "project": "LAND", "title": "First", "prompt": "p", "parent": f"LAND-{data['once']}"})))["id"]
     sub = call(server, "create_task", {"project": "LAND", "title": "Sub", "prompt": "p",
                                        "parent": f"LAND-{data['once']}", "priority": 0,
-                                       "due": "2030-01-01", "depends_on": [str(data["once"])]})
+                                       "due": "2030-01-01", "depends_on": [first]})
     assert not sub.is_error, text_of(sub)
     payload = json.loads(text_of(sub))
     assert (payload["parent"], payload["priority"], payload["waiting_for"]) == (
-        f"LAND-{data['once']}", "P0", [f"LAND-{data['once']}"])
+        f"LAND-{data['once']}", "P0", [first])
     bad = call(server, "create_task", {"project": "MISC", "title": "Bad", "prompt": "p", "assignee": "Ghost"})
     assert bad.is_error and "no agent or person 'Ghost'" in text_of(bad)
 

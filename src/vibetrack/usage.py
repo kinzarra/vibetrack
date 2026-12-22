@@ -102,7 +102,10 @@ def limit_resets(conn) -> int | None:
 
 def window_percent(conn, name: str, now: int | None = None) -> int | None:
     """The used percent of one window ("five_hour" or "seven_day"), or None
-    when it is unknown or has reset since it was seen."""
+    when it is unknown or has reset since it was seen. A window seen without
+    a reset time is trusted for STALE_SEC, as in `used_percent`: a pause that
+    rests on it would otherwise never end, since a paused queue starts no run
+    that could report a newer figure."""
     now = db.now() if now is None else now
     raw = db.get_meta(conn, META_KEY)
     try:
@@ -112,8 +115,11 @@ def window_percent(conn, name: str, now: int | None = None) -> int | None:
     window = (data.get("windows") or {}).get(name) if isinstance(data, dict) else None
     if not isinstance(window, dict) or number(window.get("utilization")) is None:
         return None
-    resets = window.get("resets_at")
-    if isinstance(resets, int) and resets <= now:
+    resets, seen = window.get("resets_at"), data.get("seen_at")
+    if isinstance(resets, int):
+        if resets <= now:
+            return None
+    elif not isinstance(seen, int) or now - seen >= STALE_SEC:
         return None
     return round(window["utilization"] * 100)
 

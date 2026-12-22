@@ -302,7 +302,7 @@ def fetch(url: str, limit: int, deadline: float, accept: str = "*/*") -> bytes:
         with OPENER.open(request, timeout=remaining) as response:
             check_url(response.geturl())
             length = response.headers.get("Content-Length")
-            if length and length.isdigit() and int(length) > limit:
+            if length and length.isdecimal() and int(length) > limit:
                 raise Refused(f"The file is larger than {limit // 1024} KB.")
             chunks, size = [], 0
             while True:
@@ -331,7 +331,7 @@ def http_message(exc: urllib.error.HTTPError) -> str:
     if exc.code in (403, 429) and (headers.get("X-RateLimit-Remaining") == "0" or exc.code == 429):
         reset = headers.get("X-RateLimit-Reset")
         when = ""
-        if reset and reset.isdigit():
+        if reset and reset.isdecimal():
             when = " Try again after " + time.strftime("%H:%M", time.localtime(int(reset))) + "."
         return "GitHub's limit for requests without a login is used up for now." + (when or " Try again later.")
     if exc.code == 404:

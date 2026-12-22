@@ -30,7 +30,7 @@ CLIENT_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/opt/homebrew/opt/*/bin",
 
 def folders(conn, project_ids) -> list[str]:
     """The repository folders of the projects, where their env files are."""
-    ids = [int(i) for i in project_ids or () if str(i).isdigit()]
+    ids = [int(i) for i in project_ids or () if str(i).isdecimal()]
     if conn is None or not ids:
         return []
     marks = ",".join("?" * len(ids))

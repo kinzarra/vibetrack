@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from vibetrack import actors, agents, db, scheduler, store
+from vibetrack import actors, agents, db, paths, scheduler, settings, store
 
 
 @pytest.fixture
@@ -349,6 +349,7 @@ def test_a_parent_cycle_is_refused(conn, project):
 def test_deleting_a_parent_keeps_its_subtasks_as_top_level_tasks(conn, project):
     parent = store.create_task(conn, project, "Parent", "p")
     sub = store.create_task(conn, project, "Sub", "p", parent_id=parent)
+    store.set_status(conn, parent, "review")
     store.add_dependency(conn, sub, parent)
     store.delete_task(conn, parent)
     assert task_row(conn, sub)["parent_id"] is None
@@ -1404,3 +1405,127 @@ def test_a_project_sets_the_time_limit_of_its_new_tasks(conn, project):
             store.set_project_timeout(conn, project, bad)
     store.set_project_timeout(conn, project, "")
     assert store.project_timeout(conn, project) == store.DEFAULT_TIMEOUT
+
+
+# ------------------------------------------------- what the review found
+
+
+def test_a_task_keeps_its_repository_and_project_while_a_run_works_on_it(conn, project, tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    store.add_repo(conn, project, str(other))
+    first, second = (r["id"] for r in conn.execute("SELECT id FROM repos WHERE project_id = ? ORDER BY id", (project,)))
+    elsewhere = store.create_project(conn, "Else", "ELSE", [str(other)])
+    task = store.create_task(conn, project, "t", "p")
+    db.queue_run(conn, task, "manual")
+    with pytest.raises(store.Invalid, match="changing its repository"):
+        store.update_task(conn, task, repo_id=second)
+    with pytest.raises(store.Invalid, match="changing its project"):
+        store.update_task(conn, task, project_id=elsewhere)
+    store.update_task(conn, task, repo_id=first, title="same place")  # the first is where it works already
+    conn.execute("UPDATE runs SET status = 'failed'")
+    store.update_task(conn, task, repo_id=second)
+    with pytest.raises(store.Invalid, match=r"work in this repository \(.*-1\)"):
+        store.remove_repo(conn, second)
+    store.set_status(conn, task, "done")
+    store.remove_repo(conn, second)
+
+
+def test_a_status_picked_during_a_run_is_refused_but_canceled(conn, project):
+    task = store.create_task(conn, project, "t", "p")
+    db.queue_run(conn, task, "manual")
+    store.set_status(conn, task, "in_progress")
+    for status in ("done", "todo", "review", "blocked"):
+        with pytest.raises(store.Invalid, match="is running this task"):
+            store.change_status(conn, task, status)
+    store.change_status(conn, task, "in_progress")  # no change
+    store.change_status(conn, task, "canceled")
+    assert task_row(conn, task)["status"] == "canceled"
+
+
+def test_a_subtask_may_not_wait_for_a_task_above_that_waits_for_it(conn, project):
+    top = store.create_task(conn, project, "Top", "p")
+    middle = store.create_task(conn, project, "Middle", "p", parent_id=top)
+    low = store.create_task(conn, project, "Low", "p", parent_id=middle)
+    for above in (top, middle):
+        with pytest.raises(store.Invalid, match="which is above it"):
+            store.add_dependency(conn, low, above)
+    loose = store.create_task(conn, project, "Loose", "p", depends_on=[top])
+    with pytest.raises(store.Invalid, match="which is above it"):
+        store.update_task(conn, loose, parent_id=middle)
+    store.set_status(conn, top, "in_progress")  # its agent hands on a subtask for after it
+    store.add_dependency(conn, low, top)
+    conn.execute("UPDATE tasks SET is_epic = 1 WHERE id = ?", (top,))
+    with pytest.raises(store.Invalid, match="which is above it"):
+        store.add_dependency(conn, middle, top)
+
+
+def test_every_note_marked_as_sent_is_sent_whole(conn, project):
+    store.create_agent(conn, "Dev", "Engineer")
+    task = store.create_task(conn, project, "t", "p")
+    store.set_status(conn, task, "review")
+    for n in range(6):
+        store.add_comment(conn, task, f"note {n} " + "x" * 1900, actors.owner_id(conn))
+    run = store.move_task(conn, task, "review", "in_progress")
+    message = conn.execute("SELECT message FROM runs WHERE id = ?", (run,)).fetchone()[0]
+    assert all(f"note {n} " in message for n in range(6)) and message.count("x" * 1900) == 6
+
+
+def test_names_and_titles_are_found_in_any_alphabet_whatever_the_case(conn, project):
+    task = store.create_task(conn, project, "\u041f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c \u041e\u043f\u043b\u0430\u0442\u0443", "p")
+    assert [r["id"] for r in store.lookup_tasks(conn, project, "\u043e\u043f\u043b\u0430\u0442\u0443")] == [task]
+    person = store.create_person(conn, "\u0410\u043b\u0438\u0441\u0430")
+    assert store.find_actor(conn, "\u0430\u043b\u0438\u0441\u0430")["id"] == person
+    with pytest.raises(store.Invalid, match="already exists"):
+        store.create_person(conn, "\u0410\u041b\u0418\u0421\u0410")
+
+
+def test_a_failed_backup_leaves_no_file(conn, tmp_path, monkeypatch):
+    class Broken:
+        def backup(self, copy):
+            copy.execute("CREATE TABLE half (x)")
+            raise sqlite3.OperationalError("disk full")
+
+    folder = db.backups_dir(paths.db_path())
+    assert db.backup(Broken(), paths.db_path(), "x") is None and list(folder.iterdir()) == []
+    assert db.backup(conn, paths.db_path(), "x") == folder / "vibetrack-x.db"
+    assert [p.name for p in folder.iterdir()] == ["vibetrack-x.db"]
+
+
+def test_settings_are_saved_together_and_an_unreadable_file_is_kept(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths.home().mkdir(parents=True, exist_ok=True)
+    keys = {"log_days": 11, "attach_days": 12, "worktree_days": 13, "limit_batch": 3, "opus_share": 40}
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda pair: settings.save(*pair), list(keys.items()) * 5))
+    assert {k: settings.load()[k] for k in keys} == keys
+    settings.path().write_text('{"log_days": 7,')
+    with pytest.raises(settings.Unreadable):
+        settings.save("log_days", 9)
+    assert settings.path().read_text() == '{"log_days": 7,'
+
+
+def test_the_terminal_says_what_is_wrong_instead_of_a_traceback(conn, project, capsys, monkeypatch):
+    from vibetrack import cli
+
+    assert cli.main(["project", "list"]) == 0
+    conn.execute("DELETE FROM projects")
+    assert cli.main(["project", "list"]) == 0  # an empty table
+    monkeypatch.setattr(cli, "cmd_status", lambda args: store.get_task(conn, 999))
+    with pytest.raises(SystemExit) as said:
+        cli.main(["status"])
+    assert str(said.value).startswith("vibetrack: ")
+
+
+def test_a_task_is_not_deleted_in_the_middle_of_its_merge(conn, project):
+    task = store.create_task(conn, project, "t", "p")
+    run = db.queue_run(conn, task, "manual")
+    conn.execute("UPDATE runs SET status = 'ok' WHERE id = ?", (run,))
+    conn.execute("INSERT INTO merge_queue (task_id, run_id, status, queued_at) VALUES (?, ?, 'merging', ?)",
+                 (task, run, db.now()))
+    for delete in (lambda: store.delete_task(conn, task), lambda: store.delete_project(conn, project)):
+        with pytest.raises(store.Invalid, match="being merged right now"):
+            delete()
+    conn.execute("UPDATE merge_queue SET status = 'merged'")
+    store.delete_task(conn, task)

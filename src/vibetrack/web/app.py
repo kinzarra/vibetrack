@@ -25,6 +25,7 @@ from fastapi.responses import (
     FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response,
 )
 from jinja2 import DictLoader, Environment, StrictUndefined
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import vibetrack
@@ -253,7 +254,9 @@ def create_app(port: int | None = None, registry=None) -> FastAPI:
     @app.middleware("http")
     async def guard(request: Request, call_next):
         # Everything here runs before any request body is read.
-        response = refusal(request, hosts, origins)
+        # In a worker thread: it reads (and now and then writes) the database, and a
+        # busy one would hold the event loop, so every page, for as long as it waits.
+        response = await run_in_threadpool(refusal, request, hosts, origins)
         if response is None:
             response = await call_next(request)
         response.headers.update(SECURITY_HEADERS)
@@ -281,14 +284,17 @@ def create_app(port: int | None = None, registry=None) -> FastAPI:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException):
-        if exc.status_code == 404 and request.method in SAFE_METHODS and not is_htmx(request):
-            conn = db.connect(tolerate=True)
-            try:
-                return page(request, conn, "error.html", status=404,
-                            title="Not found", message="There is nothing at this address.")
-            finally:
-                conn.close()
+        # The page carries the form token and the scheduler's state: only for who is logged in
+        # (a wrong address under the open /static/ is answered to anyone).
+        if (exc.status_code == 404 and request.method in SAFE_METHODS and not is_htmx(request)
+                and current_user(request) is not None):
+            return await run_in_threadpool(not_found_page, request)
         return PlainTextResponse(str(exc.detail), status_code=exc.status_code)
+
+    @app.exception_handler(OverflowError)
+    async def number_too_large(request: Request, exc: OverflowError):
+        """An id in the address or a form too large for SQLite: there is no such row."""
+        return await http_error(request, StarletteHTTPException(404, "Not Found"))
 
     @app.get("/login")
     def login(request: Request, t: str = "", conn=Depends(get_conn)):
@@ -331,6 +337,15 @@ def create_app(port: int | None = None, registry=None) -> FastAPI:
     return app
 
 
+def not_found_page(request: Request) -> HTMLResponse:
+    conn = db.connect(tolerate=True)
+    try:
+        return page(request, conn, "error.html", status=404,
+                    title="Not found", message="There is nothing at this address.")
+    finally:
+        conn.close()
+
+
 def login_needed(problem: str | None = None) -> HTMLResponse:
     """What a request without the session cookie gets: no data and no token."""
     html = env.get_template("login.html").render(problem=problem, hint=LOGIN_HINT)
@@ -349,7 +364,7 @@ def refusal(request: Request, hosts: set[str], origins: set[str]) -> Response | 
         return PlainTextResponse("bad host", status_code=400)
     length = headers.get("content-length")
     if length is not None:
-        if not length.isdigit():
+        if not length.isdecimal():
             return PlainTextResponse("bad Content-Length", status_code=400)
         if int(length) > MAX_BODY:
             return PlainTextResponse("request too large", status_code=413)
@@ -736,12 +751,12 @@ def pages_router():
         all_projects = views.projects(conn)
         # "Add subtask" on a task page: a one-off task in the parent's project
         parent_row = None
-        if parent and parent.isdigit() and len(parent) < 12:
+        if parent and parent.isdecimal() and len(parent) < 12:
             parent_row = queries.task_with_key(conn, int(parent), once_only=True)
         if parent_row is not None:
             kind, project = "once", parent_row["key"]
         chosen = views.project_by_key(conn, project) or (all_projects[0] if all_projects else None)
-        picked = agents.get(conn, int(agent)) if agent and agent.isdigit() and len(agent) < 12 else None
+        picked = agents.get(conn, int(agent)) if agent and agent.isdecimal() and len(agent) < 12 else None
         follows = agents.for_project(conn, chosen["id"] if chosen else None)
         form = {
             "project_id": chosen["id"] if chosen else None, "repo_id": None, "title": "",
@@ -864,7 +879,7 @@ def pages_router():
             raise not_found()
         return poll(request, "partials/pull_request.html", t=task,
                     pr=delivery.for_task(conn, task_id) if task["kind"] == "once" else None,
-                    way=delivery.way(conn, task))
+                    way=delivery.way(conn, task), mrs=delivery.merge_request_tasks(conn, task))
 
     @router.get("/partials/tasks/{task_id}/merge")
     def merge_state_partial(request: Request, task_id: int, conn=Depends(get_conn)):
@@ -996,7 +1011,7 @@ def pages_router():
 
 def pick_target(value: str) -> str:
     """Where a picked folder goes: "new" (the New project form) or a project id."""
-    if value == "new" or (value.isdigit() and len(value) < 12):
+    if value == "new" or (value.isdecimal() and len(value) < 12):
         return value
     raise not_found()
 
@@ -1089,7 +1104,7 @@ def task_form_page(request: Request, conn, *, kind, form, errors, task, status=2
     choices = views.agent_choices(conn)
     if not form.get("assignee_id"):
         # an older form (or none picked): the agent it names, else the project's
-        agent = agents.get(conn, int(form["agent_id"])) if str(form.get("agent_id") or "").isdigit() else None
+        agent = agents.get(conn, int(form["agent_id"])) if str(form.get("agent_id") or "").isdecimal() else None
         agent = agent or agents.for_project(conn, int(form["project_id"]) if form.get("project_id") else None)
         form = {**form, "assignee_id": choices["agent_actor"].get(agent["id"]) if agent else None}
     return page(request, conn, "task_form.html", status=status, nav=nav, kind=kind, form=form,

@@ -13,8 +13,9 @@ version="${1:?usage: scripts/publish_release.sh X.Y.Z}"
 tag="v$version"
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q "__version__ = \"$version\"" src/vibetrack/__init__.py \
-  || { echo "src/vibetrack/__init__.py is not at $version" >&2; exit 1; }
+# the release carries main, whatever branch is checked out
+git show main:src/vibetrack/__init__.py | grep -q "__version__ = \"$version\"" \
+  || { echo "src/vibetrack/__init__.py on main is not at $version" >&2; exit 1; }
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "commit your changes first" >&2; exit 1; }
 git rev-parse -q --verify "refs/tags/$tag" >/dev/null && { echo "tag $tag exists" >&2; exit 1; }
 

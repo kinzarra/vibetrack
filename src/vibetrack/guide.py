@@ -303,7 +303,7 @@ def command(claude: str, project, extra_dirs: list[str]) -> list[str]:
         "--append-system-prompt", SYSTEM,
         "--permission-mode=dontAsk",
         f"--allowed-tools={TOOLS}",
-        f"--settings={runner.run_settings()}",
+        "--settings=" + runner.settings_value(runner.run_settings(), f"guide-{project['id']}"),
         f"--model={MODEL}",
     ]
     return cmd + [f"--add-dir={directory}" for directory in extra_dirs]

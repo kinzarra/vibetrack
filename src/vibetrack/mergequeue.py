@@ -682,6 +682,14 @@ def run_item(conn, item_id: int, stopping: threading.Event) -> str:
         _fail(conn, ctx, Fail("Git could not do a step of the merge. Nothing was merged. Try again; if it fails "
                               "again, return it to the agent.", str(exc)))
         return "failed"
+    except Exception as exc:  # noqa: BLE001 - an item left `merging` can be neither retried nor removed
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        name = type(exc).__name__  # only the kind of error: its text may quote anything
+        print(f"merge queue: entry {item_id} failed with {name}", flush=True)
+        _fail(conn, ctx, Fail(f"VibeTrack hit an unexpected error ({name}) while merging. Press Retry; if it keeps "
+                              "failing, return it to the agent."))
+        return "failed"
 
 
 def _rollback(ctx: Context) -> None:
@@ -838,14 +846,19 @@ def _move_main(ctx: Context, tip: str, branch: str | None = None) -> Done:
                                                                        f"{time.time_ns()}")
         else:
             _save_dirty(ctx)
-        before = worktree.head_commit(top)
-        if not worktree.is_ancestor(top, before, tip):
-            if parked is not None:
-                parked.restore()
-            raise MainMoved()
-        cleared = _clear_same_strays(top, before, tip)
-        moved = _git(top, "merge", "--ff-only", "--quiet", tip, check=False, timeout=worktree.ADD_TIMEOUT)
-        if moved.returncode != 0:
+        before, cleared = None, {}
+        try:
+            before = worktree.head_commit(top)
+            if not worktree.is_ancestor(top, before, tip):
+                if parked is not None:
+                    parked.restore()
+                raise MainMoved()
+            cleared = _clear_same_strays(top, before, tip)
+            moved = _git(top, "merge", "--ff-only", "--quiet", tip, check=False, timeout=worktree.ADD_TIMEOUT)
+        except (worktree.WorktreeError, OSError) as exc:
+            _stopped_halfway(top, tip, parked, cleared, exc)  # returns only when main did move
+            moved = None
+        if moved is not None and moved.returncode != 0:
             _put_back(top, cleared)
             note = parked.restore() if parked is not None else ""
             raise Fail(f"Git refused to move {worktree.current_branch(top) or 'your branch'} forward to the merged "
@@ -856,6 +869,19 @@ def _move_main(ctx: Context, tip: str, branch: str | None = None) -> Done:
         if parked is not None and not note:
             note = "Your uncommitted changes were stashed for the merge and put back."
     return Done(None if before == tip else tip, note, before)
+
+
+def _stopped_halfway(top, tip: str, parked, cleared: dict[Path, bytes], exc: Exception) -> None:
+    """Git did not end while main moved (most often a `post-merge` hook that
+    runs too long). When main is at `tip` the merge is done and the caller goes
+    on; else the user's stashed changes are put back before the item fails, and
+    a stash entry that cannot be put back is named."""
+    if _git(top, "rev-parse", "--verify", "--quiet", "HEAD", check=False).stdout.strip() == tip:
+        return
+    _put_back(top, cleared)
+    note = parked.restore() if parked is not None else ""
+    raise Fail("Git did not finish moving your branch forward to the merged commit. Nothing was merged. Look at "
+               f"`git status` in {top}, then press Retry." + (f" {note}" if note else ""), str(exc)) from None
 
 
 STRAY_MAX = 5 * 1024 * 1024  # bytes of untracked files kept in memory to put back
@@ -887,9 +913,13 @@ def _clear_same_strays(top, before: str, tip: str) -> dict[Path, bytes]:
         theirs = _git(top, "rev-parse", "--verify", "--quiet", f"{tip}:{name}", check=False).stdout.strip()
         if not mine or mine != theirs:
             continue
-        cleared[path] = path.read_bytes()
+        data = path.read_bytes()
+        try:
+            path.unlink()
+        except OSError:
+            continue  # it stays, and git names it
+        cleared[path] = data
         total += size
-        path.unlink()
     return cleared
 
 
@@ -1046,7 +1076,7 @@ def _merge(ctx: Context) -> None:
                    "the task again.")
     if worktree.is_worktree_of(root, top):  # what the agent left uncommitted goes with the branch
         worktree.save_changes(root, f"VibeTrack: changes of run {run['id']} ({ctx.ref})")
-    if not _git(top, "rev-list", "--max-count=1", f"{run['base_commit']}..{branch}", check=False).stdout.strip():
+    if not _git(top, "rev-list", "--max-count=1", f"{run['base_commit']}..{branch}").stdout.strip():
         raise Done(None)  # the run changed nothing: there is nothing to merge
     if ctx.target and not worktree.branch_exists(top, ctx.target):
         _restart_unit(ctx, top)
@@ -1345,12 +1375,14 @@ def _revert(ctx: Context) -> None:
             raise Fail("That merge is not in your branch any more (the history was changed), so there is "
                        "nothing to revert.")
         worktree.fresh_worktree(top, ctx.mroot, ctx.mbranch, head)
-        patch = _git(top, "diff", "--binary", "--full-index", sha, base, timeout=worktree.ADD_TIMEOUT).stdout
-        if not patch.strip():
-            raise Fail("The merge brought no changes, so there is nothing to revert.")
         try:
-            with paths.open_private(patch_file, "w") as out:
-                out.write(patch)
+            # git writes the patch itself: read as text, other encodings and CRLF line ends would not come back
+            paths.open_private(patch_file, "w").close()
+            _git(top, "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv",
+                 "--src-prefix=a/", "--dst-prefix=b/", f"--output={patch_file}", sha, base,
+                 timeout=worktree.ADD_TIMEOUT)
+            if not patch_file.stat().st_size:
+                raise Fail("The merge brought no changes, so there is nothing to revert.")
             applied = _git(ctx.mroot, "apply", "--3way", "--index", str(patch_file), check=False,
                            timeout=worktree.ADD_TIMEOUT)
         finally:

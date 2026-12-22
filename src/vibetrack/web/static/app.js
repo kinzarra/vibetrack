@@ -788,19 +788,6 @@ document.querySelectorAll("form.composer").forEach(syncComposer);
   });
 })();
 
-// A hidden tab does not need fresh data: polls (`hx-trigger="every Ns"`) are
-// cancelled while the page is hidden, and htmx keeps its timers, so they
-// resume by themselves when the tab is shown again. Clicks and form posts are
-// never touched.
-(function () {
-  "use strict";
-  document.addEventListener("htmx:beforeRequest", event => {
-    if (!document.hidden) return;
-    const trigger = event.detail.elt && event.detail.elt.getAttribute("hx-trigger");
-    if (trigger && /(^|,)\s*every\s/.test(trigger)) event.preventDefault();
-  });
-})();
-
 document.addEventListener("input", event => {
   const search = event.target.closest("[data-mcp-search]");
   if (!search) return;
@@ -847,6 +834,13 @@ document.body.addEventListener("htmx:afterSwap", () => {
   panel.focus({ preventScroll: true });
 });
 
+// A plain form that cannot be undone asks first (`data-confirm`; htmx has hx-confirm). The page's
+// Content-Security-Policy runs no inline handlers, so an `onsubmit` in the template would never ask.
+document.addEventListener("submit", event => {
+  const question = event.target.dataset?.confirm;
+  if (question && !window.confirm(question)) event.preventDefault();
+});
+
 // Delegation keeps the attention dialog working after its polling refresh.
 document.addEventListener("click", event => {
   const open = event.target.closest("[data-attention-open]");
@@ -862,8 +856,9 @@ document.addEventListener("htmx:beforeSwap", event => {
 
 
 // A poll (hx-trigger "every Ns") waits while the tab is hidden: a dashboard
-// left open in a background tab must not keep the Mac busy. The next tick
-// after the tab is shown again brings everything up to date.
+// left open in a background tab must not keep the Mac busy. htmx keeps its
+// timers, so the next tick after the tab is shown again brings everything up
+// to date. Clicks and form posts are never touched.
 document.body.addEventListener("htmx:beforeRequest", event => {
   const trigger = event.detail.elt && event.detail.elt.getAttribute("hx-trigger");
   if (document.hidden && trigger && /\bevery\b/.test(trigger)) event.preventDefault();
@@ -891,6 +886,11 @@ document.body.addEventListener("htmx:responseError", event => {
 });
 document.body.addEventListener("htmx:sendError", () => {
   failNotice("VibeTrack does not answer. Is the scheduler running? Run \"vibetrack status\" in a terminal.");
+  document.querySelector("#flash .flash")?.setAttribute("data-offline", "");
+});
+// It answers again (a restart ended): the notice above is no longer true.
+document.body.addEventListener("htmx:afterRequest", event => {
+  if (event.detail.successful) document.querySelector("#flash [data-offline]")?.remove();
 });
 document.body.addEventListener("htmx:timeout", () => {
   failNotice("No answer after 30 seconds. Reload the page to see the current state.");
@@ -1149,10 +1149,15 @@ document.querySelectorAll("[data-project-picker]").forEach(initProjectPicker);
       const response = await fetch("/connections/parse", {
         method: "POST", body, headers: { "x-vt-token": token() },
       });
+      if (!response.ok) throw new Error("status " + response.status);
       found = await response.json();
     } catch (error) {
+      status.classList.remove("is-ok");
+      status.classList.add("is-bad");
+      status.textContent = "Could not take this apart. Fill in the fields below, or try again.";
       return;
     }
+    if (input.value.trim() !== text) return;  // typed on meanwhile: this answer is for the old text
     status.classList.toggle("is-ok", found.ok);
     status.classList.toggle("is-bad", !found.ok);
     if (!found.ok) {
@@ -1179,7 +1184,7 @@ document.querySelectorAll("[data-project-picker]").forEach(initProjectPicker);
       if (!form.elements.name.value) form.elements.name.value = found.database || found.host;
       status.textContent = "Taken apart: " + [found.kind, found.host && found.host + (found.port ? ":" + found.port : ""),
         found.database, found.user && "user " + found.user].filter(Boolean).join(" · ")
-        + (found.has_password ? ". The password is used for Check only and never kept." : ".");
+        + (found.has_password ? ". Check uses the password; Save keeps it in this Mac's Keychain." : ".");
     }
   }
   document.addEventListener("paste", event => {

@@ -422,8 +422,10 @@ def project_by_key(conn, key: str | None):
     return queries.project_by_key(conn, key)
 
 
-def once_group(conn, status: str, project_id: int | None = None, top: bool = False) -> dict:
-    """One lane of the board. `top`: only top-level tasks, no subtasks."""
+def once_group(conn, status: str, project_id: int | None = None, top: bool = False,
+               overlapping: dict | None = None) -> dict:
+    """One lane of the board. `top`: only top-level tasks, no subtasks.
+    `overlapping`: `runchanges.overlaps`, which asks git, when the caller has it."""
     count = queries.lane_count(conn, status, project_id, top)
     # To do is the queue: in the order agents take it, each card with its
     # place in the queue or what it waits for; see `queries.lane_tasks` for the rest.
@@ -431,7 +433,7 @@ def once_group(conn, status: str, project_id: int | None = None, top: bool = Fal
     items = [with_runs(conn, row) for row in rows]
     if status in ("todo", "in_progress", "blocked", "review") and len(items) > 0:
         # files that other unmerged branches change too (worked out now, see runchanges.overlaps)
-        overlapping = runchanges.overlaps(conn)
+        overlapping = runchanges.overlaps(conn) if overlapping is None else overlapping
         for item in items:
             item["overlaps"] = overlapping.get(item["task"]["id"], [])
     if status in ("todo", "in_progress", "review") and items:
@@ -516,7 +518,8 @@ def once_groups(conn, project_id: int | None = None, top: bool = False) -> list[
     # The scheduler can move a task while the board is rendered.
     with conn:
         queries.begin(conn)
-        return [once_group(conn, status, project_id, top) for status, _ in GROUPS]
+        overlapping = runchanges.overlaps(conn)  # the same for every lane
+        return [once_group(conn, status, project_id, top, overlapping) for status, _ in GROUPS]
 
 
 def project_cards(conn) -> list[dict]:
@@ -586,7 +589,10 @@ def delivery_view(conn, project_id: int, readiness: dict | None = None) -> dict:
 
 def project_way(conn, project_id: int) -> str:
     """"pr" or "local": how a project's tasks go unless a task says otherwise (for the task form)."""
-    return delivery.project_delivery(store.get_project(conn, project_id))
+    try:
+        return delivery.project_delivery(store.get_project(conn, project_id))
+    except store.NotFound:
+        return "local"  # deleted in another tab: the form comes back with its error, and the typed text
 
 
 def connections_ctx(conn) -> dict:
@@ -670,6 +676,8 @@ def task_detail(conn, task_id: int) -> dict | None:
     detail["pull_request"] = delivery.for_task(conn, task_id) if row["kind"] == "once" else None
     # which way its result goes and why ("pull request: project setting", ...), see delivery.way
     detail["delivery_way"] = delivery.way(conn, store.get_task(conn, task_id))
+    # the merge requests that carry its unit's work in each repository, with where each one stands
+    detail["merge_request_tasks"] = delivery.merge_request_tasks(conn, store.get_task(conn, task_id))
     return detail
 
 
